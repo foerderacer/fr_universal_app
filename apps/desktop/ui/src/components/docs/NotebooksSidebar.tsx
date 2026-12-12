@@ -473,10 +473,14 @@ export function NotebooksSidebar({
               onSubmit={(e) => void handleSubmitNewNotebook(e)}
               className="mb-2 space-y-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2"
             >
-              <label className="block text-[11px] font-medium text-[var(--text-secondary)]">
+              <label
+                htmlFor="docs-new-notebook-path"
+                className="block text-[11px] font-medium text-[var(--text-secondary)]"
+              >
                 Nextcloud folder path
               </label>
               <input
+                id="docs-new-notebook-path"
                 type="text"
                 autoFocus
                 value={newNotebookPath}

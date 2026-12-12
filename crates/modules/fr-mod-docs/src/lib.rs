@@ -113,6 +113,24 @@ impl DocsStore {
             .map_err(sqlite_err)?;
         conn.pragma_update(None, "synchronous", "NORMAL")
             .map_err(sqlite_err)?;
+        Self::init_schema(&conn)?;
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Opens an ephemeral in-memory SQLite database so desktop startup degrades gracefully
+    /// if both the app data directory and OS temp directory are unwritable.
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory().map_err(sqlite_err)?;
+        Self::init_schema(&conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn init_schema(conn: &Connection) -> Result<()> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS docs_sessions (
                 account_scope TEXT PRIMARY KEY,
@@ -120,11 +138,7 @@ impl DocsStore {
                 updated_at TEXT NOT NULL
             );",
         )
-        .map_err(sqlite_err)?;
-
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
+        .map_err(sqlite_err)
     }
 
     /// Loads the saved Docs session for `account_scope`, returning an empty default if none exists.
@@ -455,5 +469,24 @@ mod tests {
         assert_eq!(desc.name, "Docs");
         assert_eq!(desc.icon, "book-open");
         assert_eq!(desc.status, ModuleStatus::Active);
+    }
+
+    #[test]
+    fn docs_store_in_memory_fallback_works() {
+        let store = DocsStore::open_in_memory().expect("open in-memory store");
+        let scope = "https://cloud.test|alice";
+        let path = CloudPath::parse("/Docs/hello.md").unwrap();
+        store
+            .save_session(
+                scope,
+                &DocsSessionState {
+                    open_tabs: vec![path.clone()],
+                    active_tab: Some(path.clone()),
+                    recent_files: Vec::new(),
+                },
+            )
+            .expect("save in-memory session");
+        let loaded = store.get_session(scope).expect("load in-memory session");
+        assert_eq!(loaded.open_tabs, vec![path]);
     }
 }

@@ -1,3 +1,5 @@
+import { isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   AlertTriangle,
   BookOpen,
@@ -11,6 +13,7 @@ import {
   FolderOpen,
   Loader2,
   Plus,
+  RefreshCw,
   RotateCcw,
   Save,
   Settings,
@@ -56,6 +59,7 @@ import {
   saveMarkdownFile,
 } from "../lib/filesClient";
 import { MOD_KEY } from "../lib/platform";
+import { hasActiveOverlay } from "../lib/shortcuts";
 import { toUserFacingError } from "../lib/workspaceClient";
 
 export type DocsViewMode = "editor" | "split" | "preview" | "rich";
@@ -66,6 +70,10 @@ interface DocTabState {
   content: string;
   savedContent: string;
   etag: Etag | null;
+  serverEtag: Etag | null;
+  loaded: boolean;
+  revision: number;
+  reloadEpoch: number;
   dirty: boolean;
   loading: boolean;
   saving: boolean;
@@ -74,6 +82,12 @@ interface DocTabState {
   savedNotice: string | null;
   conflictOpen: boolean;
   error: UserFacingError | null;
+}
+
+interface FilesMutatedPayload {
+  kind: "renamed" | "deleted";
+  path: string;
+  newPath: string | null;
 }
 
 interface DocsViewProps {
@@ -114,6 +128,48 @@ function ensureMarkdownExtension(name: string): string {
   return `${trimmed}.md`;
 }
 
+function matchesPathOrSubtree(path: string, target: string): boolean {
+  if (path === target) return true;
+  const prefix = target === "/" ? "/" : `${target}/`;
+  return path.startsWith(prefix);
+}
+
+function remapPathPrefix(path: string, from: string, to: string): string {
+  if (path === from) return to;
+  const prefix = from === "/" ? "/" : `${from}/`;
+  if (path.startsWith(prefix)) {
+    const rest = path.slice(prefix.length);
+    return to === "/" ? `/${rest}` : `${to}/${rest}`;
+  }
+  return path;
+}
+
+function makeEmptyTab(path: string): DocTabState {
+  return {
+    path,
+    name: fileNameFromPath(path),
+    content: "",
+    savedContent: "",
+    etag: null,
+    serverEtag: null,
+    loaded: false,
+    revision: 0,
+    reloadEpoch: 0,
+    dirty: false,
+    loading: true,
+    saving: false,
+    draft: null,
+    draftNotice: null,
+    savedNotice: null,
+    conflictOpen: false,
+    error: null,
+  };
+}
+
+function tabDomId(index: number): string {
+  return `docs-tab-${index}`;
+}
+
 export function DocsView({
   notebooks,
   defaultViewMode,
@@ -136,6 +192,7 @@ export function DocsView({
   const [tabs, setTabs] = useState<DocTabState[]>([]);
   const [activePath, setActivePath] = useState<string | null>(null);
   const [recentFiles, setRecentFiles] = useState<RecentDoc[]>([]);
+  const [sessionHydrated, setSessionHydrated] = useState(false);
   const [trees, setTrees] = useState<Record<string, NotebookNode_Serialize[]>>(
     {},
   );
@@ -155,15 +212,20 @@ export function DocsView({
   });
 
   const editorRef = useRef<CodeMirrorPaneHandle | null>(null);
+  const tabListRef = useRef<HTMLDivElement | null>(null);
   const loadSeqRef = useRef<Record<string, number>>({});
-  const sessionLoadedRef = useRef(false);
+  const sessionFetchStartedRef = useRef(false);
+  const savingPathsRef = useRef<Set<string>>(new Set());
   const tabsRef = useRef<DocTabState[]>(tabs);
   tabsRef.current = tabs;
+  const activePathRef = useRef<string | null>(activePath);
+  activePathRef.current = activePath;
 
-  const activeTab = useMemo(
-    () => tabs.find((t) => t.path === activePath) ?? null,
+  const activeTabIndex = useMemo(
+    () => tabs.findIndex((t) => t.path === activePath),
     [tabs, activePath],
   );
+  const activeTab = activeTabIndex >= 0 ? tabs[activeTabIndex] : null;
 
   const dirtyPaths = useMemo(
     () => new Set(tabs.filter((t) => t.dirty).map((t) => t.path)),
@@ -180,7 +242,7 @@ export function DocsView({
   );
 
   const flushTabDraft = useCallback((tab: DocTabState | undefined) => {
-    if (!tab || !tab.dirty || tab.loading) return;
+    if (!tab || !tab.dirty || !tab.loaded || tab.loading) return;
     void saveMarkdownDraft(tab.path, tab.content, tab.etag).catch(() => {});
   }, []);
 
@@ -235,6 +297,9 @@ export function DocsView({
           content: doc.content,
           savedContent: doc.content,
           etag: doc.etag,
+          serverEtag: doc.etag,
+          loaded: true,
+          reloadEpoch: t.reloadEpoch + 1,
           dirty: false,
           loading: false,
           draft: doc.draft,
@@ -256,7 +321,9 @@ export function DocsView({
 
   const openDocument = useCallback(
     (path: string) => {
-      const currentActive = tabsRef.current.find((t) => t.path === activePath);
+      const currentActive = tabsRef.current.find(
+        (t) => t.path === activePathRef.current,
+      );
       if (currentActive && currentActive.path !== path) {
         flushTabDraft(currentActive);
       }
@@ -266,25 +333,9 @@ export function DocsView({
 
       const exists = tabsRef.current.some((t) => t.path === path);
       if (!exists) {
-        const name = fileNameFromPath(path);
-        setTabs((prev) => [
-          ...prev,
-          {
-            path,
-            name,
-            content: "",
-            savedContent: "",
-            etag: null,
-            dirty: false,
-            loading: true,
-            saving: false,
-            draft: null,
-            draftNotice: null,
-            savedNotice: null,
-            conflictOpen: false,
-            error: null,
-          },
-        ]);
+        setTabs((prev) =>
+          prev.some((t) => t.path === path) ? prev : [...prev, makeEmptyTab(path)],
+        );
         void fetchTabDocument(path);
       }
 
@@ -298,41 +349,54 @@ export function DocsView({
         return [entry, ...prev.filter((r) => r.path !== path)].slice(0, 20);
       });
     },
-    [activePath, fetchTabDocument, flushTabDraft],
+    [fetchTabDocument, flushTabDraft],
   );
 
-  // Restore saved Docs session on mount when connected
+  // Restore saved Docs session on mount when connected, merging with any tabs already opened
+  // (for example, an incoming "Open in Docs" handoff from Files).
   useEffect(() => {
-    if (!isNextcloudConnected || sessionLoadedRef.current) return;
-    sessionLoadedRef.current = true;
+    if (!isNextcloudConnected || sessionFetchStartedRef.current) return;
+    sessionFetchStartedRef.current = true;
     void getDocsSession()
       .then((session) => {
-        setRecentFiles(session.recentFiles);
-        if (session.openTabs.length > 0 && tabsRef.current.length === 0) {
-          const initialTabs: DocTabState[] = session.openTabs.map((p) => ({
-            path: p,
-            name: fileNameFromPath(p),
-            content: "",
-            savedContent: "",
-            etag: null,
-            dirty: false,
-            loading: true,
-            saving: false,
-            draft: null,
-            draftNotice: null,
-            savedNotice: null,
-            conflictOpen: false,
-            error: null,
-          }));
-          setTabs(initialTabs);
-          const nextActive = session.activeTab ?? session.openTabs[0] ?? null;
-          setActivePath(nextActive);
-          for (const p of session.openTabs) {
-            void fetchTabDocument(p);
+        setRecentFiles((prev) => {
+          const seen = new Set(prev.map((r) => r.path));
+          const merged = [...prev];
+          for (const doc of session.recentFiles) {
+            if (!seen.has(doc.path)) {
+              seen.add(doc.path);
+              merged.push(doc);
+            }
           }
+          return merged.slice(0, 20);
+        });
+
+        const toFetch: string[] = [];
+        setTabs((prev) => {
+          const existing = new Set(prev.map((t) => t.path));
+          const restored: DocTabState[] = [];
+          for (const p of session.openTabs) {
+            if (!existing.has(p)) {
+              restored.push(makeEmptyTab(p));
+              toFetch.push(p);
+            }
+          }
+          return [...restored, ...prev];
+        });
+
+        setActivePath((prev) => {
+          if (prev) return prev;
+          return session.activeTab ?? session.openTabs[0] ?? null;
+        });
+
+        for (const p of toFetch) {
+          void fetchTabDocument(p);
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        setSessionHydrated(true);
+      });
   }, [isNextcloudConnected, fetchTabDocument]);
 
   // Handle cross-module "Open in Docs" requests from FilesView
@@ -347,9 +411,107 @@ export function DocsView({
     onConsumePendingOpenPath,
   ]);
 
-  // Persist open tabs & recents debounced
+  // Reconcile open tabs and recents when Files or another module renames or deletes items
+  const applyExternalRename = useCallback((fromPath: string, toPath: string) => {
+    setTabs((prev) => {
+      const mapped = prev.map((tab) => {
+        if (!matchesPathOrSubtree(tab.path, fromPath)) return tab;
+        const nextPath = remapPathPrefix(tab.path, fromPath, toPath);
+        return {
+          ...tab,
+          path: nextPath,
+          name: fileNameFromPath(nextPath),
+        };
+      });
+      // Deduplicate in case destination tab was somehow already open
+      const seen = new Set<string>();
+      return mapped.filter((t) => {
+        if (seen.has(t.path)) return false;
+        seen.add(t.path);
+        return true;
+      });
+    });
+    setActivePath((prev) =>
+      prev && matchesPathOrSubtree(prev, fromPath)
+        ? remapPathPrefix(prev, fromPath, toPath)
+        : prev,
+    );
+    setRecentFiles((prev) =>
+      prev.map((r) => {
+        if (!matchesPathOrSubtree(r.path, fromPath)) return r;
+        const nextPath = remapPathPrefix(r.path, fromPath, toPath);
+        return {
+          ...r,
+          path: nextPath,
+          name: fileNameFromPath(nextPath),
+        };
+      }),
+    );
+  }, []);
+
+  const applyExternalDelete = useCallback((deletedPath: string) => {
+    setTabs((prev) => {
+      const next: DocTabState[] = [];
+      for (const tab of prev) {
+        if (!matchesPathOrSubtree(tab.path, deletedPath)) {
+          next.push(tab);
+        } else if (tab.dirty && tab.loaded) {
+          // Keep dirty tab open with an explicit warning so edits are never silently discarded
+          void saveMarkdownDraft(tab.path, tab.content, tab.etag).catch(
+            () => {},
+          );
+          next.push({
+            ...tab,
+            error: {
+              code: "not_found",
+              title: "File removed from Nextcloud",
+              message:
+                "This file was deleted elsewhere. Your unsaved edits are still open here — save a copy or close the tab.",
+              recoveryHint: "Use Save as a copy to preserve your changes.",
+              technicalDetails: deletedPath,
+            },
+          });
+        }
+      }
+      setActivePath((cur) => {
+        if (!cur) return cur;
+        if (next.some((t) => t.path === cur)) return cur;
+        return next[0]?.path ?? null;
+      });
+      return next;
+    });
+    setRecentFiles((prev) =>
+      prev.filter((r) => !matchesPathOrSubtree(r.path, deletedPath)),
+    );
+  }, []);
+
   useEffect(() => {
-    if (!isNextcloudConnected || !sessionLoadedRef.current) return;
+    if (!isTauri()) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void listen<FilesMutatedPayload>("fr:files-mutated", (event) => {
+      if (disposed) return;
+      const payload = event.payload;
+      if (payload.kind === "renamed" && payload.newPath) {
+        applyExternalRename(payload.path, payload.newPath);
+        refreshAllNotebooks();
+      } else if (payload.kind === "deleted") {
+        applyExternalDelete(payload.path);
+        refreshAllNotebooks();
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [applyExternalRename, applyExternalDelete, refreshAllNotebooks]);
+
+  // Persist open tabs & recents debounced (only after initial session hydration completes)
+  useEffect(() => {
+    if (!isNextcloudConnected || !sessionHydrated) return;
     const handle = window.setTimeout(() => {
       void saveDocsSession({
         openTabs: tabs.map((t) => t.path),
@@ -358,18 +520,22 @@ export function DocsView({
       }).catch(() => {});
     }, 500);
     return () => window.clearTimeout(handle);
-  }, [isNextcloudConnected, tabs, activePath, recentFiles]);
+  }, [isNextcloudConnected, sessionHydrated, tabs, activePath, recentFiles]);
 
   // Debounced SQLite draft auto-save for active tab
   useEffect(() => {
-    if (!activeTab || !activeTab.dirty || activeTab.loading) return;
+    if (!activeTab || !activeTab.dirty || !activeTab.loaded || activeTab.loading)
+      return;
     const path = activeTab.path;
     const content = activeTab.content;
     const etag = activeTab.etag;
+    const revision = activeTab.revision;
     const handle = window.setTimeout(() => {
       void saveMarkdownDraft(path, content, etag)
         .then(() => {
-          updateTab(path, (t) => ({ ...t, draftNotice: "Draft saved" }));
+          updateTab(path, (t) =>
+            t.revision === revision ? { ...t, draftNotice: "Draft saved" } : t,
+          );
         })
         .catch(() => {});
     }, 800);
@@ -380,7 +546,7 @@ export function DocsView({
   useEffect(() => {
     const flushAll = () => {
       for (const tab of tabsRef.current) {
-        if (tab.dirty && !tab.loading) {
+        if (tab.dirty && tab.loaded && !tab.loading) {
           void saveMarkdownDraft(tab.path, tab.content, tab.etag).catch(
             () => {},
           );
@@ -396,35 +562,66 @@ export function DocsView({
 
   const handleSave = useCallback(
     async (path: string, forceOverwrite = false) => {
+      if (savingPathsRef.current.has(path)) return;
       const tab = tabsRef.current.find((t) => t.path === path);
-      if (!tab || tab.loading || tab.saving) return;
+      if (!tab || !tab.loaded || tab.loading || tab.saving) return;
+      if (!forceOverwrite && !tab.etag) return;
 
+      const snapshotContent = tab.content;
+      const snapshotRevision = tab.revision;
+      const snapshotEtag = tab.etag;
+
+      savingPathsRef.current.add(path);
       updateTab(path, (t) => ({ ...t, saving: true, error: null }));
       try {
         const res = await saveMarkdownFile(
           path,
-          tab.content,
-          tab.etag,
+          snapshotContent,
+          snapshotEtag,
           forceOverwrite,
         );
-        updateTab(path, (t) => ({
-          ...t,
-          etag: res.etag,
-          savedContent: tab.content,
-          dirty: false,
-          saving: false,
-          draft: null,
-          draftNotice: null,
-          conflictOpen: false,
-          savedNotice: "Saved",
-        }));
+        let needsFollowupDraft: string | null = null;
+        updateTab(path, (t) => {
+          const editedDuringSave =
+            t.revision !== snapshotRevision || t.content !== snapshotContent;
+          if (editedDuringSave) {
+            needsFollowupDraft = t.content;
+          }
+          return {
+            ...t,
+            etag: res.etag,
+            serverEtag: res.etag,
+            savedContent: snapshotContent,
+            dirty: editedDuringSave,
+            saving: false,
+            draft: null,
+            draftNotice: editedDuringSave ? "Saving newer edits…" : null,
+            conflictOpen: false,
+            savedNotice: editedDuringSave ? "Saved earlier snapshot" : "Saved",
+          };
+        });
+        if (needsFollowupDraft !== null) {
+          void saveMarkdownDraft(path, needsFollowupDraft, res.etag)
+            .then(() => {
+              updateTab(path, (t) => ({ ...t, draftNotice: "Draft saved" }));
+            })
+            .catch(() => {});
+        }
         setConfirmOverwrite(false);
         window.setTimeout(() => {
           updateTab(path, (t) => ({ ...t, savedNotice: null }));
         }, 2500);
       } catch (err) {
         const uf = toUserFacingError(err);
-        if (uf.code === "etag_conflict") {
+        if (uf.code === "conflict") {
+          const latest = tabsRef.current.find((t) => t.path === path);
+          if (latest) {
+            void saveMarkdownDraft(path, latest.content, latest.etag)
+              .then(() => {
+                updateTab(path, (t) => ({ ...t, draftNotice: "Draft saved" }));
+              })
+              .catch(() => {});
+          }
           updateTab(path, (t) => ({
             ...t,
             saving: false,
@@ -437,6 +634,8 @@ export function DocsView({
             error: uf,
           }));
         }
+      } finally {
+        savingPathsRef.current.delete(path);
       }
     },
     [updateTab],
@@ -444,20 +643,44 @@ export function DocsView({
 
   const handleSaveCopy = useCallback(
     async (path: string) => {
+      if (savingPathsRef.current.has(path)) return;
       const tab = tabsRef.current.find((t) => t.path === path);
-      if (!tab || tab.saving) return;
+      if (!tab || !tab.loaded || tab.saving) return;
+
+      const snapshotContent = tab.content;
+      const snapshotRevision = tab.revision;
+
+      savingPathsRef.current.add(path);
       updateTab(path, (t) => ({ ...t, saving: true, error: null }));
       try {
-        const res = await saveMarkdownCopy(path, tab.content);
-        updateTab(path, (t) => ({
-          ...t,
-          saving: false,
-          conflictOpen: false,
-          dirty: false,
-          draft: null,
-          draftNotice: null,
-          savedNotice: `Saved copy: ${fileNameFromPath(res.path)}`,
-        }));
+        const res = await saveMarkdownCopy(path, snapshotContent);
+        let needsFollowupDraft: { content: string; etag: Etag | null } | null =
+          null;
+        updateTab(path, (t) => {
+          const editedDuringCopy =
+            t.revision !== snapshotRevision || t.content !== snapshotContent;
+          if (editedDuringCopy) {
+            needsFollowupDraft = { content: t.content, etag: t.etag };
+          }
+          return {
+            ...t,
+            saving: false,
+            conflictOpen: editedDuringCopy ? t.conflictOpen : false,
+            dirty: editedDuringCopy,
+            draft: null,
+            draftNotice: editedDuringCopy ? "Draft saved" : null,
+            savedNotice: `Saved copy: ${fileNameFromPath(res.path)}`,
+          };
+        });
+        if (needsFollowupDraft !== null) {
+          const draftToSave: { content: string; etag: Etag | null } =
+            needsFollowupDraft;
+          void saveMarkdownDraft(
+            path,
+            draftToSave.content,
+            draftToSave.etag,
+          ).catch(() => {});
+        }
         refreshAllNotebooks();
         openDocument(res.path);
       } catch (err) {
@@ -466,6 +689,8 @@ export function DocsView({
           saving: false,
           error: toUserFacingError(err),
         }));
+      } finally {
+        savingPathsRef.current.delete(path);
       }
     },
     [updateTab, refreshAllNotebooks, openDocument],
@@ -475,12 +700,22 @@ export function DocsView({
     (path: string) => {
       const tab = tabsRef.current.find((t) => t.path === path);
       if (!tab?.draft) return;
+      const draft = tab.draft;
+      const divergedFromServer = Boolean(
+        draft.baseEtag && tab.serverEtag && draft.baseEtag !== tab.serverEtag,
+      );
       updateTab(path, (t) => ({
         ...t,
-        content: t.draft?.content ?? t.content,
+        content: draft.content,
+        // Preserve the draft's original baseEtag so saving detects newer Nextcloud revisions via HTTP 412
+        etag: draft.baseEtag ?? t.etag,
+        revision: t.revision + 1,
+        reloadEpoch: t.reloadEpoch + 1,
         dirty: true,
         draft: null,
-        draftNotice: "Draft restored",
+        draftNotice: divergedFromServer
+          ? "Draft restored (older revision)"
+          : "Draft restored",
       }));
     },
     [updateTab],
@@ -499,25 +734,23 @@ export function DocsView({
     [updateTab],
   );
 
-  const closeTabImmediately = useCallback(
-    (path: string) => {
-      const closing = tabsRef.current.find((t) => t.path === path);
-      if (closing?.dirty) {
-        void discardMarkdownDraft(path).catch(() => {});
-      }
-      setArmedCloseTabPath(null);
-      setTabs((prev) => {
-        const idx = prev.findIndex((t) => t.path === path);
-        const next = prev.filter((t) => t.path !== path);
-        if (activePath === path) {
-          const fallback = next[Math.min(idx, next.length - 1)] ?? null;
-          setActivePath(fallback?.path ?? null);
-        }
-        return next;
+  const closeTabImmediately = useCallback((path: string) => {
+    const closing = tabsRef.current.find((t) => t.path === path);
+    if (closing?.dirty) {
+      void discardMarkdownDraft(path).catch(() => {});
+    }
+    setArmedCloseTabPath(null);
+    setTabs((prev) => {
+      const idx = prev.findIndex((t) => t.path === path);
+      const next = prev.filter((t) => t.path !== path);
+      setActivePath((cur) => {
+        if (cur !== path) return cur;
+        const fallback = next[Math.min(idx, next.length - 1)] ?? null;
+        return fallback?.path ?? null;
       });
-    },
-    [activePath],
-  );
+      return next;
+    });
+  }, []);
 
   const requestCloseTab = useCallback(
     (path: string) => {
@@ -533,18 +766,20 @@ export function DocsView({
     [closeTabImmediately],
   );
 
-  // Global Ctrl/Cmd+S shortcut when DocsView is active
+  // Single authoritative Ctrl/Cmd+S shortcut handler for DocsView
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || hasActiveOverlay()) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
-        if (!activePath) return;
+        const targetPath = activePathRef.current;
+        if (!targetPath) return;
         e.preventDefault();
-        void handleSave(activePath, false);
+        void handleSave(targetPath, false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activePath, handleSave]);
+  }, [handleSave]);
 
   const handleAddNotebook = useCallback(
     async (folderPath: string) => {
@@ -623,63 +858,92 @@ export function DocsView({
       const parent = parentDirFromPath(fromPath);
       const toPath = joinCloudPath(parent, newName.trim());
       if (toPath === fromPath) return;
+
+      // Flush any dirty drafts under the renamed path so SQLite rekeys the latest edits
+      for (const tab of tabsRef.current) {
+        if (
+          tab.dirty &&
+          tab.loaded &&
+          matchesPathOrSubtree(tab.path, fromPath)
+        ) {
+          await saveMarkdownDraft(tab.path, tab.content, tab.etag).catch(
+            () => {},
+          );
+        }
+      }
+
       try {
         await renameFile(fromPath, toPath);
-        setTabs((prev) =>
-          prev.map((tab) =>
-            tab.path === fromPath
-              ? { ...tab, path: toPath, name: fileNameFromPath(toPath) }
-              : tab,
-          ),
-        );
-        if (activePath === fromPath) {
-          setActivePath(toPath);
-        }
-        setRecentFiles((prev) =>
-          prev.map((r) =>
-            r.path === fromPath
-              ? { ...r, path: toPath, name: fileNameFromPath(toPath) }
-              : r,
-          ),
-        );
+        applyExternalRename(fromPath, toPath);
         refreshAllNotebooks();
       } catch (err) {
         setGlobalError(toUserFacingError(err));
       }
     },
-    [activePath, refreshAllNotebooks],
+    [applyExternalRename, refreshAllNotebooks],
   );
 
   const handleDeleteItem = useCallback(
     async (targetPath: string) => {
       setGlobalError(null);
+      const dirtyAffected = tabsRef.current.filter(
+        (t) => t.dirty && matchesPathOrSubtree(t.path, targetPath),
+      );
+      if (dirtyAffected.length > 0) {
+        setGlobalError({
+          code: "unsaved_changes",
+          title: "Save or discard unsaved tabs first",
+          message: `Cannot delete ${fileNameFromPath(targetPath)} while ${dirtyAffected.map((t) => t.name).join(", ")} ${dirtyAffected.length === 1 ? "has" : "have"} unsaved edits.`,
+          recoveryHint:
+            "Save or close the affected tab(s), then delete the item.",
+          technicalDetails: null,
+        });
+        return;
+      }
+
       try {
         await deleteFile(targetPath);
-        setTabs((prev) => {
-          const remaining = prev.filter(
-            (t) =>
-              t.path !== targetPath && !t.path.startsWith(`${targetPath}/`),
-          );
-          if (
-            activePath === targetPath ||
-            activePath?.startsWith(`${targetPath}/`)
-          ) {
-            setActivePath(remaining[0]?.path ?? null);
-          }
-          return remaining;
-        });
-        setRecentFiles((prev) =>
-          prev.filter(
-            (r) =>
-              r.path !== targetPath && !r.path.startsWith(`${targetPath}/`),
-          ),
-        );
+        applyExternalDelete(targetPath);
         refreshAllNotebooks();
       } catch (err) {
         setGlobalError(toUserFacingError(err));
       }
     },
-    [activePath, refreshAllNotebooks],
+    [applyExternalDelete, refreshAllNotebooks],
+  );
+
+  const handleTabListKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      if (
+        e.key !== "ArrowRight" &&
+        e.key !== "ArrowLeft" &&
+        e.key !== "Home" &&
+        e.key !== "End"
+      ) {
+        return;
+      }
+      const tabButtons = Array.from(
+        tabListRef.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]') ??
+          [],
+      );
+      if (tabButtons.length === 0) return;
+      const curIdx = tabButtons.findIndex((b) => b === document.activeElement);
+      if (curIdx === -1) return;
+      e.preventDefault();
+      e.stopPropagation();
+      let nextIdx = curIdx;
+      if (e.key === "ArrowRight") nextIdx = (curIdx + 1) % tabButtons.length;
+      else if (e.key === "ArrowLeft")
+        nextIdx = (curIdx - 1 + tabButtons.length) % tabButtons.length;
+      else if (e.key === "Home") nextIdx = 0;
+      else if (e.key === "End") nextIdx = tabButtons.length - 1;
+      tabButtons[nextIdx]?.focus();
+      const targetTab = tabs[nextIdx];
+      if (targetTab) {
+        openDocument(targetTab.path);
+      }
+    },
+    [tabs, openDocument],
   );
 
   const activeStats = useMemo(() => {
@@ -702,11 +966,13 @@ export function DocsView({
         </span>
       ) : (
         <div
+          ref={tabListRef}
           role="tablist"
           aria-label="Open documents"
+          onKeyDown={handleTabListKeyDown}
           className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
         >
-          {tabs.map((tab) => {
+          {tabs.map((tab, idx) => {
             const isActive = tab.path === activePath;
             const isCloseArmed = armedCloseTabPath === tab.path;
             return (
@@ -725,9 +991,12 @@ export function DocsView({
                   />
                 )}
                 <button
+                  id={tabDomId(idx)}
                   type="button"
                   role="tab"
+                  tabIndex={isActive ? 0 : -1}
                   aria-selected={isActive}
+                  aria-controls="docs-active-tabpanel"
                   onClick={() => openDocument(tab.path)}
                   onMouseDown={(e) => {
                     if (e.button === 1) {
@@ -784,6 +1053,15 @@ export function DocsView({
         </IconButton>
       )}
     </div>
+  );
+
+  const canSaveActive = Boolean(
+    activeTab &&
+      activeTab.loaded &&
+      !activeTab.loading &&
+      !activeTab.saving &&
+      activeTab.dirty &&
+      activeTab.etag,
   );
 
   const headerRight = isNextcloudConnected ? (
@@ -847,7 +1125,7 @@ export function DocsView({
       {activeTab && (
         <button
           type="button"
-          disabled={activeTab.saving || activeTab.loading || !activeTab.dirty}
+          disabled={!canSaveActive}
           onClick={() => void handleSave(activeTab.path, false)}
           className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--accent)] px-2.5 text-xs font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-45"
         >
@@ -893,7 +1171,11 @@ export function DocsView({
             <div className="flex items-center justify-between gap-2">
               <dt className="text-[var(--text-muted)]">Status</dt>
               <dd className="text-[11px] font-medium text-[var(--text-primary)]">
-                {activeTab.dirty ? "Unsaved edits" : "Synced with Nextcloud"}
+                {!activeTab.loaded
+                  ? "Unavailable"
+                  : activeTab.dirty
+                    ? "Unsaved edits"
+                    : "Synced with Nextcloud"}
               </dd>
             </div>
             {activeTab.etag && (
@@ -974,6 +1256,18 @@ export function DocsView({
       footerLeft="Docs"
       footerRight={`${tabs.length} tabs`}
     />
+  );
+
+  const handleEditorContentChange = useCallback(
+    (tabPath: string, next: string) => {
+      updateTab(tabPath, (t) => ({
+        ...t,
+        content: next,
+        revision: t.revision + 1,
+        dirty: next !== t.savedContent,
+      }));
+    },
+    [updateTab],
   );
 
   return (
@@ -1105,16 +1399,37 @@ export function DocsView({
               </div>
             </div>
           ) : (
-            <>
+            <div
+              id="docs-active-tabpanel"
+              role="tabpanel"
+              aria-labelledby={
+                activeTabIndex >= 0 ? tabDomId(activeTabIndex) : undefined
+              }
+              className="flex min-h-0 flex-1 flex-col overflow-hidden"
+            >
               {/* Active Tab Error Banner */}
               {activeTab.error && (
-                <div className="shrink-0 border-b border-[var(--border-hairline)] p-2.5">
+                <div className="shrink-0 space-y-2 border-b border-[var(--border-hairline)] p-2.5">
                   <ErrorBanner
                     error={activeTab.error}
                     onDismiss={() =>
                       updateTab(activeTab.path, (t) => ({ ...t, error: null }))
                     }
                   />
+                  {activeTab.error.code === "not_found" &&
+                    activeTab.loaded &&
+                    activeTab.dirty && (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={activeTab.saving}
+                          onClick={() => void handleSaveCopy(activeTab.path)}
+                          className="h-6 rounded bg-[var(--accent)] px-2.5 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                        >
+                          Save as a copy
+                        </button>
+                      </div>
+                    )}
                 </div>
               )}
 
@@ -1128,6 +1443,14 @@ export function DocsView({
                     An unsaved local draft for{" "}
                     <span className="font-medium">{activeTab.name}</span> was
                     recovered.
+                    {activeTab.draft.baseEtag &&
+                      activeTab.serverEtag &&
+                      activeTab.draft.baseEtag !== activeTab.serverEtag && (
+                        <span className="ml-1 text-[var(--status-warning-text)]">
+                          Nextcloud also has a newer revision; saving will ask
+                          how to resolve.
+                        </span>
+                      )}
                   </span>
                   <div className="flex items-center gap-1.5">
                     <button
@@ -1220,32 +1543,49 @@ export function DocsView({
                   />
                   Loading {activeTab.name}…
                 </div>
+              ) : !activeTab.loaded ? (
+                <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
+                  <div className="w-full max-w-sm rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-sidebar)] p-5">
+                    <AlertTriangle
+                      className="mx-auto mb-2.5 h-6 w-6 text-[var(--status-warning-text)]"
+                      strokeWidth={1.5}
+                    />
+                    <p className="text-xs font-medium text-[var(--text-primary)]">
+                      Couldn&apos;t load {activeTab.name}
+                    </p>
+                    <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
+                      Editing is disabled until the file loads from Nextcloud so
+                      existing content is never overwritten accidentally.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void fetchTabDocument(activeTab.path)}
+                      className="mt-3 inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      Retry load
+                    </button>
+                  </div>
+                </div>
               ) : viewMode === "rich" ? (
                 <RichWysiwygPane
+                  key={`${activeTab.path}#${activeTab.reloadEpoch}`}
                   markdown={activeTab.content}
                   docPath={activeTab.path}
                   onChange={(next) =>
-                    updateTab(activeTab.path, (t) => ({
-                      ...t,
-                      content: next,
-                      dirty: next !== t.savedContent,
-                    }))
+                    handleEditorContentChange(activeTab.path, next)
                   }
                   onSwitchToSplit={() => setViewMode("split")}
                 />
               ) : viewMode === "editor" ? (
                 <div className="min-h-0 flex-1 overflow-hidden">
                   <CodeMirrorPane
+                    key={`${activeTab.path}#${activeTab.reloadEpoch}`}
                     ref={editorRef}
                     value={activeTab.content}
                     onChange={(next) =>
-                      updateTab(activeTab.path, (t) => ({
-                        ...t,
-                        content: next,
-                        dirty: next !== t.savedContent,
-                      }))
+                      handleEditorContentChange(activeTab.path, next)
                     }
-                    onSave={() => void handleSave(activeTab.path, false)}
                     onCursorChange={(line, col) => setCursorPos({ line, col })}
                   />
                 </div>
@@ -1260,16 +1600,12 @@ export function DocsView({
                 <div className="flex min-h-0 flex-1 overflow-hidden">
                   <div className="min-h-0 min-w-0 flex-1 overflow-hidden border-r border-[var(--border-hairline)]">
                     <CodeMirrorPane
+                      key={`${activeTab.path}#${activeTab.reloadEpoch}`}
                       ref={editorRef}
                       value={activeTab.content}
                       onChange={(next) =>
-                        updateTab(activeTab.path, (t) => ({
-                          ...t,
-                          content: next,
-                          dirty: next !== t.savedContent,
-                        }))
+                        handleEditorContentChange(activeTab.path, next)
                       }
-                      onSave={() => void handleSave(activeTab.path, false)}
                       onCursorChange={(line, col) =>
                         setCursorPos({ line, col })
                       }
@@ -1283,7 +1619,7 @@ export function DocsView({
                   </div>
                 </div>
               )}
-            </>
+            </div>
           )}
         </div>
       )}

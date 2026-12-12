@@ -19,6 +19,7 @@ import {
   ListChecks,
   ListOrdered,
   Quote,
+  Strikethrough,
   Table as TableIcon,
 } from "lucide-react";
 import { marked } from "marked";
@@ -36,8 +37,13 @@ import { IconButton } from "../ui/Tooltip";
 interface RichWysiwygPaneProps {
   markdown: string;
   docPath: string;
+  readOnly?: boolean;
   onChange: (next: string) => void;
   onSwitchToSplit: () => void;
+}
+
+function escapePipeCell(text: string): string {
+  return text.replace(/\|/g, "\\|").replace(/\r?\n+/g, " ").trim();
 }
 
 function createTurndown(docParentDir: string): TurndownService {
@@ -46,6 +52,41 @@ function createTurndown(docParentDir: string): TurndownService {
     codeBlockStyle: "fenced",
     bulletListMarker: "-",
   });
+
+  td.addRule("strikethrough", {
+    filter: (node) =>
+      node.nodeName === "DEL" ||
+      node.nodeName === "S" ||
+      node.nodeName === "STRIKE",
+    replacement: (content) => (content ? `~~${content}~~` : ""),
+  });
+
+  td.addRule("gfmTable", {
+    filter: "table",
+    replacement: (_content, node) => {
+      const table = node as HTMLTableElement;
+      const rows = Array.from(table.querySelectorAll("tr"));
+      if (rows.length === 0) return "";
+
+      const matrix = rows.map((tr) =>
+        Array.from(tr.children)
+          .filter((cell) => cell.nodeName === "TH" || cell.nodeName === "TD")
+          .map((cell) => escapePipeCell(td.turndown(cell.innerHTML))),
+      );
+      const colCount = Math.max(1, ...matrix.map((r) => r.length));
+      const padRow = (r: string[]) => {
+        const padded = [...r];
+        while (padded.length < colCount) padded.push("");
+        return `| ${padded.join(" | ")} |`;
+      };
+
+      const header = padRow(matrix[0] ?? []);
+      const divider = `| ${Array.from({ length: colCount }, () => "---").join(" | ")} |`;
+      const body = matrix.slice(1).map(padRow);
+      return `\n\n${[header, divider, ...body].join("\n")}\n\n`;
+    },
+  });
+
   td.addRule("taskListItem", {
     filter: (node) =>
       node.nodeName === "LI" && node.getAttribute("data-type") === "taskItem",
@@ -55,6 +96,7 @@ function createTurndown(docParentDir: string): TurndownService {
       return `- [${checked ? "x" : " "}] ${content.trim()}\n`;
     },
   });
+
   td.addRule("stripProxyImageUrl", {
     filter: "img",
     replacement: (_content, node) => {
@@ -84,6 +126,7 @@ function createTurndown(docParentDir: string): TurndownService {
 export function RichWysiwygPane({
   markdown,
   docPath,
+  readOnly = false,
   onChange,
   onSwitchToSplit,
 }: RichWysiwygPaneProps) {
@@ -102,8 +145,12 @@ export function RichWysiwygPane({
     () => hasAdvancedMarkdownSyntax(markdown),
     [markdown],
   );
+  // Keep documents with math, Mermaid, footnotes, or raw HTML read-only in Rich mode
+  // so Turndown can never silently strip unsupported syntax.
+  const effectiveReadOnly = readOnly || hasAdvanced;
 
   const editor = useEditor({
+    editable: !effectiveReadOnly,
     extensions: [
       StarterKit.configure({
         link: { openOnClick: false },
@@ -119,12 +166,17 @@ export function RichWysiwygPane({
     ],
     content: "",
     onUpdate: ({ editor: ed }) => {
-      if (syncingRef.current) return;
+      if (syncingRef.current || effectiveReadOnly) return;
       const nextMd = turndown.turndown(ed.getHTML());
       lastEmittedRef.current = nextMd;
       onChangeRef.current(nextMd);
     },
   });
+
+  useEffect(() => {
+    if (!editor) return;
+    editor.setEditable(!effectiveReadOnly);
+  }, [editor, effectiveReadOnly]);
 
   useEffect(() => {
     if (!editor) return;
@@ -175,8 +227,8 @@ export function RichWysiwygPane({
               strokeWidth={1.5}
             />
             <span className="truncate">
-              This document contains math, Mermaid diagrams, or footnotes — Split
-              mode preserves advanced syntax best.
+              Read-only in Rich mode to protect math, Mermaid diagrams,
+              footnotes, or raw HTML. Switch to Split mode to edit safely.
             </span>
           </span>
           <button
@@ -199,6 +251,7 @@ export function RichWysiwygPane({
         <IconButton
           size="xs"
           label="Heading 1"
+          disabled={effectiveReadOnly}
           active={editor?.isActive("heading", { level: 1 })}
           onClick={() =>
             editor?.chain().focus().toggleHeading({ level: 1 }).run()
@@ -209,6 +262,7 @@ export function RichWysiwygPane({
         <IconButton
           size="xs"
           label="Heading 2"
+          disabled={effectiveReadOnly}
           active={editor?.isActive("heading", { level: 2 })}
           onClick={() =>
             editor?.chain().focus().toggleHeading({ level: 2 }).run()
@@ -220,6 +274,7 @@ export function RichWysiwygPane({
         <IconButton
           size="xs"
           label="Bold"
+          disabled={effectiveReadOnly}
           active={editor?.isActive("bold")}
           onClick={() => editor?.chain().focus().toggleBold().run()}
         >
@@ -228,6 +283,7 @@ export function RichWysiwygPane({
         <IconButton
           size="xs"
           label="Italic"
+          disabled={effectiveReadOnly}
           active={editor?.isActive("italic")}
           onClick={() => editor?.chain().focus().toggleItalic().run()}
         >
@@ -235,7 +291,17 @@ export function RichWysiwygPane({
         </IconButton>
         <IconButton
           size="xs"
+          label="Strikethrough"
+          disabled={effectiveReadOnly}
+          active={editor?.isActive("strike")}
+          onClick={() => editor?.chain().focus().toggleStrike().run()}
+        >
+          <Strikethrough className="h-3.5 w-3.5" strokeWidth={1.5} />
+        </IconButton>
+        <IconButton
+          size="xs"
           label="Inline code"
+          disabled={effectiveReadOnly}
           active={editor?.isActive("code")}
           onClick={() => editor?.chain().focus().toggleCode().run()}
         >
@@ -245,6 +311,7 @@ export function RichWysiwygPane({
         <IconButton
           size="xs"
           label="Bullet list"
+          disabled={effectiveReadOnly}
           active={editor?.isActive("bulletList")}
           onClick={() => editor?.chain().focus().toggleBulletList().run()}
         >
@@ -253,6 +320,7 @@ export function RichWysiwygPane({
         <IconButton
           size="xs"
           label="Numbered list"
+          disabled={effectiveReadOnly}
           active={editor?.isActive("orderedList")}
           onClick={() => editor?.chain().focus().toggleOrderedList().run()}
         >
@@ -261,6 +329,7 @@ export function RichWysiwygPane({
         <IconButton
           size="xs"
           label="Checklist"
+          disabled={effectiveReadOnly}
           active={editor?.isActive("taskList")}
           onClick={() => editor?.chain().focus().toggleTaskList().run()}
         >
@@ -269,6 +338,7 @@ export function RichWysiwygPane({
         <IconButton
           size="xs"
           label="Blockquote"
+          disabled={effectiveReadOnly}
           active={editor?.isActive("blockquote")}
           onClick={() => editor?.chain().focus().toggleBlockquote().run()}
         >
@@ -277,6 +347,7 @@ export function RichWysiwygPane({
         <IconButton
           size="xs"
           label="Insert 3x3 table"
+          disabled={effectiveReadOnly}
           onClick={() =>
             editor
               ?.chain()

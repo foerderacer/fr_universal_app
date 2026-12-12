@@ -188,7 +188,13 @@ impl AppState {
                     });
                 }
                 DocsStore::open(std::env::temp_dir().join("fr-universal-app-docs-fallback.sqlite"))
-                    .expect("fallback Docs store")
+                    .or_else(|fallback_err| {
+                        tracing::warn!(
+                            "Falling back to in-memory Docs store after temp failure: {fallback_err}"
+                        );
+                        DocsStore::open_in_memory()
+                    })
+                    .expect("in-memory Docs store")
             }
         });
 

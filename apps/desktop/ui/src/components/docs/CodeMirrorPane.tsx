@@ -36,7 +36,6 @@ export interface CodeMirrorPaneHandle {
 interface CodeMirrorPaneProps {
   value: string;
   onChange: (next: string) => void;
-  onSave?: () => void;
   onCursorChange?: (line: number, col: number) => void;
   readOnly?: boolean;
   wordWrap?: boolean;
@@ -96,6 +95,16 @@ const appEditorTheme = EditorView.theme({
     backgroundColor: "var(--accent-soft)",
     outline: "1px solid var(--accent-border)",
     borderRadius: "2px",
+  },
+  ".cm-searchMatch": {
+    backgroundColor: "var(--status-warning-soft)",
+    outline: "1px solid var(--status-warning)",
+    borderRadius: "2px",
+  },
+  ".cm-searchMatch.cm-searchMatch-selected": {
+    backgroundColor: "var(--accent-soft)",
+    outline: "1.5px solid var(--accent)",
+    color: "var(--text-primary)",
   },
   ".cm-panels": {
     backgroundColor: "var(--bg-sidebar)",
@@ -173,7 +182,6 @@ export const CodeMirrorPane = forwardRef<
   {
     value,
     onChange,
-    onSave,
     onCursorChange,
     readOnly = false,
     wordWrap = true,
@@ -187,8 +195,6 @@ export const CodeMirrorPane = forwardRef<
   const viewRef = useRef<EditorView | null>(null);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
-  const onSaveRef = useRef(onSave);
-  onSaveRef.current = onSave;
   const onCursorChangeRef = useRef(onCursorChange);
   onCursorChangeRef.current = onCursorChange;
   const applyingExternalRef = useRef(false);
@@ -257,13 +263,6 @@ export const CodeMirrorPane = forwardRef<
       cmPlaceholder(placeholder),
       EditorState.readOnly.of(readOnly),
       keymap.of([
-        {
-          key: "Mod-s",
-          run: () => {
-            onSaveRef.current?.();
-            return true;
-          },
-        },
         ...defaultKeymap,
         ...historyKeymap,
         ...searchKeymap,
