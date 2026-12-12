@@ -48,6 +48,17 @@ function escapePipeCell(text: string): string {
   return text.replace(/\|/g, "\\|").replace(/\r?\n+/g, " ").trim();
 }
 
+function encodeMarkdownPathSegments(rawPath: string): string {
+  return rawPath
+    .split("/")
+    .map((seg) =>
+      seg === "" || seg === "." || seg === ".."
+        ? seg
+        : encodeURIComponent(seg),
+    )
+    .join("/");
+}
+
 function createTurndown(docParentDir: string): TurndownService {
   const td = new TurndownService({
     headingStyle: "atx",
@@ -98,7 +109,6 @@ function createTurndown(docParentDir: string): TurndownService {
       const normalized = content
         .replace(/^\n+/, "")
         .replace(/\n+$/, "")
-        .replace(/\n{2,}(?=(?: {2})*(?:- \[|[-*+] |\d+\. ))/g, "\n")
         .replace(/\n/gm, "\n  ");
       return `- [${checked ? "x" : " "}] ${normalized}\n`;
     },
@@ -116,9 +126,10 @@ function createTurndown(docParentDir: string): TurndownService {
           const cloudPath = parsed.searchParams.get("path");
           if (cloudPath) {
             const prefix = docParentDir === "/" ? "/" : `${docParentDir}/`;
-            src = cloudPath.startsWith(prefix)
+            const rawRel = cloudPath.startsWith(prefix)
               ? `./${cloudPath.slice(prefix.length)}`
               : cloudPath;
+            src = encodeMarkdownPathSegments(rawRel);
           }
         } catch {
           // Keep original src if URL parsing fails.
@@ -146,6 +157,7 @@ export function RichWysiwygPane({
   const hydratedRef = useRef(false);
   const [hydrated, setHydrated] = useState(false);
   const [hasUnresolvedImages, setHasUnresolvedImages] = useState(false);
+  const [hasOrderedTasks, setHasOrderedTasks] = useState(false);
   const seqRef = useRef(0);
   const lastEmittedRef = useRef<string | null>(null);
   const onChangeRef = useRef(onChange);
@@ -156,9 +168,13 @@ export function RichWysiwygPane({
     [markdown],
   );
   // Keep editor strictly read-only until async hydration completes, or when the document
-  // contains unsupported syntax or unresolved Tauri relative images that Rich mode would lose.
+  // contains unsupported syntax (including marked-detected ordered tasks) or unresolved images.
   const effectiveReadOnly =
-    readOnly || hasAdvanced || !hydrated || hasUnresolvedImages;
+    readOnly ||
+    hasAdvanced ||
+    hasOrderedTasks ||
+    !hydrated ||
+    hasUnresolvedImages;
   const effectiveReadOnlyRef = useRef(effectiveReadOnly);
   effectiveReadOnlyRef.current = effectiveReadOnly;
 
@@ -211,19 +227,23 @@ export function RichWysiwygPane({
 
     const sync = async () => {
       const rawHtml = marked.parse(markdown, { async: false }) as string;
-      const cleanHtml = sanitizeRichEditorHtml(rawHtml);
+      const sanitized = sanitizeRichEditorHtml(rawHtml);
       const parser = new DOMParser();
-      const parsed = parser.parseFromString(cleanHtml, "text/html");
+      const parsed = parser.parseFromString(sanitized.html, "text/html");
       const imgs = Array.from(parsed.querySelectorAll("img"));
-      let unresolvedCount = 0;
+      let unresolvedCount = sanitized.strippedImageCount;
       await Promise.all(
         imgs.map(async (img) => {
           const src = img.getAttribute("src")?.trim();
-          if (!src || isStrictHttpUrl(src)) return;
+          if (!src) {
+            unresolvedCount += 1;
+            return;
+          }
+          if (isStrictHttpUrl(src)) return;
           const cloudPath = resolveRelativeCloudPath(docParentDir, src);
           if (!cloudPath) {
             img.removeAttribute("src");
-            if (isTauri()) unresolvedCount += 1;
+            unresolvedCount += 1;
             return;
           }
           const proxyUrl = await getMediaProxyUrl(cloudPath).catch(() => null);
@@ -243,6 +263,7 @@ export function RichWysiwygPane({
         });
         lastEmittedRef.current = markdown;
         hydratedRef.current = true;
+        setHasOrderedTasks(sanitized.hasOrderedTaskList);
         setHasUnresolvedImages(unresolvedCount > 0);
         setHydrated(true);
       } finally {
@@ -255,7 +276,7 @@ export function RichWysiwygPane({
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-surface)]">
-      {(hasAdvanced || hasUnresolvedImages) && (
+      {(hasAdvanced || hasOrderedTasks || hasUnresolvedImages) && (
         <div
           role="status"
           className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] px-3 py-1.5 text-[11px] text-[var(--text-primary)]"
@@ -266,9 +287,9 @@ export function RichWysiwygPane({
               strokeWidth={1.5}
             />
             <span className="truncate">
-              {hasAdvanced
+              {hasAdvanced || hasOrderedTasks
                 ? "Read-only in Rich mode to protect math, Mermaid diagrams, footnotes, ordered checklists, or raw HTML. Switch to Split mode to edit safely."
-                : "Read-only in Rich mode because a relative image couldn't be resolved. Switch to Split mode to edit without losing image links."}
+                : "Read-only in Rich mode because an image link couldn't be resolved. Switch to Split mode to edit without losing image links."}
             </span>
           </span>
           <button

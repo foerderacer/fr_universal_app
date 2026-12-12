@@ -168,9 +168,13 @@ export function resolveRelativeCloudPath(
   return `/${relParts.join("/")}`;
 }
 
-function enforceUrlAllowlist(html: string): string {
+function enforceUrlAllowlist(html: string): {
+  html: string;
+  strippedImageCount: number;
+} {
   const parser = new DOMParser();
   const parsed = parser.parseFromString(html, "text/html");
+  let strippedImageCount = 0;
 
   for (const el of Array.from(parsed.querySelectorAll("a[href]"))) {
     const href = el.getAttribute("href") ?? "";
@@ -185,10 +189,11 @@ function enforceUrlAllowlist(html: string): string {
     const src = img.getAttribute("src")?.trim() ?? "";
     if (!isStrictHttpUrl(src) && !isSafeRelativeRef(src)) {
       img.removeAttribute("src");
+      strippedImageCount += 1;
     }
   }
 
-  return parsed.body.innerHTML;
+  return { html: parsed.body.innerHTML, strippedImageCount };
 }
 
 export function sanitizeMarkdownHtml(rawHtml: string): string {
@@ -215,17 +220,33 @@ export function sanitizeMarkdownHtml(rawHtml: string): string {
     ALLOW_UNKNOWN_PROTOCOLS: false,
   });
 
-  return enforceUrlAllowlist(clean);
+  return enforceUrlAllowlist(clean).html;
+}
+
+export interface RichEditorSanitizeResult {
+  html: string;
+  hasOrderedTaskList: boolean;
+  strippedImageCount: number;
 }
 
 /**
  * Converts marked's GFM checklist HTML (`<ul><li><input type="checkbox" checked>...`)
  * into TipTap's `taskList` / `taskItem` structure, then runs the strict Markdown sanitizer
  * while retaining only `data-type` and `data-checked` for TipTap task nodes.
+ * Also reports ordered task lists and stripped image sources so Rich mode stays read-only.
  */
-export function sanitizeRichEditorHtml(rawHtml: string): string {
+export function sanitizeRichEditorHtml(
+  rawHtml: string,
+): RichEditorSanitizeResult {
   const preParser = new DOMParser();
   const doc = preParser.parseFromString(rawHtml, "text/html");
+
+  const hasOrderedTaskList = Boolean(
+    doc.querySelector('ol li input[type="checkbox"]'),
+  );
+  const initialImagesWithSrc = Array.from(
+    doc.querySelectorAll("img[src]"),
+  ).filter((img) => Boolean(img.getAttribute("src")?.trim())).length;
 
   for (const ul of Array.from(doc.querySelectorAll("ul"))) {
     const directItems = Array.from(ul.children).filter(
@@ -274,7 +295,22 @@ export function sanitizeRichEditorHtml(rawHtml: string): string {
     ALLOW_UNKNOWN_PROTOCOLS: false,
   });
 
-  return enforceUrlAllowlist(clean);
+  const enforced = enforceUrlAllowlist(clean);
+  const remainingImagesWithSrc = Array.from(
+    new DOMParser()
+      .parseFromString(enforced.html, "text/html")
+      .querySelectorAll("img[src]"),
+  ).filter((img) => Boolean(img.getAttribute("src")?.trim())).length;
+  const strippedImageCount = Math.max(
+    enforced.strippedImageCount,
+    initialImagesWithSrc - remainingImagesWithSrc,
+  );
+
+  return {
+    html: enforced.html,
+    hasOrderedTaskList,
+    strippedImageCount,
+  };
 }
 
 export function hasAdvancedMarkdownSyntax(md: string): boolean {

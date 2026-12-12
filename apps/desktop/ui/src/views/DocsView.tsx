@@ -320,11 +320,15 @@ export function DocsView({
   );
 
   const openDocument = useCallback(
-    (path: string, options?: { skipFlush?: boolean }) => {
+    (path: string, options?: { skipFlushPath?: string }) => {
       const currentActive = tabsRef.current.find(
         (t) => t.path === activePathRef.current,
       );
-      if (!options?.skipFlush && currentActive && currentActive.path !== path) {
+      if (
+        currentActive &&
+        currentActive.path !== path &&
+        currentActive.path !== options?.skipFlushPath
+      ) {
         flushTabDraft(currentActive);
       }
       setConfirmOverwrite(false);
@@ -691,7 +695,9 @@ export function DocsView({
           ).catch(() => {});
         }
         refreshAllNotebooks();
-        openDocument(res.path, { skipFlush: !editedDuringCopy });
+        openDocument(res.path, {
+          skipFlushPath: !editedDuringCopy ? path : undefined,
+        });
       } catch (err) {
         updateTab(path, (t) => ({
           ...t,
