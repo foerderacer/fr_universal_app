@@ -68,11 +68,17 @@ export function ExportDocModal({
     };
   }, []);
 
-  // Reset stale cloud-export feedback if the document was renamed while the modal stayed open
+  // Invalidate any in-flight render/export if the modal unmounts or the target document is renamed
+  const latestDocPathRef = useRef(docPath);
+  const exportSessionRef = useRef(0);
+  latestDocPathRef.current = docPath;
+
   const prevDocPathRef = useRef(docPath);
   useEffect(() => {
     if (prevDocPathRef.current !== docPath) {
       prevDocPathRef.current = docPath;
+      exportSessionRef.current += 1;
+      setBusyAction(null);
       setExportedCloudPath(null);
       setStatusMessage(null);
       setErrorMessage(null);
@@ -100,97 +106,119 @@ export function ExportDocModal({
 
   async function handlePrintPdf() {
     if (busy) return;
+    const targetDocPath = docPath;
+    const sessionAtStart = exportSessionRef.current;
+    const isCurrent = () =>
+      mountedRef.current &&
+      exportSessionRef.current === sessionAtStart &&
+      latestDocPathRef.current === targetDocPath;
+
     setBusyAction("print");
     setErrorMessage(null);
     setStatusMessage(null);
     try {
-      const bodyHtml = await renderExportBodyHtml(markdown, docPath, {
+      const bodyHtml = await renderExportBodyHtml(markdown, targetDocPath, {
         theme: "light",
         hydrateCloudImagesForPrint: true,
       });
-      if (!mountedRef.current) return;
+      if (!isCurrent()) return;
       await printRenderedDocument(
-        title.trim() || deriveDocumentTitle(docPath, headings),
+        title.trim() || deriveDocumentTitle(targetDocPath, headings),
         bodyHtml,
         tocItems,
         includeToc,
       );
-      if (!mountedRef.current) return;
-      setStatusMessage("Print / Save as PDF completed.");
+      if (!isCurrent()) return;
+      setStatusMessage("Sent document to your system print dialog.");
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!isCurrent()) return;
       setErrorMessage(toUserFacingError(err).message);
     } finally {
-      if (mountedRef.current) setBusyAction(null);
+      if (isCurrent()) setBusyAction(null);
     }
   }
 
   async function handleDownloadHtml() {
     if (busy) return;
+    const targetDocPath = docPath;
+    const targetFileName = downloadFileName;
+    const sessionAtStart = exportSessionRef.current;
+    const isCurrent = () =>
+      mountedRef.current &&
+      exportSessionRef.current === sessionAtStart &&
+      latestDocPathRef.current === targetDocPath;
+
     setBusyAction("download");
     setErrorMessage(null);
     setStatusMessage(null);
     try {
-      const bodyHtml = await renderExportBodyHtml(markdown, docPath, {
+      const bodyHtml = await renderExportBodyHtml(markdown, targetDocPath, {
         theme,
         hydrateCloudImagesForPrint: false,
       });
-      if (!mountedRef.current) return;
+      if (!isCurrent()) return;
       const fullHtml = await buildStandaloneDocHtml(
-        title.trim() || deriveDocumentTitle(docPath, headings),
+        title.trim() || deriveDocumentTitle(targetDocPath, headings),
         bodyHtml,
         theme,
         tocItems,
       );
-      if (!mountedRef.current) return;
+      if (!isCurrent()) return;
 
       const blob = new Blob([fullHtml], { type: "text/html;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = downloadFileName;
+      a.download = targetFileName;
       document.body.appendChild(a);
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
 
-      setStatusMessage(`Downloaded standalone HTML as "${downloadFileName}".`);
+      setStatusMessage(`Downloaded standalone HTML as "${targetFileName}".`);
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!isCurrent()) return;
       setErrorMessage(toUserFacingError(err).message);
     } finally {
-      if (mountedRef.current) setBusyAction(null);
+      if (isCurrent()) setBusyAction(null);
     }
   }
 
   async function handleExportToNextcloud() {
     if (busy) return;
+    const targetDocPath = docPath;
+    const sessionAtStart = exportSessionRef.current;
+    const isCurrent = () =>
+      mountedRef.current &&
+      exportSessionRef.current === sessionAtStart &&
+      latestDocPathRef.current === targetDocPath;
+
     setBusyAction("cloud");
     setErrorMessage(null);
     setStatusMessage(null);
     setExportedCloudPath(null);
     try {
-      const bodyHtml = await renderExportBodyHtml(markdown, docPath, {
+      const bodyHtml = await renderExportBodyHtml(markdown, targetDocPath, {
         theme,
         hydrateCloudImagesForPrint: false,
       });
-      if (!mountedRef.current) return;
+      if (!isCurrent()) return;
       const savedPath = await exportDocHtmlToCloud(
-        docPath,
-        title.trim() || deriveDocumentTitle(docPath, headings),
+        targetDocPath,
+        title.trim() || deriveDocumentTitle(targetDocPath, headings),
         bodyHtml,
         theme,
         tocItems,
         overwriteCloud,
       );
-      if (!mountedRef.current) return;
+      if (!isCurrent()) return;
       setExportedCloudPath(savedPath);
       setStatusMessage(`Saved standalone HTML to ${savedPath}.`);
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!isCurrent()) return;
       setErrorMessage(toUserFacingError(err).message);
     } finally {
-      if (mountedRef.current) setBusyAction(null);
+      if (isCurrent()) setBusyAction(null);
     }
   }
 

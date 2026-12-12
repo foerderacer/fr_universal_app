@@ -16,7 +16,7 @@ import {
   ShieldCheck,
   Trash2,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   AppUpdateCheckResult_Serialize,
   UpdateSettingsRequest,
@@ -41,6 +41,12 @@ import {
   setDocsNotebooks,
   setDocsTemplatesFolder,
 } from "../lib/docsClient";
+import {
+  commitWorkspaceOverview,
+  enqueueWorkspaceConfigMutation,
+  getLatestWorkspaceOverview,
+  syncLatestWorkspaceOverview,
+} from "../lib/workspaceConfigQueue";
 import {
   GITHUB_RELEASES_URL,
   checkForAppUpdate,
@@ -121,8 +127,6 @@ export function SettingsView({
     null,
   );
   const mountedRef = useRef(true);
-  const settingsQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const overviewCommitSeqRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -131,19 +135,11 @@ export function SettingsView({
     };
   }, []);
 
-  const enqueueSettingsOp = useCallback((op: () => Promise<void>) => {
-    const next = settingsQueueRef.current.then(op, op);
-    settingsQueueRef.current = next.catch(() => {});
-    return next;
-  }, []);
-
-  const commitOverview = useCallback(
-    (seq: number, updated: WorkspaceOverview_Serialize) => {
-      if (!mountedRef.current || seq !== overviewCommitSeqRef.current) return;
-      onOverviewUpdated(updated);
-    },
-    [onOverviewUpdated],
-  );
+  useEffect(() => {
+    if (!getLatestWorkspaceOverview()) {
+      syncLatestWorkspaceOverview(overview);
+    }
+  }, [overview]);
 
   const anySettingsSaving = saving || savingDocsPref;
 
@@ -187,8 +183,7 @@ export function SettingsView({
     };
     setSaving(true);
     setSavedNotice(false);
-    await enqueueSettingsOp(async () => {
-      overviewCommitSeqRef.current += 1;
+    await enqueueWorkspaceConfigMutation(async () => {
       try {
         await onSave(snapshot);
         if (!mountedRef.current) return;
@@ -205,16 +200,19 @@ export function SettingsView({
   }
 
   async function handleResetUrl() {
+    if (anySettingsSaving) return;
     setSaving(true);
     setSavedNotice(false);
-    try {
-      const updatedUrl = await onResetUrl();
-      setNextcloudUrl(updatedUrl);
-    } catch {
-      // Handled by parent.
-    } finally {
-      setSaving(false);
-    }
+    await enqueueWorkspaceConfigMutation(async () => {
+      try {
+        const updatedUrl = await onResetUrl();
+        if (mountedRef.current) setNextcloudUrl(updatedUrl);
+      } catch {
+        // Handled by parent.
+      } finally {
+        if (mountedRef.current) setSaving(false);
+      }
+    });
   }
 
   async function handleSignOut() {
@@ -225,7 +223,7 @@ export function SettingsView({
     } catch {
       // Handled by parent.
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   }
 
@@ -234,32 +232,38 @@ export function SettingsView({
     setUpdateError(null);
     try {
       const res = await checkForAppUpdate();
-      setUpdateResult(res);
+      if (mountedRef.current) setUpdateResult(res);
       if (res.lastCheckedAt) {
-        onOverviewUpdated({
-          ...overview,
-          config: {
-            ...overview.config,
-            lastUpdateCheckAt: res.lastCheckedAt,
+        const base = getLatestWorkspaceOverview() ?? overview;
+        commitWorkspaceOverview(
+          {
+            ...base,
+            config: {
+              ...base.config,
+              lastUpdateCheckAt: res.lastCheckedAt,
+            },
           },
-        });
+          onOverviewUpdated,
+        );
       }
     } catch (err) {
-      setUpdateError(toUserFacingError(err));
+      if (mountedRef.current) setUpdateError(toUserFacingError(err));
     } finally {
-      setCheckingUpdate(false);
+      if (mountedRef.current) setCheckingUpdate(false);
     }
   }
 
   async function handleResetSkippedVersion() {
     setUpdateError(null);
-    try {
-      const updated = await clearSkippedAppUpdate();
-      onOverviewUpdated(updated);
-      setUpdateResult(null);
-    } catch (err) {
-      setUpdateError(toUserFacingError(err));
-    }
+    await enqueueWorkspaceConfigMutation(async () => {
+      try {
+        const updated = await clearSkippedAppUpdate();
+        commitWorkspaceOverview(updated, onOverviewUpdated);
+        if (mountedRef.current) setUpdateResult(null);
+      } catch (err) {
+        if (mountedRef.current) setUpdateError(toUserFacingError(err));
+      }
+    });
   }
 
   async function handleChangeDocsViewMode(nextMode: string) {
@@ -269,11 +273,10 @@ export function SettingsView({
     setSavingDocsPref(true);
     setDocsPrefError(null);
     setDocsPrefNotice(null);
-    await enqueueSettingsOp(async () => {
-      const seq = ++overviewCommitSeqRef.current;
+    await enqueueWorkspaceConfigMutation(async () => {
       try {
         const updated = await setDocsDefaultViewMode(nextMode);
-        commitOverview(seq, updated);
+        commitWorkspaceOverview(updated, onOverviewUpdated);
         if (mountedRef.current) {
           setDocsPrefNotice("Default Docs view mode saved.");
         }
@@ -294,11 +297,10 @@ export function SettingsView({
     setSavingDocsPref(true);
     setDocsPrefError(null);
     setDocsPrefNotice(null);
-    await enqueueSettingsOp(async () => {
-      const seq = ++overviewCommitSeqRef.current;
+    await enqueueWorkspaceConfigMutation(async () => {
       try {
         const updated = await setDocsTemplatesFolder(normalized);
-        commitOverview(seq, updated);
+        commitWorkspaceOverview(updated, onOverviewUpdated);
         if (mountedRef.current) {
           setDocsTemplatesInput(updated.config.docsTemplatesFolder ?? "");
           setDocsPrefNotice(
@@ -320,19 +322,23 @@ export function SettingsView({
     const raw = newNotebookInput.trim();
     if (!raw) return;
     const normalized = raw.startsWith("/") ? raw : `/${raw}`;
-    if (overview.config.docsNotebooks.includes(normalized)) {
-      setNewNotebookInput("");
-      return;
-    }
-    const nextList = [...overview.config.docsNotebooks, normalized];
     setSavingDocsPref(true);
     setDocsPrefError(null);
     setDocsPrefNotice(null);
-    await enqueueSettingsOp(async () => {
-      const seq = ++overviewCommitSeqRef.current;
+    await enqueueWorkspaceConfigMutation(async () => {
       try {
-        const updated = await setDocsNotebooks(nextList);
-        commitOverview(seq, updated);
+        const currentNotebooks =
+          getLatestWorkspaceOverview()?.config.docsNotebooks ??
+          overview.config.docsNotebooks;
+        if (currentNotebooks.includes(normalized)) {
+          if (mountedRef.current) setNewNotebookInput("");
+          return;
+        }
+        const updated = await setDocsNotebooks([
+          ...currentNotebooks,
+          normalized,
+        ]);
+        commitWorkspaceOverview(updated, onOverviewUpdated);
         if (mountedRef.current) {
           setNewNotebookInput("");
           setDocsPrefNotice(`Added notebook folder ${normalized}.`);
@@ -347,15 +353,17 @@ export function SettingsView({
 
   async function handleRemoveDocsNotebook(folderPath: string) {
     if (anySettingsSaving) return;
-    const next = overview.config.docsNotebooks.filter((p) => p !== folderPath);
     setSavingDocsPref(true);
     setDocsPrefError(null);
     setDocsPrefNotice(null);
-    await enqueueSettingsOp(async () => {
-      const seq = ++overviewCommitSeqRef.current;
+    await enqueueWorkspaceConfigMutation(async () => {
       try {
+        const currentNotebooks =
+          getLatestWorkspaceOverview()?.config.docsNotebooks ??
+          overview.config.docsNotebooks;
+        const next = currentNotebooks.filter((p) => p !== folderPath);
         const updated = await setDocsNotebooks(next);
-        commitOverview(seq, updated);
+        commitWorkspaceOverview(updated, onOverviewUpdated);
         if (mountedRef.current) {
           setDocsPrefNotice(`Removed notebook folder ${folderPath}.`);
         }
@@ -380,7 +388,9 @@ export function SettingsView({
       .filter((x): x is { id: SettingsSection; el: HTMLElement } =>
         Boolean(x.el),
       );
-    if (elements.length === 0) return;
+    if (elements.length === 0 || typeof IntersectionObserver === "undefined") {
+      return;
+    }
 
     const observer = new IntersectionObserver(
       (entries) => {

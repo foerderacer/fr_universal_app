@@ -33,6 +33,7 @@ import {
   hasActiveOverlay,
   isEditableTarget,
 } from "./lib/shortcuts";
+import { syncLatestWorkspaceOverview } from "./lib/workspaceConfigQueue";
 import {
   cancelNextcloudLogin,
   loadWorkspaceOverview,
@@ -115,6 +116,9 @@ export function App() {
   const [overview, setOverview] = useState<WorkspaceOverview_Serialize | null>(
     null,
   );
+  useEffect(() => {
+    syncLatestWorkspaceOverview(overview);
+  }, [overview]);
   const [activeNav, setActiveNav] = useState<ActiveNavItem>("files");
   const [pendingDocPath, setPendingDocPath] = useState<string | null>(null);
   const [pendingRevealPath, setPendingRevealPath] = useState<string | null>(null);

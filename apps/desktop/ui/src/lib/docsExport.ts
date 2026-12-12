@@ -29,18 +29,131 @@ function parentDirFromPath(docPath: string): string {
   return idx <= 0 ? "/" : docPath.slice(0, idx);
 }
 
+function parseIpv6Groups(host: string): number[] | null {
+  if (!host.includes(":")) return null;
+  let working = host;
+  // Convert optional embedded IPv4 tail (e.g. ::ffff:127.0.0.1) into two hex groups
+  const lastColon = working.lastIndexOf(":");
+  const tail = working.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    const octets = tail.split(".").map((part) => Number(part));
+    if (
+      octets.length !== 4 ||
+      octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)
+    ) {
+      return null;
+    }
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    working = `${working.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const halves = working.split("::");
+  if (halves.length > 2) return null;
+
+  const parseSide = (side: string): number[] | null => {
+    if (!side) return [];
+    const parts = side.split(":");
+    const nums: number[] = [];
+    for (const part of parts) {
+      if (!/^[0-9a-f]{1,4}$/i.test(part)) return null;
+      nums.push(Number.parseInt(part, 16));
+    }
+    return nums;
+  };
+
+  const left = parseSide(halves[0] ?? "");
+  const right = halves.length === 2 ? parseSide(halves[1] ?? "") : [];
+  if (!left || !right) return null;
+
+  if (halves.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...Array<number>(missing).fill(0), ...right];
+}
+
+function isLoopbackOrUnspecifiedHost(rawHostname: string): boolean {
+  const host = rawHostname
+    .replace(/^\[|\]$/g, "")
+    .toLowerCase()
+    .replace(/\.+$/, "");
+  if (!host) return true;
+  if (host === "localhost" || host.endsWith(".localhost")) {
+    return true;
+  }
+  if (host === "0.0.0.0" || host.startsWith("127.")) {
+    return true;
+  }
+  const groups = parseIpv6Groups(host);
+  if (groups) {
+    const firstFiveZero =
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0;
+    const isAllZero =
+      firstFiveZero && groups[5] === 0 && groups[6] === 0 && groups[7] === 0;
+    const isLoopbackV6 =
+      firstFiveZero && groups[5] === 0 && groups[6] === 0 && groups[7] === 1;
+    if (isAllZero || isLoopbackV6) {
+      return true;
+    }
+    // IPv4-mapped (::ffff:a.b.c.d) or IPv4-compatible (::a.b.c.d)
+    if (firstFiveZero && (groups[5] === 0xffff || groups[5] === 0)) {
+      const oct0 = (groups[6] >> 8) & 0xff;
+      const oct1 = groups[6] & 0xff;
+      const oct2 = (groups[7] >> 8) & 0xff;
+      const oct3 = groups[7] & 0xff;
+      if (
+        oct0 === 127 ||
+        (oct0 === 0 && oct1 === 0 && oct2 === 0 && oct3 === 0)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function isLoopbackHttpUrl(raw: string): boolean {
   try {
     const parsed = new URL(raw);
-    const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-    return (
-      host === "localhost" ||
-      host === "::1" ||
-      host === "0.0.0.0" ||
-      host.startsWith("127.")
-    );
+    return isLoopbackOrUnspecifiedHost(parsed.hostname);
   } catch {
     return true;
+  }
+}
+
+const EXPORT_DUMMY_BASE = "https://export.invalid/doc/page.html";
+
+export function isSafeStandaloneHref(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (/^mailto:/i.test(trimmed)) return true;
+  if (isStrictHttpUrl(trimmed)) {
+    return !isLoopbackHttpUrl(trimmed);
+  }
+  const strippedTabs = trimmed.replace(/[\t\r\n]/g, "");
+  if (
+    !strippedTabs ||
+    strippedTabs.startsWith("\\") ||
+    strippedTabs.startsWith("//") ||
+    strippedTabs.startsWith("/\\")
+  ) {
+    return false;
+  }
+  try {
+    const resolved = new URL(trimmed, EXPORT_DUMMY_BASE);
+    return (
+      resolved.origin === "https://export.invalid" &&
+      resolved.username === "" &&
+      resolved.password === ""
+    );
+  } catch {
+    return false;
   }
 }
 
@@ -116,12 +229,12 @@ export async function renderExportBodyHtml(
     cb.removeAttribute("aria-label");
   }
 
-  // Strip loopback URLs from links in standalone exports so media-proxy URLs/tokens never leak
+  // Strip loopback and browser-equivalent network-path URLs from links in standalone exports
   if (!options.hydrateCloudImagesForPrint) {
     for (const anchor of Array.from(doc.querySelectorAll("a[href]"))) {
       const href = anchor.getAttribute("href")?.trim();
       if (!href) continue;
-      if (isStrictHttpUrl(href) && isLoopbackHttpUrl(href)) {
+      if (!isSafeStandaloneHref(href)) {
         anchor.removeAttribute("href");
       }
     }
@@ -228,12 +341,15 @@ export function printRenderedDocument(
   bodyHtml: string,
   toc: ExportTocItem[],
   includeToc: boolean,
+  options?: { fallbackCleanupMs?: number },
 ): Promise<void> {
   if (activePrintPromise) {
     return Promise.reject(
       new Error("A print dialog is already open. Close it before printing again."),
     );
   }
+
+  const fallbackCleanupMs = options?.fallbackCleanupMs ?? 1500;
 
   const job = (async () => {
     const existing = document.getElementById("fr-docs-print-root");
@@ -288,8 +404,16 @@ export function printRenderedDocument(
 
     await new Promise<void>((resolve, reject) => {
       let cleaned = false;
+      let sawPrintLifecycle = false;
+      let sawWindowBlur = false;
       let mql: MediaQueryList | null = null;
       let focusTimer: number | null = null;
+      let startupWatchdog: number | null = null;
+      let focusPollInterval: number | null = null;
+
+      const hasDocumentFocus = () =>
+        typeof document.hasFocus === "function" ? document.hasFocus() : true;
+      const focusedAtPrintStart = hasDocumentFocus();
 
       const teardown = () => {
         if (cleaned) return;
@@ -298,14 +422,25 @@ export function printRenderedDocument(
           window.clearTimeout(focusTimer);
           focusTimer = null;
         }
+        if (startupWatchdog !== null) {
+          window.clearTimeout(startupWatchdog);
+          startupWatchdog = null;
+        }
+        if (focusPollInterval !== null) {
+          window.clearInterval(focusPollInterval);
+          focusPollInterval = null;
+        }
         document.body.classList.remove("fr-printing-doc");
         document.title = restoreTitle;
         savedOriginalTitle = null;
         root.remove();
+        window.removeEventListener("beforeprint", onBeforePrint);
         window.removeEventListener("afterprint", finishOk);
+        window.removeEventListener("blur", onWindowBlur);
         window.removeEventListener("focus", onWindowFocus);
         window.removeEventListener("pointerdown", onUserReturn, true);
         window.removeEventListener("keydown", onUserReturn, true);
+        document.removeEventListener("visibilitychange", onVisibilityChange);
         mql?.removeEventListener?.("change", onPrintMediaChange);
       };
 
@@ -315,23 +450,63 @@ export function printRenderedDocument(
         resolve();
       };
 
+      const scheduleFocusFinish = (delayMs: number) => {
+        if (cleaned || focusTimer !== null) return;
+        focusTimer = window.setTimeout(finishOk, delayMs);
+      };
+
+      const onBeforePrint = () => {
+        sawPrintLifecycle = true;
+        if (startupWatchdog !== null) {
+          window.clearTimeout(startupWatchdog);
+          startupWatchdog = null;
+        }
+      };
+
+      const onWindowBlur = () => {
+        sawWindowBlur = true;
+        if (startupWatchdog !== null) {
+          window.clearTimeout(startupWatchdog);
+          startupWatchdog = null;
+        }
+      };
+
       const onPrintMediaChange = (e: MediaQueryListEvent) => {
-        if (!e.matches) finishOk();
+        if (e.matches) {
+          sawPrintLifecycle = true;
+          if (startupWatchdog !== null) {
+            window.clearTimeout(startupWatchdog);
+            startupWatchdog = null;
+          }
+        } else {
+          finishOk();
+        }
       };
 
       const onWindowFocus = () => {
-        if (focusTimer !== null) window.clearTimeout(focusTimer);
-        focusTimer = window.setTimeout(finishOk, 250);
+        scheduleFocusFinish(150);
+      };
+
+      const onVisibilityChange = () => {
+        if (
+          document.visibilityState === "visible" &&
+          (sawWindowBlur || sawPrintLifecycle) &&
+          hasDocumentFocus()
+        ) {
+          scheduleFocusFinish(150);
+        }
       };
 
       const onUserReturn = () => {
-        // Only fires once a native modal print sheet (e.g. macOS WKWebView sheet) has dismissed.
         finishOk();
       };
 
+      window.addEventListener("beforeprint", onBeforePrint);
       window.addEventListener("afterprint", finishOk, { once: true });
+      window.addEventListener("blur", onWindowBlur);
       if (typeof window.matchMedia === "function") {
         mql = window.matchMedia("print");
+        if (mql.matches) sawPrintLifecycle = true;
         mql.addEventListener?.("change", onPrintMediaChange);
       }
 
@@ -339,6 +514,9 @@ export function printRenderedDocument(
         .then(() => printActiveWindow())
         .then(() => {
           if (cleaned) return;
+          if (focusedAtPrintStart && !hasDocumentFocus()) {
+            sawWindowBlur = true;
+          }
           window.addEventListener("focus", onWindowFocus, { once: true });
           window.addEventListener("pointerdown", onUserReturn, {
             once: true,
@@ -348,6 +526,46 @@ export function printRenderedDocument(
             once: true,
             capture: true,
           });
+          document.addEventListener("visibilitychange", onVisibilityChange);
+
+          // Tauri's native print command returns Ok(()) without awaiting sheet dismissal or
+          // surfacing a silent webview print failure. If no print lifecycle or window blur
+          // ever occurs within `fallbackCleanupMs`, tear down so the modal never stays stuck.
+          if (!sawPrintLifecycle && !sawWindowBlur) {
+            startupWatchdog = window.setTimeout(() => {
+              startupWatchdog = null;
+              if (
+                !cleaned &&
+                !sawPrintLifecycle &&
+                !sawWindowBlur &&
+                !mql?.matches &&
+                (!focusedAtPrintStart || hasDocumentFocus())
+              ) {
+                finishOk();
+              }
+            }, fallbackCleanupMs);
+          }
+
+          // Detect native modal print sheet dismissal even if macOS WKWebView omits `afterprint`
+          // and `focus` events when returning key-window status to the app window.
+          const pollMs = Math.max(
+            25,
+            Math.min(250, Math.floor(fallbackCleanupMs / 2)),
+          );
+          focusPollInterval = window.setInterval(() => {
+            if (cleaned) return;
+            if (focusedAtPrintStart && !hasDocumentFocus()) {
+              sawWindowBlur = true;
+              return;
+            }
+            if (
+              (sawWindowBlur || sawPrintLifecycle) &&
+              !mql?.matches &&
+              hasDocumentFocus()
+            ) {
+              scheduleFocusFinish(Math.min(150, pollMs));
+            }
+          }, pollMs);
         })
         .catch((err) => {
           teardown();

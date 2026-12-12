@@ -4,8 +4,9 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use ammonia::UrlRelative;
 use async_trait::async_trait;
@@ -19,7 +20,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use specta::Type;
-use url::Url;
+use url::{Host, Url};
 use uuid::Uuid;
 
 const MAX_NOTEBOOK_DIRS: usize = 80;
@@ -1350,40 +1351,105 @@ fn escape_html(raw: &str) -> String {
     out
 }
 
+fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6
+                    .to_ipv4_mapped()
+                    .or_else(|| v6.to_ipv4())
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+        }
+    }
+}
+
+fn is_blocked_export_host(host: Option<Host<&str>>) -> bool {
+    match host {
+        None => true,
+        Some(Host::Domain(domain)) => {
+            let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+            if normalized.is_empty()
+                || normalized == "localhost"
+                || normalized.ends_with(".localhost")
+            {
+                return true;
+            }
+            normalized.parse::<IpAddr>().is_ok_and(is_blocked_ip)
+        }
+        Some(Host::Ipv4(v4)) => is_blocked_ip(IpAddr::V4(v4)),
+        Some(Host::Ipv6(v6)) => is_blocked_ip(IpAddr::V6(v6)),
+    }
+}
+
 fn is_safe_export_url(raw: &str, allow_mailto: bool) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('\\') {
+    let trimmed = raw.trim_matches(|c: char| c <= '\u{20}');
+    if trimmed.is_empty() {
         return false;
     }
-    if trimmed.starts_with('#') || trimmed.starts_with("./") || trimmed.starts_with("../") {
-        return true;
-    }
     if let Ok(parsed) = Url::parse(trimmed) {
-        let scheme = parsed.scheme();
-        if scheme == "mailto" {
-            return allow_mailto;
-        }
-        if scheme != "http" && scheme != "https" {
-            return false;
-        }
-        let host = parsed
-            .host_str()
-            .unwrap_or("")
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_ascii_lowercase();
-        if host.is_empty()
-            || host == "localhost"
-            || host == "::1"
-            || host == "0.0.0.0"
-            || host.starts_with("127.")
-        {
-            return false;
-        }
+        return match parsed.scheme() {
+            "mailto" => allow_mailto,
+            "http" | "https" => !is_blocked_export_host(parsed.host()),
+            _ => false,
+        };
+    }
+
+    // Relative references must stay strictly on the synthetic same-origin base under WHATWG URL
+    // resolution, rejecting browser-equivalent network-path references such as `//host`, `/\host`,
+    // `\/host`, or tab/newline-obfuscated prefixes.
+    let stripped_tabs: String = trimmed
+        .chars()
+        .filter(|&c| !matches!(c, '\t' | '\r' | '\n'))
+        .collect();
+    if stripped_tabs.is_empty()
+        || stripped_tabs.starts_with('\\')
+        || stripped_tabs.starts_with("//")
+        || stripped_tabs.starts_with("/\\")
+    {
+        return false;
+    }
+
+    static EXPORT_DUMMY_BASE: OnceLock<Url> = OnceLock::new();
+    let base = EXPORT_DUMMY_BASE
+        .get_or_init(|| Url::parse("https://export.invalid/doc/page.html").expect("dummy base"));
+    let Ok(resolved) = base.join(trimmed) else {
+        return false;
+    };
+    resolved.scheme() == "https"
+        && resolved.host_str() == Some("export.invalid")
+        && resolved.port().is_none()
+        && resolved.username().is_empty()
+        && resolved.password().is_none()
+}
+
+fn is_safe_svg_fragment_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("none") {
         return true;
     }
-    let before_slash = trimmed.split(['/', '?', '#']).next().unwrap_or("");
-    !before_slash.contains(':')
+    let Some(inner) = trimmed
+        .strip_prefix("url(")
+        .and_then(|s| s.strip_suffix(')'))
+    else {
+        return false;
+    };
+    let inner = inner.trim();
+    let inner = if let Some(s) = inner.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        s
+    } else if let Some(s) = inner.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        s
+    } else {
+        inner
+    };
+    let Some(frag) = inner.strip_prefix('#') else {
+        return false;
+    };
+    !frag.is_empty()
+        && frag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
 }
 
 /// Sanitizes arbitrary body HTML at the Rust export trust boundary using `ammonia` (html5ever).
@@ -1443,15 +1509,25 @@ pub fn sanitize_export_body_html(raw_html: &str) -> String {
         "tspan",
         "defs",
         "marker",
+        "linearGradient",
         "lineargradient",
+        "radialGradient",
         "radialgradient",
         "stop",
+        "clipPath",
         "clippath",
         "title",
         "desc",
     ];
     builder.add_tags(extra_tags);
-    builder.add_clean_content_tags(["script", "style", "foreignobject", "iframe", "object"]);
+    builder.add_clean_content_tags([
+        "script",
+        "style",
+        "foreignObject",
+        "foreignobject",
+        "iframe",
+        "object",
+    ]);
 
     let generic_attrs = ["id", "class", "title", "aria-label", "aria-hidden", "role"];
     builder.add_generic_attributes(generic_attrs);
@@ -1480,7 +1556,9 @@ pub fn sanitize_export_body_html(raw_html: &str) -> String {
     tag_attrs.insert("mfrac", HashSet::from(["linethickness"]));
     tag_attrs.insert("mstyle", HashSet::from(["mathvariant", "displaystyle"]));
 
+    // html5ever normalizes SVG attribute names to their SVG case (e.g. viewBox, markerWidth, refX).
     let svg_common = [
+        "viewBox",
         "viewbox",
         "width",
         "height",
@@ -1500,11 +1578,13 @@ pub fn sanitize_export_body_html(raw_html: &str) -> String {
         "transform",
         "fill",
         "fill-opacity",
+        "fill-rule",
         "stroke",
         "stroke-width",
         "stroke-dasharray",
         "stroke-linecap",
         "stroke-linejoin",
+        "stroke-miterlimit",
         "stroke-opacity",
         "opacity",
         "text-anchor",
@@ -1515,14 +1595,35 @@ pub fn sanitize_export_body_html(raw_html: &str) -> String {
         "font-size",
         "font-weight",
         "font-family",
+        "letter-spacing",
+        "word-spacing",
+        "preserveAspectRatio",
         "preserveaspectratio",
         "xmlns",
+        "markerWidth",
         "markerwidth",
+        "markerHeight",
         "markerheight",
+        "refX",
         "refx",
+        "refY",
         "refy",
         "orient",
+        "markerUnits",
         "markerunits",
+        "marker-end",
+        "marker-start",
+        "marker-mid",
+        "clip-path",
+        "clip-rule",
+        "clipPathUnits",
+        "gradientUnits",
+        "gradientTransform",
+        "spreadMethod",
+        "textLength",
+        "lengthAdjust",
+        "vector-effect",
+        "shape-rendering",
         "offset",
         "stop-color",
         "stop-opacity",
@@ -1541,9 +1642,12 @@ pub fn sanitize_export_body_html(raw_html: &str) -> String {
         "tspan",
         "defs",
         "marker",
+        "linearGradient",
         "lineargradient",
+        "radialGradient",
         "radialgradient",
         "stop",
+        "clipPath",
         "clippath",
     ] {
         tag_attrs.insert(svg_tag, svg_common.into_iter().collect());
@@ -1572,10 +1676,16 @@ pub fn sanitize_export_body_html(raw_html: &str) -> String {
                 return Some(Cow::Borrowed(""));
             }
         }
+        if matches!(
+            attribute,
+            "marker-end" | "marker-start" | "marker-mid" | "clip-path"
+        ) {
+            return is_safe_svg_fragment_url(value).then_some(Cow::Borrowed(value));
+        }
         if (attribute == "fill" || attribute == "stroke")
             && value.to_ascii_lowercase().contains("url(")
         {
-            return None;
+            return is_safe_svg_fragment_url(value).then_some(Cow::Borrowed(value));
         }
         Some(Cow::Borrowed(value))
     });
@@ -1920,11 +2030,6 @@ fn expect_args_object<'a>(
             }
             Ok(map)
         }
-        Value::Null => {
-            static EMPTY: std::sync::OnceLock<serde_json::Map<String, Value>> =
-                std::sync::OnceLock::new();
-            Ok(EMPTY.get_or_init(serde_json::Map::new))
-        }
         _ => Err(FrError::InvalidInput(
             "Tool arguments must be a JSON object.".into(),
         )),
@@ -1936,7 +2041,7 @@ fn optional_string_arg<'a>(
     key: &str,
 ) -> Result<Option<&'a str>> {
     match map.get(key) {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.as_str())),
         Some(_) => Err(FrError::InvalidInput(format!(
             "Argument '{key}' must be a string."
@@ -2040,7 +2145,7 @@ impl McpToolHandler for DocsListMarkdownFilesTool {
             None => None,
         };
         let max_depth = match map.get("max_depth") {
-            None | Some(Value::Null) => 4usize,
+            None => 4usize,
             Some(Value::Number(num)) => {
                 let Some(val) = num.as_u64() else {
                     return Err(FrError::InvalidInput(format!(
@@ -2864,19 +2969,40 @@ mod tests {
                 line: 8,
             },
         ];
-        let untrusted_body = r#"
+        let untrusted_body = r##"
             <h1 id="overview">Overview</h1>
             <p style="background:url(https://evil.example/track)">Safe body</p>
             <script>alert(1)</script>
             <button class="fr-code-copy">Copy</button>
             <a href="http://127.0.0.1:43210/media?token=secret">Loopback link</a>
+            <a href="http://localhost./dot-local">Dot localhost link</a>
+            <a href="http://sub.localhost./sub-local">Sub localhost link</a>
+            <a href="http://[::ffff:127.0.0.1]:8080/mapped">Mapped IPv6 link</a>
+            <a href="http://[::ffff:7f00:1]/mapped-hex">Mapped hex link</a>
+            <a href="http://[::]/unspec">Unspecified IPv6</a>
+            <a href="/\127.0.0.1/backslash-net">Backslash netpath</a>
+            <a href="&#9;//evil.example/tab-net">Tab netpath</a>
             <a href="https://example.com/spec">Public link</a>
             <img src="http://localhost:8080/secret.png" alt="local">
+            <img src="http://localhost./dot.png" alt="dot">
             <img src="http://[::1]:8080/v6.png" alt="v6">
+            <img src="http://[::ffff:127.0.0.1]/v4mapped.png" alt="v4mapped">
+            <img src="http://2130706433/dec.png" alt="dec">
+            <img src="/\127.0.0.1/media.png" alt="netpath">
             <img src="./assets/plot.png" alt="chart" onerror="alert(1)">
             <math><mfrac><mi>a</mi><mi>b</mi></mfrac></math>
-            <svg viewBox="0 0 10 10"><foreignObject><script>alert(2)</script></foreignObject><rect x="0" y="0" width="10" height="10"/></svg>
-        "#;
+            <svg id="fr-export-mmd-1" viewBox="0 0 240 120" preserveAspectRatio="xMidYMid meet">
+                <defs>
+                    <marker id="arrow-end" viewBox="0 0 10 10" refX="8" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto">
+                        <path d="M 0 0 L 10 5 L 0 10 z"/>
+                    </marker>
+                </defs>
+                <foreignObject><div>dropped-foreign-body</div><script>alert(2)</script></foreignObject>
+                <rect x="0" y="0" width="10" height="10"/>
+                <path d="M 10 60 L 180 60" marker-end="url(#arrow-end)" stroke="#333"/>
+                <path d="M 0 0 L 5 5" marker-end="url(https://evil.example/x.svg#a)"/>
+            </svg>
+        "##;
         let html = build_standalone_html(
             "Chassis \"Rev 4\" <Spec> & Notes",
             untrusted_body,
@@ -2891,20 +3017,37 @@ mod tests {
         assert!(html.contains("Overview &lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(html.contains("href=\"#overview&quot;onclick\""));
         assert!(html.contains("Load &amp; Margin"));
-        // Server-side sanitizer stripped scripts, inline styles, buttons, loopback URLs, foreignObject
+        // Server-side sanitizer stripped scripts, inline styles, buttons, loopback/netpath URLs, foreignObject
         assert!(!html.contains("<script>"));
         assert!(!html.contains("evil.example"));
         assert!(!html.contains("fr-code-copy"));
         assert!(!html.contains("127.0.0.1"));
         assert!(!html.contains("localhost:8080"));
+        assert!(!html.contains("localhost."));
         assert!(!html.contains("[::1]"));
+        assert!(!html.contains("::ffff:"));
+        assert!(!html.contains("http://[::]"));
+        assert!(!html.contains("2130706433"));
+        assert!(!html.contains("backslash-net"));
+        assert!(!html.contains("tab-net"));
+        assert!(!html.contains("media.png"));
         assert!(!html.contains("onerror="));
         assert!(!html.contains("foreignobject"));
-        // Safe content preserved
+        assert!(!html.contains("foreignObject"));
+        assert!(!html.contains("dropped-foreign-body"));
+        // Safe content & Mermaid SVG geometry/arrowheads preserved
         assert!(html.contains("https://example.com/spec"));
         assert!(html.contains("./assets/plot.png"));
         assert!(html.contains("<mfrac>"));
         assert!(html.contains("<rect"));
+        assert!(html.contains("viewBox=\"0 0 240 120\""));
+        assert!(html.contains("preserveAspectRatio=\"xMidYMid meet\""));
+        assert!(html.contains("markerWidth=\"11\""));
+        assert!(html.contains("markerHeight=\"11\""));
+        assert!(html.contains("refX=\"8\""));
+        assert!(html.contains("refY=\"5\""));
+        assert!(html.contains("markerUnits=\"userSpaceOnUse\""));
+        assert!(html.contains("marker-end=\"url(#arrow-end)\""));
         // Dark theme matches app tokens & print palette overrides dark text tokens
         assert!(html.contains("--accent: #5e6ad2;"));
         assert!(html.contains(":root, html.dark {"));
@@ -3020,7 +3163,32 @@ mod tests {
             .unwrap_err();
         assert!(matches!(bad_ext, FrError::InvalidInput(_)));
 
-        // Strict schema enforcement rejects mistyped arguments & unknown keys
+        // Strict schema enforcement rejects explicit nulls, mistyped arguments & unknown keys
+        assert!(matches!(
+            list_nb.call(json!(null)).await.unwrap_err(),
+            FrError::InvalidInput(_)
+        ));
+        assert!(matches!(
+            create
+                .call(json!({ "path": "/Docs/null-content.md", "content": null }))
+                .await
+                .unwrap_err(),
+            FrError::InvalidInput(_)
+        ));
+        assert!(matches!(
+            create
+                .call(json!({ "path": "/Docs/null-title.md", "title": null }))
+                .await
+                .unwrap_err(),
+            FrError::InvalidInput(_)
+        ));
+        assert!(matches!(
+            create
+                .call(json!({ "path": "/Docs/null-tpl.md", "template_id": null }))
+                .await
+                .unwrap_err(),
+            FrError::InvalidInput(_)
+        ));
         assert!(matches!(
             create
                 .call(json!({ "path": "/Docs/bad-type.md", "content": 123 }))
@@ -3061,6 +3229,24 @@ mod tests {
         // Listing Markdown files finds the newly created notes and enforces folder/max_depth schema
         let list_files = registry.get("docs_list_markdown_files").expect("tool");
         assert!(!list_files.is_write());
+        assert!(matches!(
+            list_files.call(json!(null)).await.unwrap_err(),
+            FrError::InvalidInput(_)
+        ));
+        assert!(matches!(
+            list_files
+                .call(json!({ "folder": null }))
+                .await
+                .unwrap_err(),
+            FrError::InvalidInput(_)
+        ));
+        assert!(matches!(
+            list_files
+                .call(json!({ "max_depth": null }))
+                .await
+                .unwrap_err(),
+            FrError::InvalidInput(_)
+        ));
         assert!(matches!(
             list_files.call(json!({ "folder": 42 })).await.unwrap_err(),
             FrError::InvalidInput(_)

@@ -2852,18 +2852,25 @@ pub async fn set_prusaslicer_path(
         }
     }
 
-    // Persist atomically to disk BEFORE updating in-memory config so RAM and disk never diverge.
-    let mut candidate = state.current_config();
-    candidate.prusaslicer_path = cleaned.clone();
-    let candidate_to_save = candidate.clone();
-    let store = state.config_store.clone();
-    tokio::task::spawn_blocking(move || store.save(&candidate_to_save))
-        .await
-        .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
-        .map_err(UserFacingError::from)?;
-    if let Ok(mut guard) = state.config.lock() {
+    // Serialize config read-modify-save-commit under `state.config` mutex so concurrent
+    // preference saves (e.g. Docs settings & slicer path) never overwrite each other or diverge.
+    {
+        let mut guard = state
+            .config
+            .lock()
+            .map_err(|_| lock_error("Mutex poisoned while saving PrusaSlicer path"))?;
+        let mut candidate = guard.clone();
+        candidate.prusaslicer_path = cleaned.clone();
+        state
+            .config_store
+            .save(&candidate)
+            .map_err(UserFacingError::from)?;
         *guard = candidate;
     }
+
+    state.events.publish(AppEvent::ConfigUpdated {
+        timestamp: Utc::now(),
+    });
 
     Ok(detect_prusaslicer_binary(cleaned.as_deref()).await)
 }

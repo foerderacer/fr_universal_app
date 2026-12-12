@@ -12,14 +12,23 @@ vi.mock("@tauri-apps/api/core", async (importOriginal) => {
   };
 });
 
-import { commands } from "../../bindings/tauri";
+import { commands, type WorkspaceOverview_Serialize } from "../../bindings/tauri";
 import {
   deriveCloudExportPath,
   deriveDocumentTitle,
   deriveExportFileName,
+  isSafeStandaloneHref,
   printRenderedDocument,
   renderExportBodyHtml,
 } from "../../lib/docsExport";
+import * as mermaidClient from "../../lib/mermaidClient";
+import {
+  commitWorkspaceOverview,
+  enqueueWorkspaceConfigMutation,
+  getLatestWorkspaceOverview,
+  resetWorkspaceConfigQueueForTests,
+} from "../../lib/workspaceConfigQueue";
+import { SettingsView } from "../../views/SettingsView";
 import { ExportDocModal } from "./ExportDocModal";
 
 (
@@ -31,6 +40,7 @@ let root: Root;
 
 beforeEach(() => {
   tauriMockState.isTauri = false;
+  resetWorkspaceConfigQueueForTests();
   document.title = "FR Universal App";
   host = document.createElement("div");
   document.body.appendChild(host);
@@ -39,6 +49,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   tauriMockState.isTauri = false;
+  resetWorkspaceConfigQueueForTests();
   vi.restoreAllMocks();
   document.getElementById("fr-docs-print-root")?.remove();
   document.body.classList.remove("fr-printing-doc");
@@ -78,7 +89,16 @@ describe("Phase 4 Docs export & print helpers", () => {
       "",
       "![Local asset](./assets/plot.png)",
       "![Leaked loopback](http://127.0.0.1:43210/media?path=/secret&token=abc)",
+      "![Dot localhost](http://localhost./secret-dot.png)",
+      "![Mapped IPv6](http://[::ffff:127.0.0.1]:43210/v4mapped.png)",
+      "![Mapped hex IPv6](http://[::ffff:7f00:1]/v4hex.png)",
+      "![Decimal loopback](http://2130706433/dec.png)",
       "[Leaked link](http://127.0.0.1:43210/media?path=/doc&token=xyz)",
+      "[Dot localhost link](http://localhost./doc-dot)",
+      "[Sub localhost link](http://sub.localhost./doc-sub)",
+      "[Mapped IPv6 link](http://[::ffff:127.0.0.1]:8080/doc-mapped)",
+      "[Unspecified IPv6 link](http://[::]/doc-unspec)",
+      "[Proto-relative loopback](//localhost./doc-netpath)",
       "[Public link](https://example.com/spec)",
       "![Public](https://example.com/chart.png)",
     ].join("\n");
@@ -94,13 +114,70 @@ describe("Phase 4 Docs export & print helpers", () => {
     expect(html).not.toContain("data-task-nonce");
     expect(html).toContain('disabled=""');
 
-    // Relative asset and public URLs preserved; loopback proxy URLs stripped from both img and a
+    // Relative asset and public URLs preserved; all loopback/netpath variants stripped
     expect(html).toContain("./assets/plot.png");
     expect(html).toContain("https://example.com/chart.png");
     expect(html).toContain("https://example.com/spec");
     expect(html).not.toContain("127.0.0.1");
+    expect(html).not.toContain("localhost.");
+    expect(html).not.toContain("::ffff:");
+    expect(html).not.toContain("http://[::]");
+    expect(html).not.toContain("2130706433");
+    expect(html).not.toContain("doc-netpath");
     expect(html).not.toContain("token=abc");
     expect(html).not.toContain("token=xyz");
+
+    // Direct URL policy checks for browser-equivalent network-path references
+    expect(isSafeStandaloneHref("/\\127.0.0.1/media")).toBe(false);
+    expect(isSafeStandaloneHref("\\/localhost/media")).toBe(false);
+    expect(isSafeStandaloneHref("\t//evil.example/x")).toBe(false);
+    expect(isSafeStandaloneHref("http://[::ffff:0.0.0.0]/x")).toBe(false);
+    expect(isSafeStandaloneHref("./assets/plot.png")).toBe(true);
+    expect(isSafeStandaloneHref("https://example.com/spec")).toBe(true);
+  });
+
+  it("auto-cleans native Tauri print jobs if no afterprint/focus event arrives or after modal blur/return", async () => {
+    tauriMockState.isTauri = true;
+    document.title = "Workspace Title";
+    let focused = true;
+    vi.spyOn(document, "hasFocus").mockImplementation(() => focused);
+    const printCmdSpy = vi
+      .spyOn(commands, "printActiveWindow")
+      .mockResolvedValue(undefined as never);
+
+    // Case A: Tauri returns Ok(()) without opening a sheet or firing any DOM print event
+    await printRenderedDocument("Native Doc", "<p>Body</p>", [], false, {
+      fallbackCleanupMs: 40,
+    });
+    expect(printCmdSpy).toHaveBeenCalledTimes(1);
+    expect(document.getElementById("fr-docs-print-root")).toBeNull();
+    expect(document.body.classList.contains("fr-printing-doc")).toBe(false);
+    expect(document.title).toBe("Workspace Title");
+
+    // Case B: Native modal sheet blurs window upon print, then closes without firing focus or afterprint
+    printCmdSpy.mockImplementationOnce(async () => {
+      focused = false;
+      window.dispatchEvent(new Event("blur"));
+      return null;
+    });
+    const nativeJob = printRenderedDocument(
+      "Modal Sheet Doc",
+      "<p>Sheet body</p>",
+      [],
+      false,
+      { fallbackCleanupMs: 40 },
+    );
+    await new Promise((r) => window.setTimeout(r, 70));
+    // Still mounted while sheet holds focus
+    expect(document.getElementById("fr-docs-print-root")).not.toBeNull();
+    expect(document.title).toBe("Modal Sheet Doc");
+
+    // Native sheet closes -> window regains focus state without firing DOM focus/afterprint
+    focused = true;
+    await nativeJob;
+    expect(document.getElementById("fr-docs-print-root")).toBeNull();
+    expect(document.body.classList.contains("fr-printing-doc")).toBe(false);
+    expect(document.title).toBe("Workspace Title");
   });
 
   it("cleans up print DOM and title immediately if print throws, and guards overlapping nonblocking prints", async () => {
@@ -213,5 +290,225 @@ describe("Phase 4 Docs export & print helpers", () => {
     });
     expect(onReveal).toHaveBeenCalledWith("/Docs/spec.html");
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels stale cloud export and feedback when the target document is renamed mid-render or mid-upload", async () => {
+    tauriMockState.isTauri = true;
+
+    // Case 1: Rename arrives while Mermaid rendering is still paused -> must NOT write old.html
+    let resolveMermaid!: (svg: string) => void;
+    vi.spyOn(mermaidClient, "renderMermaidIsolated").mockImplementation(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveMermaid = resolve;
+        }),
+    );
+    const exportSpy = vi
+      .spyOn(commands, "exportDocHtmlToCloud")
+      .mockResolvedValue("/Docs/old.html");
+
+    await act(async () => {
+      root.render(
+        <ExportDocModal
+          docPath="/Docs/old.md"
+          markdown={"# Diagram\n\n```mermaid\nflowchart TD\n  A --> B\n```"}
+          onClose={() => {}}
+        />,
+      );
+    });
+
+    const saveCloudBtn = Array.from(document.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("Save to Cloud"),
+    ) as HTMLButtonElement;
+
+    await act(async () => {
+      saveCloudBtn.click();
+    });
+
+    // Rename document to new.md while renderExportBodyHtml is still awaiting Mermaid
+    await act(async () => {
+      root.render(
+        <ExportDocModal
+          docPath="/Docs/new.md"
+          markdown={"# Diagram\n\n```mermaid\nflowchart TD\n  A --> B\n```"}
+          onClose={() => {}}
+        />,
+      );
+    });
+
+    await act(async () => {
+      resolveMermaid('<svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>');
+    });
+
+    expect(exportSpy).not.toHaveBeenCalled();
+
+    // Case 2: Rename arrives while exportDocHtmlToCloud is in flight -> must NOT show stale old.html feedback
+    vi.spyOn(mermaidClient, "renderMermaidIsolated").mockResolvedValue(
+      '<svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>',
+    );
+    let resolveUpload!: (path: string) => void;
+    exportSpy.mockImplementation(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveUpload = resolve;
+        }),
+    );
+
+    const saveBtn2 = Array.from(document.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("Save to Cloud"),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      saveBtn2.click();
+    });
+    expect(exportSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root.render(
+        <ExportDocModal
+          docPath="/Docs/renamed-again.md"
+          markdown={"# Diagram"}
+          onClose={() => {}}
+        />,
+      );
+    });
+    await act(async () => {
+      resolveUpload("/Docs/new.html");
+    });
+
+    expect(document.querySelector('[role="status"]')).toBeNull();
+  });
+
+  it("commits a successful SettingsView Docs notebook save even after Settings unmounts and serializes follow-up Docs edits", async () => {
+    tauriMockState.isTauri = true;
+
+    const makeOverview = (
+      docsNotebooks: string[],
+    ): WorkspaceOverview_Serialize => ({
+      appVersion: "0.1.0",
+      platform: "windows",
+      config: {
+        nextcloudUrl: "https://cloud.example.com",
+        nextcloudLoginName: "alice",
+        cacheLimitMb: 2048,
+        mcpServerEnabled: false,
+        mcpServerPort: 38451,
+        mcpRequireWriteApproval: true,
+        theme: "system",
+        pinnedFolders: [],
+        financeFolder: "/Finance",
+        docsNotebooks,
+        docsTemplatesFolder: null,
+        docsDefaultViewMode: "split",
+        prusaslicerPath: null,
+        skippedUpdateVersion: null,
+        lastUpdateCheckAt: null,
+      },
+      connectionStatus: {
+        state: "connected",
+        serverUrl: "https://cloud.example.com",
+        loginName: "alice",
+      },
+      accountInfo: null,
+      defaultNextcloudUrl: "https://cloud.example.com",
+      loginPendingUrl: null,
+      modules: [],
+      mcpServer: {
+        enabled: false,
+        bindHost: "127.0.0.1",
+        port: 38451,
+        requireWriteApproval: true,
+      },
+      startupError: null,
+    });
+
+    let resolveFirstSave!: (ov: WorkspaceOverview_Serialize) => void;
+    const setNotebooksSpy = vi
+      .spyOn(commands, "setDocsNotebooks")
+      .mockImplementationOnce(
+        () =>
+          new Promise<WorkspaceOverview_Serialize>((resolve) => {
+            resolveFirstSave = resolve;
+          }),
+      )
+      .mockImplementationOnce(async (folders) => makeOverview(folders));
+
+    const committedOverviews: WorkspaceOverview_Serialize[] = [];
+    const onOverviewUpdated = (ov: WorkspaceOverview_Serialize) => {
+      committedOverviews.push(ov);
+    };
+
+    await act(async () => {
+      root.render(
+        <SettingsView
+          overview={makeOverview(["/Docs"])}
+          onSave={async () => {}}
+          onResetUrl={async () => "https://cloud.example.com"}
+          onSignOut={async () => {}}
+          onOverviewUpdated={onOverviewUpdated}
+          onOpenUpdateDialog={() => {}}
+          error={null}
+          onClearError={() => {}}
+          sidebarOpen={true}
+          onToggleSidebar={() => {}}
+          quickChatInspector={null}
+          onToggleInspector={() => {}}
+        />,
+      );
+    });
+
+    const nbInput = document.querySelector(
+      'input[aria-label="Add notebook folder path"]',
+    ) as HTMLInputElement;
+    expect(nbInput).not.toBeNull();
+
+    await act(async () => {
+      const valueSetter = Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      )?.set;
+      valueSetter?.call(nbInput, "/Work");
+      nbInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    const addBtn = Array.from(document.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Add Folder"),
+    ) as HTMLButtonElement;
+    expect(addBtn).toBeDefined();
+
+    await act(async () => {
+      addBtn.click();
+    });
+    expect(setNotebooksSpy).toHaveBeenCalledWith(["/Docs", "/Work"]);
+
+    // Navigate away to Docs -> SettingsView unmounts while save is still pending
+    await act(async () => {
+      root.unmount();
+    });
+
+    // Queue a follow-up DocsView notebook add while the Settings save is still in flight
+    const followUp = enqueueWorkspaceConfigMutation(async () => {
+      const current = getLatestWorkspaceOverview()?.config.docsNotebooks ?? [
+        "/Docs",
+      ];
+      const updated = await commands.setDocsNotebooks([...current, "/Personal"]);
+      commitWorkspaceOverview(updated, onOverviewUpdated);
+    });
+
+    // Resolve the SettingsView save after Settings has unmounted
+    await act(async () => {
+      resolveFirstSave(makeOverview(["/Docs", "/Work"]));
+      await followUp;
+    });
+
+    // Both commits reached App in order and the second save preserved /Work
+    expect(committedOverviews.map((o) => o.config.docsNotebooks)).toEqual([
+      ["/Docs", "/Work"],
+      ["/Docs", "/Work", "/Personal"],
+    ]);
+    expect(setNotebooksSpy).toHaveBeenNthCalledWith(2, [
+      "/Docs",
+      "/Work",
+      "/Personal",
+    ]);
   });
 });

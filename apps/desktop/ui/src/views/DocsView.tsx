@@ -113,6 +113,11 @@ import {
 import { MOD_KEY } from "../lib/platform";
 import { handleToolbarKeyDown, hasActiveOverlay } from "../lib/shortcuts";
 import { toUserFacingError } from "../lib/workspaceClient";
+import {
+  commitWorkspaceOverview,
+  enqueueWorkspaceConfigMutation,
+  getLatestWorkspaceOverview,
+} from "../lib/workspaceConfigQueue";
 
 const SPLIT_RATIO_KEY = "fr.docs.splitRatio.v1";
 const SYNC_SCROLL_KEY = "fr.docs.syncScroll.v1";
@@ -1076,15 +1081,19 @@ export function DocsView({
   const handleAddNotebook = useCallback(
     async (folderPath: string) => {
       setGlobalError(null);
-      try {
-        const nextFolders = notebooks.includes(folderPath)
-          ? notebooks
-          : [...notebooks, folderPath];
-        const overview = await setDocsNotebooks(nextFolders);
-        onOverviewUpdated(overview);
-      } catch (err) {
-        setGlobalError(toUserFacingError(err));
-      }
+      await enqueueWorkspaceConfigMutation(async () => {
+        try {
+          const current =
+            getLatestWorkspaceOverview()?.config.docsNotebooks ?? notebooks;
+          const nextFolders = current.includes(folderPath)
+            ? current
+            : [...current, folderPath];
+          const overview = await setDocsNotebooks(nextFolders);
+          commitWorkspaceOverview(overview, onOverviewUpdated);
+        } catch (err) {
+          setGlobalError(toUserFacingError(err));
+        }
+      });
     },
     [notebooks, onOverviewUpdated],
   );
@@ -1092,13 +1101,17 @@ export function DocsView({
   const handleRemoveNotebook = useCallback(
     async (folderPath: string) => {
       setGlobalError(null);
-      try {
-        const nextFolders = notebooks.filter((f) => f !== folderPath);
-        const overview = await setDocsNotebooks(nextFolders);
-        onOverviewUpdated(overview);
-      } catch (err) {
-        setGlobalError(toUserFacingError(err));
-      }
+      await enqueueWorkspaceConfigMutation(async () => {
+        try {
+          const current =
+            getLatestWorkspaceOverview()?.config.docsNotebooks ?? notebooks;
+          const nextFolders = current.filter((f) => f !== folderPath);
+          const overview = await setDocsNotebooks(nextFolders);
+          commitWorkspaceOverview(overview, onOverviewUpdated);
+        } catch (err) {
+          setGlobalError(toUserFacingError(err));
+        }
+      });
     },
     [notebooks, onOverviewUpdated],
   );
@@ -1597,8 +1610,10 @@ export function DocsView({
 
   const handleUpdateTemplatesFolder = useCallback(
     async (folderPath: string | null) => {
-      const updated = await setDocsTemplatesFolder(folderPath);
-      onOverviewUpdated(updated);
+      await enqueueWorkspaceConfigMutation(async () => {
+        const updated = await setDocsTemplatesFolder(folderPath);
+        commitWorkspaceOverview(updated, onOverviewUpdated);
+      });
     },
     [onOverviewUpdated],
   );
@@ -2643,7 +2658,7 @@ export function DocsView({
           if (!exportTab) return null;
           return (
             <ExportDocModal
-              key={activeWizard.instanceId}
+              key={`${activeWizard.instanceId}:${exportTab.path}`}
               docPath={exportTab.path}
               markdown={exportTab.content}
               onRevealInFiles={onRevealInFiles}
