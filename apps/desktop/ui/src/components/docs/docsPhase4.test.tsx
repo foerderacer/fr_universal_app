@@ -27,6 +27,7 @@ import {
   enqueueWorkspaceConfigMutation,
   getLatestWorkspaceOverview,
   resetWorkspaceConfigQueueForTests,
+  seedWorkspaceOverviewIfUnset,
 } from "../../lib/workspaceConfigQueue";
 import { SettingsView } from "../../views/SettingsView";
 import { ExportDocModal } from "./ExportDocModal";
@@ -100,7 +101,9 @@ describe("Phase 4 Docs export & print helpers", () => {
       "[Unspecified IPv6 link](http://[::]/doc-unspec)",
       "[Proto-relative loopback](//localhost./doc-netpath)",
       "[Public link](https://example.com/spec)",
+      "[Numeric label host](https://127.example.com/spec)",
       "![Public](https://example.com/chart.png)",
+      "![Numeric label img](https://127.example.com/chart.png)",
     ].join("\n");
 
     const html = await renderExportBodyHtml(md, "/Docs/report.md", {
@@ -114,10 +117,12 @@ describe("Phase 4 Docs export & print helpers", () => {
     expect(html).not.toContain("data-task-nonce");
     expect(html).toContain('disabled=""');
 
-    // Relative asset and public URLs preserved; all loopback/netpath variants stripped
+    // Relative asset and public URLs (including DNS label 127.example.com) preserved; loopback stripped
     expect(html).toContain("./assets/plot.png");
     expect(html).toContain("https://example.com/chart.png");
     expect(html).toContain("https://example.com/spec");
+    expect(html).toContain("https://127.example.com/spec");
+    expect(html).toContain("https://127.example.com/chart.png");
     expect(html).not.toContain("127.0.0.1");
     expect(html).not.toContain("localhost.");
     expect(html).not.toContain("::ffff:");
@@ -127,34 +132,115 @@ describe("Phase 4 Docs export & print helpers", () => {
     expect(html).not.toContain("token=abc");
     expect(html).not.toContain("token=xyz");
 
-    // Direct URL policy checks for browser-equivalent network-path references
+    // Direct URL policy checks for browser-equivalent network-path references & DNS 127 labels
     expect(isSafeStandaloneHref("/\\127.0.0.1/media")).toBe(false);
     expect(isSafeStandaloneHref("\\/localhost/media")).toBe(false);
     expect(isSafeStandaloneHref("\t//evil.example/x")).toBe(false);
     expect(isSafeStandaloneHref("http://[::ffff:0.0.0.0]/x")).toBe(false);
+    expect(isSafeStandaloneHref("https://127.example.com/spec")).toBe(true);
     expect(isSafeStandaloneHref("./assets/plot.png")).toBe(true);
     expect(isSafeStandaloneHref("https://example.com/spec")).toBe(true);
   });
 
-  it("auto-cleans native Tauri print jobs if no afterprint/focus event arrives or after modal blur/return", async () => {
+  it("calls renderMermaidIsolated with (renderId, source, theme) in the right argument order during export", async () => {
+    const mermaidSpy = vi
+      .spyOn(mermaidClient, "renderMermaidIsolated")
+      .mockResolvedValue(
+        '<svg id="fr-export-mmd-1" viewBox="0 0 100 50"><rect width="100" height="50"/></svg>',
+      );
+
+    const html = await renderExportBodyHtml(
+      "```mermaid\nflowchart TD\n  A --> B\n```",
+      "/Docs/flow.md",
+      { theme: "dark", hydrateCloudImagesForPrint: false },
+    );
+
+    expect(mermaidSpy).toHaveBeenCalledTimes(1);
+    const [renderId, source, theme] = mermaidSpy.mock.calls[0]!;
+    expect(renderId).toMatch(/^fr-export-mmd-\d+$/);
+    expect(source).toContain("flowchart TD");
+    expect(source).toContain("A --> B");
+    expect(theme).toBe("dark");
+    expect(html).toContain('viewBox="0 0 100 50"');
+    expect(html).not.toContain("fr-mermaid-error");
+  });
+
+  it("auto-cleans native Tauri print jobs without tearing down during active print media and reports silent no-ops honestly", async () => {
     tauriMockState.isTauri = true;
     document.title = "Workspace Title";
     let focused = true;
     vi.spyOn(document, "hasFocus").mockImplementation(() => focused);
     const printCmdSpy = vi
       .spyOn(commands, "printActiveWindow")
-      .mockResolvedValue(undefined as never);
+      .mockResolvedValue(null);
 
-    // Case A: Tauri returns Ok(()) without opening a sheet or firing any DOM print event
-    await printRenderedDocument("Native Doc", "<p>Body</p>", [], false, {
-      fallbackCleanupMs: 40,
-    });
+    // Case A: Tauri returns Ok(()) without opening a sheet or firing any DOM print event -> no_dialog_detected
+    const noDialogOutcome = await printRenderedDocument(
+      "Native Doc",
+      "<p>Body</p>",
+      [],
+      false,
+      { fallbackCleanupMs: 40 },
+    );
+    expect(noDialogOutcome).toBe("no_dialog_detected");
     expect(printCmdSpy).toHaveBeenCalledTimes(1);
     expect(document.getElementById("fr-docs-print-root")).toBeNull();
     expect(document.body.classList.contains("fr-printing-doc")).toBe(false);
     expect(document.title).toBe("Workspace Title");
 
-    // Case B: Native modal sheet blurs window upon print, then closes without firing focus or afterprint
+    // Case B: While matchMedia("print").matches is true, focus must NOT tear down print root
+    let printMediaMatches = false;
+    const mqlListeners = new Set<(e: MediaQueryListEvent) => void>();
+    const fakeMql = {
+      get matches() {
+        return printMediaMatches;
+      },
+      media: "print",
+      addEventListener: (_: string, fn: (e: MediaQueryListEvent) => void) => {
+        mqlListeners.add(fn);
+      },
+      removeEventListener: (
+        _: string,
+        fn: (e: MediaQueryListEvent) => void,
+      ) => {
+        mqlListeners.delete(fn);
+      },
+    } as unknown as MediaQueryList;
+    const prevMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockReturnValue(fakeMql);
+
+    try {
+      printCmdSpy.mockImplementationOnce(async () => {
+        printMediaMatches = true;
+        for (const fn of mqlListeners) {
+          fn({ matches: true } as MediaQueryListEvent);
+        }
+        return null;
+      });
+      const mediaJob = printRenderedDocument(
+        "Print Media Active Doc",
+        "<p>Media body</p>",
+        [],
+        false,
+        { fallbackCleanupMs: 40 },
+      );
+      await Promise.resolve();
+      window.dispatchEvent(new Event("focus"));
+      await new Promise((r) => window.setTimeout(r, 200));
+      expect(document.getElementById("fr-docs-print-root")).not.toBeNull();
+      expect(document.title).toBe("Print Media Active Doc");
+
+      printMediaMatches = false;
+      for (const fn of mqlListeners) {
+        fn({ matches: false } as MediaQueryListEvent);
+      }
+      expect(await mediaJob).toBe("completed");
+      expect(document.getElementById("fr-docs-print-root")).toBeNull();
+    } finally {
+      window.matchMedia = prevMatchMedia;
+    }
+
+    // Case C: Native modal sheet blurs window upon print, then closes without firing focus or afterprint
     printCmdSpy.mockImplementationOnce(async () => {
       focused = false;
       window.dispatchEvent(new Event("blur"));
@@ -174,7 +260,7 @@ describe("Phase 4 Docs export & print helpers", () => {
 
     // Native sheet closes -> window regains focus state without firing DOM focus/afterprint
     focused = true;
-    await nativeJob;
+    expect(await nativeJob).toBe("completed");
     expect(document.getElementById("fr-docs-print-root")).toBeNull();
     expect(document.body.classList.contains("fr-printing-doc")).toBe(false);
     expect(document.title).toBe("Workspace Title");
@@ -342,7 +428,8 @@ describe("Phase 4 Docs export & print helpers", () => {
 
     expect(exportSpy).not.toHaveBeenCalled();
 
-    // Case 2: Rename arrives while exportDocHtmlToCloud is in flight -> must NOT show stale old.html feedback
+    // Case 2: Rename arrives while exportDocHtmlToCloud is in flight -> reports stale completion to parent instead of silently hiding write
+    const onCloudExportCompleted = vi.fn();
     vi.spyOn(mermaidClient, "renderMermaidIsolated").mockResolvedValue(
       '<svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>',
     );
@@ -353,6 +440,17 @@ describe("Phase 4 Docs export & print helpers", () => {
           resolveUpload = resolve;
         }),
     );
+
+    await act(async () => {
+      root.render(
+        <ExportDocModal
+          docPath="/Docs/new.md"
+          markdown={"# Diagram"}
+          onCloudExportCompleted={onCloudExportCompleted}
+          onClose={() => {}}
+        />,
+      );
+    });
 
     const saveBtn2 = Array.from(document.querySelectorAll("button")).find(
       (b) => b.textContent?.includes("Save to Cloud"),
@@ -367,6 +465,7 @@ describe("Phase 4 Docs export & print helpers", () => {
         <ExportDocModal
           docPath="/Docs/renamed-again.md"
           markdown={"# Diagram"}
+          onCloudExportCompleted={onCloudExportCompleted}
           onClose={() => {}}
         />,
       );
@@ -376,6 +475,11 @@ describe("Phase 4 Docs export & print helpers", () => {
     });
 
     expect(document.querySelector('[role="status"]')).toBeNull();
+    expect(onCloudExportCompleted).toHaveBeenCalledWith(
+      "/Docs/new.html",
+      "/Docs/new.md",
+      true,
+    );
   });
 
   it("commits a successful SettingsView Docs notebook save even after Settings unmounts and serializes follow-up Docs edits", async () => {
@@ -494,11 +598,18 @@ describe("Phase 4 Docs export & print helpers", () => {
       commitWorkspaceOverview(updated, onOverviewUpdated);
     });
 
-    // Resolve the SettingsView save after Settings has unmounted
+    // Resolve the SettingsView save after Settings has unmounted, then confirm a late seed cannot roll back latest snapshot
     await act(async () => {
       resolveFirstSave(makeOverview(["/Docs", "/Work"]));
       await followUp;
     });
+
+    seedWorkspaceOverviewIfUnset(makeOverview(["/Docs"]));
+    expect(getLatestWorkspaceOverview()?.config.docsNotebooks).toEqual([
+      "/Docs",
+      "/Work",
+      "/Personal",
+    ]);
 
     // Both commits reached App in order and the second save preserved /Work
     expect(committedOverviews.map((o) => o.config.docsNotebooks)).toEqual([

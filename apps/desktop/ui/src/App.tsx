@@ -33,7 +33,11 @@ import {
   hasActiveOverlay,
   isEditableTarget,
 } from "./lib/shortcuts";
-import { syncLatestWorkspaceOverview } from "./lib/workspaceConfigQueue";
+import {
+  commitWorkspaceOverview,
+  enqueueWorkspaceConfigMutation,
+  seedWorkspaceOverviewIfUnset,
+} from "./lib/workspaceConfigQueue";
 import {
   cancelNextcloudLogin,
   loadWorkspaceOverview,
@@ -116,9 +120,6 @@ export function App() {
   const [overview, setOverview] = useState<WorkspaceOverview_Serialize | null>(
     null,
   );
-  useEffect(() => {
-    syncLatestWorkspaceOverview(overview);
-  }, [overview]);
   const [activeNav, setActiveNav] = useState<ActiveNavItem>("files");
   const [pendingDocPath, setPendingDocPath] = useState<string | null>(null);
   const [pendingRevealPath, setPendingRevealPath] = useState<string | null>(null);
@@ -384,8 +385,10 @@ export function App() {
 
   async function handleSkipUpdateVersion(version: string) {
     try {
-      const updated = await skipAppUpdate(version);
-      setOverview(updated);
+      await enqueueWorkspaceConfigMutation(async () => {
+        const updated = await skipAppUpdate(version);
+        commitWorkspaceOverview(updated, setOverview);
+      });
       setAvailableUpdate(null);
       setUpdateDialogOpen(false);
     } catch (err) {
@@ -414,6 +417,7 @@ export function App() {
     loadWorkspaceOverview()
       .then((data) => {
         if (cancelled) return;
+        seedWorkspaceOverviewIfUnset(data);
         setOverview(data);
         setLoginPendingUrl(data.loginPendingUrl);
         applyThemePreference(data.config.theme);
@@ -482,7 +486,7 @@ export function App() {
           if (cancelled) return;
           if (res.completed && res.overview) {
             setLoginPendingUrl(null);
-            setOverview(res.overview);
+            commitWorkspaceOverview(res.overview, setOverview);
             setError(null);
           }
         })
@@ -513,7 +517,7 @@ export function App() {
         syncQuickChatAccount(null);
         setLoginPendingUrl(null);
       }
-      setOverview(updated);
+      commitWorkspaceOverview(updated, setOverview);
     } catch (err) {
       setError(toUserFacingError(err));
       throw err;
@@ -528,7 +532,7 @@ export function App() {
         syncQuickChatAccount(null);
         setLoginPendingUrl(null);
       }
-      setOverview(updated);
+      commitWorkspaceOverview(updated, setOverview);
       return updated.config.nextcloudUrl;
     } catch (err) {
       setError(toUserFacingError(err));
@@ -554,7 +558,7 @@ export function App() {
     setLoginPendingUrl(null);
     try {
       const updated = await cancelNextcloudLogin();
-      setOverview(updated);
+      commitWorkspaceOverview(updated, setOverview);
     } catch (err) {
       setError(toUserFacingError(err));
     }
@@ -575,7 +579,7 @@ export function App() {
     syncQuickChatAccount(null);
     try {
       const updated = await signOutNextcloud();
-      setOverview(updated);
+      commitWorkspaceOverview(updated, setOverview);
     } catch (err) {
       syncQuickChatAccount(quickChatAccountKey);
       setError(toUserFacingError(err));

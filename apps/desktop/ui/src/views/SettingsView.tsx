@@ -45,7 +45,6 @@ import {
   commitWorkspaceOverview,
   enqueueWorkspaceConfigMutation,
   getLatestWorkspaceOverview,
-  syncLatestWorkspaceOverview,
 } from "../lib/workspaceConfigQueue";
 import {
   GITHUB_RELEASES_URL,
@@ -134,12 +133,6 @@ export function SettingsView({
       mountedRef.current = false;
     };
   }, []);
-
-  useEffect(() => {
-    if (!getLatestWorkspaceOverview()) {
-      syncLatestWorkspaceOverview(overview);
-    }
-  }, [overview]);
 
   const anySettingsSaving = saving || savingDocsPref;
 

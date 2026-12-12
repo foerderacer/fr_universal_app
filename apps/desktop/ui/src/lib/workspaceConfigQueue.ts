@@ -4,21 +4,21 @@ import type { WorkspaceOverview_Serialize } from "../bindings/tauri";
  * App-level FIFO queue and latest-overview snapshot shared across views
  * (`App`, `SettingsView`, `DocsView`).
  *
- * Ensures that:
- * 1. Config mutations initiated in `SettingsView` still commit their persisted
- *    `WorkspaceOverview` to `App` even if the user navigates to another module
- *    while the save is in flight and `SettingsView` unmounts.
- * 2. Follow-up edits in `DocsView` or `SettingsView` (e.g. adding/removing a
- *    notebook) run strictly after any in-flight save and read the latest
- *    committed `docsNotebooks` list rather than a stale React prop closure.
+ * Design invariant: passive React `useEffect` hooks MUST NEVER overwrite
+ * `latestOverview` — only synchronous state commits (initial seed when unset or
+ * monotonic commits from completed commands) advance it so a delayed effect from
+ * an earlier render can never roll back a newer saved snapshot.
  */
 let mutationTail: Promise<void> = Promise.resolve();
 let latestOverview: WorkspaceOverview_Serialize | null = null;
+let commitGeneration = 0;
 
-export function syncLatestWorkspaceOverview(
+export function seedWorkspaceOverviewIfUnset(
   overview: WorkspaceOverview_Serialize | null,
 ): void {
-  latestOverview = overview;
+  if (latestOverview === null && overview !== null) {
+    latestOverview = overview;
+  }
 }
 
 export function getLatestWorkspaceOverview(): WorkspaceOverview_Serialize | null {
@@ -40,11 +40,22 @@ export function commitWorkspaceOverview(
   updated: WorkspaceOverview_Serialize,
   onOverviewUpdated: (overview: WorkspaceOverview_Serialize) => void,
 ): void {
+  commitGeneration += 1;
   latestOverview = updated;
   onOverviewUpdated(updated);
+}
+
+/**
+ * Applies a fresh `WorkspaceOverview` loaded from a non-queued lifecycle flow
+ * (initial boot, Nextcloud login/logout) only if no newer config mutation has
+ * already committed since `baseGeneration`.
+ */
+export function getWorkspaceOverviewGeneration(): number {
+  return commitGeneration;
 }
 
 export function resetWorkspaceConfigQueueForTests(): void {
   mutationTail = Promise.resolve();
   latestOverview = null;
+  commitGeneration = 0;
 }

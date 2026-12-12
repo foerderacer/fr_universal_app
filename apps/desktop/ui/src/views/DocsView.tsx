@@ -418,6 +418,10 @@ export function DocsView({
     {},
   );
   const [globalError, setGlobalError] = useState<UserFacingError | null>(null);
+  const [exportNotice, setExportNotice] = useState<{
+    path: string;
+    message: string;
+  } | null>(null);
   const [confirmOverwrite, setConfirmOverwrite] = useState(false);
   const [confirmDiscardDraft, setConfirmDiscardDraft] = useState(false);
   const [armedCloseTabPath, setArmedCloseTabPath] = useState<string | null>(
@@ -1878,6 +1882,37 @@ export function DocsView({
               />
             </div>
           )}
+          {exportNotice && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--status-positive)] bg-[var(--status-positive-soft)] px-3 py-1.5 text-xs text-[var(--status-positive-text)]"
+            >
+              <span>{exportNotice.message}</span>
+              <div className="flex shrink-0 items-center gap-2">
+                {onRevealInFiles && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = exportNotice.path;
+                      setExportNotice(null);
+                      onRevealInFiles(target);
+                    }}
+                    className="font-medium underline"
+                  >
+                    Reveal in Files
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setExportNotice(null)}
+                  className="text-[11px] opacity-80 hover:opacity-100"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
 
           {!activeTab ? (
             <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
@@ -2662,6 +2697,15 @@ export function DocsView({
               docPath={exportTab.path}
               markdown={exportTab.content}
               onRevealInFiles={onRevealInFiles}
+              onCloudExportCompleted={(savedPath, _sourceDocPath, stale) => {
+                void refreshAllNotebooks();
+                if (stale) {
+                  setExportNotice({
+                    path: savedPath,
+                    message: `Standalone HTML was saved to ${savedPath} before the document was renamed or closed.`,
+                  });
+                }
+              }}
               onClose={() => closeWizardInstance(activeWizard.instanceId)}
             />
           );

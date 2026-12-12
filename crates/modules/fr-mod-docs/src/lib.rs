@@ -1297,6 +1297,19 @@ impl DocsService {
             ));
         }
 
+        // Verify the source document still exists before writing a sibling `.html` so a
+        // concurrent rename/move/delete cannot leave behind an orphaned stale export.
+        match self.storage.stat(&src).await {
+            Ok(meta) if meta.kind == FileKind::File => {}
+            Ok(_) | Err(FrError::NotFound(_)) => {
+                return Err(FrError::NotFound(format!(
+                    "Source document '{}' no longer exists (it may have been renamed or deleted).",
+                    src.as_str()
+                )));
+            }
+            Err(err) => return Err(err),
+        }
+
         let html_file_name = format!("{}.html", strip_markdown_extension(src_name));
         let parent = src.parent().unwrap_or_else(CloudPath::root);
         let dest = parent.join(&html_file_name)?;
@@ -1450,6 +1463,53 @@ fn is_safe_svg_fragment_url(raw: &str) -> bool {
         && frag
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+}
+
+fn is_safe_svg_color(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 96 || trimmed.contains('\\') {
+        return false;
+    }
+    // Hex color: #rgb, #rgba, #rrggbb, #rrggbbaa
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        return matches!(hex.len(), 3 | 4 | 6 | 8) && hex.chars().all(|c| c.is_ascii_hexdigit());
+    }
+    // Named color or CSS paint keyword (e.g. none, transparent, currentColor, steelblue)
+    if trimmed.len() <= 32 && trimmed.chars().all(|c| c.is_ascii_alphabetic() || c == '-') {
+        return true;
+    }
+    // Standard color functions: rgb(...), rgba(...), hsl(...), hsla(...)
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["rgb(", "rgba(", "hsl(", "hsla("] {
+        if let Some(inner) = lower.strip_prefix(prefix).and_then(|s| s.strip_suffix(')')) {
+            return !inner.is_empty()
+                && inner.chars().all(|c| {
+                    c.is_ascii_digit()
+                        || matches!(
+                            c,
+                            ' ' | ','
+                                | '.'
+                                | '%'
+                                | '/'
+                                | '+'
+                                | '-'
+                                | 'd'
+                                | 'e'
+                                | 'g'
+                                | 'r'
+                                | 'a'
+                                | 't'
+                                | 'u'
+                                | 'n'
+                        )
+                });
+        }
+    }
+    false
+}
+
+fn is_safe_svg_paint(raw: &str) -> bool {
+    is_safe_svg_color(raw) || is_safe_svg_fragment_url(raw)
 }
 
 /// Sanitizes arbitrary body HTML at the Rust export trust boundary using `ammonia` (html5ever).
@@ -1682,10 +1742,11 @@ pub fn sanitize_export_body_html(raw_html: &str) -> String {
         ) {
             return is_safe_svg_fragment_url(value).then_some(Cow::Borrowed(value));
         }
-        if (attribute == "fill" || attribute == "stroke")
-            && value.to_ascii_lowercase().contains("url(")
-        {
-            return is_safe_svg_fragment_url(value).then_some(Cow::Borrowed(value));
+        if attribute == "fill" || attribute == "stroke" {
+            return is_safe_svg_paint(value).then_some(Cow::Borrowed(value));
+        }
+        if attribute == "stop-color" {
+            return is_safe_svg_color(value).then_some(Cow::Borrowed(value));
         }
         Some(Cow::Borrowed(value))
     });
@@ -1912,9 +1973,20 @@ body {{
 .fr-md-preview .fr-mermaid-block svg .node rect,
 .fr-md-preview .fr-mermaid-block svg .node polygon,
 .fr-md-preview .fr-mermaid-block svg .node circle,
-.fr-md-preview .fr-mermaid-block svg .node ellipse {{ fill: var(--bg-surface); stroke: var(--accent); stroke-width: 1.5px; }}
+.fr-md-preview .fr-mermaid-block svg .node ellipse,
+.fr-md-preview .fr-mermaid-block svg .actor,
+.fr-md-preview .fr-mermaid-block svg .classGroup rect {{ fill: var(--bg-surface); stroke: var(--accent); stroke-width: 1.5px; }}
 .fr-md-preview .fr-mermaid-block svg .edgePath .path,
-.fr-md-preview .fr-mermaid-block svg .flowchart-link {{ stroke: var(--text-secondary); fill: none; stroke-width: 1.5px; }}
+.fr-md-preview .fr-mermaid-block svg .flowchart-link,
+.fr-md-preview .fr-mermaid-block svg .relation,
+.fr-md-preview .fr-mermaid-block svg .divider,
+.fr-md-preview .fr-mermaid-block svg .messageLine0,
+.fr-md-preview .fr-mermaid-block svg .messageLine1,
+.fr-md-preview .fr-mermaid-block svg .loopLine,
+.fr-md-preview .fr-mermaid-block svg .actor-line,
+.fr-md-preview .fr-mermaid-block svg .classGroup line {{ stroke: var(--text-secondary); fill: none; stroke-width: 1.5px; }}
+.fr-md-preview .fr-mermaid-block svg marker path,
+.fr-md-preview .fr-mermaid-block svg .arrowheadPath {{ fill: var(--text-secondary); stroke: var(--text-secondary); }}
 .fr-md-preview .fr-mermaid-block svg text {{ fill: var(--text-primary); }}
 .fr-md-preview .fr-mermaid-block svg .cluster rect {{ fill: var(--bg-app); stroke: var(--border-hairline); }}
 .fr-md-preview .fr-mermaid-block svg .task {{ fill: var(--accent); stroke: var(--accent-text); }}
@@ -2998,9 +3070,9 @@ mod tests {
                     </marker>
                 </defs>
                 <foreignObject><div>dropped-foreign-body</div><script>alert(2)</script></foreignObject>
-                <rect x="0" y="0" width="10" height="10"/>
-                <path d="M 10 60 L 180 60" marker-end="url(#arrow-end)" stroke="#333"/>
-                <path d="M 0 0 L 5 5" marker-end="url(https://evil.example/x.svg#a)"/>
+                <rect x="0" y="0" width="10" height="10" fill="rgb(236, 236, 255)" stroke="hsl(240, 100%, 76%)"/>
+                <path class="relation" d="M 10 60 L 180 60" marker-end="url(#arrow-end)" stroke="#333" fill="url(#grad-1)"/>
+                <path d="M 0 0 L 5 5" marker-end="url(https://evil.example/x.svg#a)" fill="\75rl(https://evil.example/fill.svg#f)" stroke="u\72l(https://evil.example/stroke.svg#s)"/>
             </svg>
         "##;
         let html = build_standalone_html(
@@ -3048,6 +3120,13 @@ mod tests {
         assert!(html.contains("refY=\"5\""));
         assert!(html.contains("markerUnits=\"userSpaceOnUse\""));
         assert!(html.contains("marker-end=\"url(#arrow-end)\""));
+        assert!(html.contains("fill=\"rgb(236, 236, 255)\""));
+        assert!(html.contains("stroke=\"hsl(240, 100%, 76%)\""));
+        assert!(html.contains("fill=\"url(#grad-1)\""));
+        // CSS-escaped url() paint exfiltration stripped and class diagram .relation styled
+        assert!(!html.contains("fill.svg"));
+        assert!(!html.contains("stroke.svg"));
+        assert!(html.contains(".fr-mermaid-block svg .relation"));
         // Dark theme matches app tokens & print palette overrides dark text tokens
         assert!(html.contains("--accent: #5e6ad2;"));
         assert!(html.contains(":root, html.dark {"));
@@ -3058,6 +3137,32 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let storage: Arc<dyn StorageBackend> = Arc::new(LocalFsBackend::new(dir.path()));
         let service = DocsService::new(storage.clone());
+
+        // Missing/renamed source document must be rejected without writing an orphaned .html
+        let missing_err = service
+            .export_doc_html_to_cloud(
+                "/Docs/renamed-away.md",
+                "Missing",
+                "<h1>Missing</h1>",
+                "light",
+                &[],
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(missing_err, FrError::NotFound(_)));
+        assert!(
+            storage
+                .stat(&CloudPath::parse("/Docs/renamed-away.html").unwrap())
+                .await
+                .is_err()
+        );
+
+        // Create source document before exporting sibling HTML
+        service
+            .create_note_raw("/Docs/aero-spec.md", "# Aero\n")
+            .await
+            .unwrap();
 
         let exported = service
             .export_doc_html_to_cloud(

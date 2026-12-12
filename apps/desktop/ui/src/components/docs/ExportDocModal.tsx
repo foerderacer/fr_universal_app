@@ -30,6 +30,7 @@ interface ExportDocModalProps {
   docPath: string;
   markdown: string;
   onRevealInFiles?: (cloudPath: string) => void;
+  onCloudExportCompleted?: (savedPath: string, sourceDocPath: string, stale: boolean) => void;
   onClose: () => void;
 }
 
@@ -37,6 +38,7 @@ export function ExportDocModal({
   docPath,
   markdown,
   onRevealInFiles,
+  onCloudExportCompleted,
   onClose,
 }: ExportDocModalProps) {
   const headings = useMemo(() => extractHeadings(markdown), [markdown]);
@@ -122,14 +124,20 @@ export function ExportDocModal({
         hydrateCloudImagesForPrint: true,
       });
       if (!isCurrent()) return;
-      await printRenderedDocument(
+      const outcome = await printRenderedDocument(
         title.trim() || deriveDocumentTitle(targetDocPath, headings),
         bodyHtml,
         tocItems,
         includeToc,
       );
       if (!isCurrent()) return;
-      setStatusMessage("Sent document to your system print dialog.");
+      if (outcome === "no_dialog_detected") {
+        setErrorMessage(
+          "Your system did not report a print dialog opening. If nothing appeared, use Download Standalone HTML and print it from your browser.",
+        );
+      } else {
+        setStatusMessage("Print dialog closed.");
+      }
     } catch (err) {
       if (!isCurrent()) return;
       setErrorMessage(toUserFacingError(err).message);
@@ -211,7 +219,11 @@ export function ExportDocModal({
         tocItems,
         overwriteCloud,
       );
-      if (!isCurrent()) return;
+      if (!isCurrent()) {
+        onCloudExportCompleted?.(savedPath, targetDocPath, true);
+        return;
+      }
+      onCloudExportCompleted?.(savedPath, targetDocPath, false);
       setExportedCloudPath(savedPath);
       setStatusMessage(`Saved standalone HTML to ${savedPath}.`);
     } catch (err) {

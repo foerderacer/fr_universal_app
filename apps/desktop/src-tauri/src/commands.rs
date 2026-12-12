@@ -1878,17 +1878,15 @@ fn build_configured_updater(
     Some(built)
 }
 
-async fn record_last_update_check(state: &AppState) -> String {
+fn record_last_update_check(state: &AppState) -> String {
     let now = Utc::now().to_rfc3339();
-    let candidate = {
-        let Ok(mut guard) = state.config.lock() else {
-            return now;
-        };
-        guard.last_update_check_at = Some(now.clone());
-        guard.clone()
-    };
-    let store = state.config_store.clone();
-    let _ = tokio::task::spawn_blocking(move || store.save(&candidate)).await;
+    if let Ok(mut guard) = state.config.lock() {
+        let mut candidate = guard.clone();
+        candidate.last_update_check_at = Some(now.clone());
+        if state.config_store.save(&candidate).is_ok() {
+            *guard = candidate;
+        }
+    }
     now
 }
 
@@ -1915,7 +1913,7 @@ pub(crate) async fn perform_update_check(
     let updater = updater_res?;
     match updater.check().await {
         Ok(Some(update)) => {
-            let checked_at = record_last_update_check(state).await;
+            let checked_at = record_last_update_check(state);
             let skipped = !should_offer_update(&update.version, cfg.skipped_update_version.as_deref());
             let release_url = release_url_for_version(Some(&update.version));
             Ok(AppUpdateCheckResult {
@@ -1935,7 +1933,7 @@ pub(crate) async fn perform_update_check(
             })
         }
         Ok(None) => {
-            let checked_at = record_last_update_check(state).await;
+            let checked_at = record_last_update_check(state);
             Ok(AppUpdateCheckResult {
                 configured: true,
                 available: false,

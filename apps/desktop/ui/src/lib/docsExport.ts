@@ -16,8 +16,10 @@ import { renderMermaidIsolated } from "./mermaidClient";
 
 let exportMermaidCounter = 0;
 
+export type PrintOutcome = "completed" | "no_dialog_detected";
+
 // Module-level print job guard so overlapping prints never clobber the workspace title or DOM.
-let activePrintPromise: Promise<void> | null = null;
+let activePrintPromise: Promise<PrintOutcome> | null = null;
 let savedOriginalTitle: string | null = null;
 
 function stripMarkdownExt(name: string): string {
@@ -83,8 +85,20 @@ function isLoopbackOrUnspecifiedHost(rawHostname: string): boolean {
   if (host === "localhost" || host.endsWith(".localhost")) {
     return true;
   }
-  if (host === "0.0.0.0" || host.startsWith("127.")) {
-    return true;
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4Match) {
+    const octets = ipv4Match.slice(1).map((part) => Number(part));
+    if (octets.every((n) => n >= 0 && n <= 255)) {
+      if (
+        octets[0] === 127 ||
+        (octets[0] === 0 &&
+          octets[1] === 0 &&
+          octets[2] === 0 &&
+          octets[3] === 0)
+      ) {
+        return true;
+      }
+    }
   }
   const groups = parseIpv6Groups(host);
   if (groups) {
@@ -258,8 +272,8 @@ export async function renderExportBodyHtml(
         exportMermaidCounter += 1;
         const svgId = `fr-export-mmd-${exportMermaidCounter}`;
         const svgMarkup = await renderMermaidIsolated(
-          block.source,
           svgId,
+          block.source,
           mermaidTheme,
         );
         const svgDoc = parser.parseFromString(svgMarkup, "text/html");
@@ -342,7 +356,7 @@ export function printRenderedDocument(
   toc: ExportTocItem[],
   includeToc: boolean,
   options?: { fallbackCleanupMs?: number },
-): Promise<void> {
+): Promise<PrintOutcome> {
   if (activePrintPromise) {
     return Promise.reject(
       new Error("A print dialog is already open. Close it before printing again."),
@@ -351,7 +365,7 @@ export function printRenderedDocument(
 
   const fallbackCleanupMs = options?.fallbackCleanupMs ?? 1500;
 
-  const job = (async () => {
+  const job: Promise<PrintOutcome> = (async (): Promise<PrintOutcome> => {
     const existing = document.getElementById("fr-docs-print-root");
     if (existing) existing.remove();
 
@@ -402,7 +416,7 @@ export function printRenderedDocument(
     document.title = title.trim() || restoreTitle;
     document.body.classList.add("fr-printing-doc");
 
-    await new Promise<void>((resolve, reject) => {
+    return await new Promise<PrintOutcome>((resolve, reject) => {
       let cleaned = false;
       let sawPrintLifecycle = false;
       let sawWindowBlur = false;
@@ -414,14 +428,19 @@ export function printRenderedDocument(
       const hasDocumentFocus = () =>
         typeof document.hasFocus === "function" ? document.hasFocus() : true;
       const focusedAtPrintStart = hasDocumentFocus();
+      const isPrintMediaActive = () => Boolean(mql?.matches);
 
-      const teardown = () => {
-        if (cleaned) return;
-        cleaned = true;
+      const clearFocusTimer = () => {
         if (focusTimer !== null) {
           window.clearTimeout(focusTimer);
           focusTimer = null;
         }
+      };
+
+      const teardown = () => {
+        if (cleaned) return;
+        cleaned = true;
+        clearFocusTimer();
         if (startupWatchdog !== null) {
           window.clearTimeout(startupWatchdog);
           startupWatchdog = null;
@@ -435,7 +454,7 @@ export function printRenderedDocument(
         savedOriginalTitle = null;
         root.remove();
         window.removeEventListener("beforeprint", onBeforePrint);
-        window.removeEventListener("afterprint", finishOk);
+        window.removeEventListener("afterprint", onAfterPrint);
         window.removeEventListener("blur", onWindowBlur);
         window.removeEventListener("focus", onWindowFocus);
         window.removeEventListener("pointerdown", onUserReturn, true);
@@ -444,19 +463,28 @@ export function printRenderedDocument(
         mql?.removeEventListener?.("change", onPrintMediaChange);
       };
 
-      const finishOk = () => {
+      const finish = (outcome: PrintOutcome) => {
         if (cleaned) return;
         teardown();
-        resolve();
+        resolve(outcome);
+      };
+
+      const onAfterPrint = () => {
+        finish("completed");
       };
 
       const scheduleFocusFinish = (delayMs: number) => {
-        if (cleaned || focusTimer !== null) return;
-        focusTimer = window.setTimeout(finishOk, delayMs);
+        if (cleaned || focusTimer !== null || isPrintMediaActive()) return;
+        focusTimer = window.setTimeout(() => {
+          focusTimer = null;
+          if (cleaned || isPrintMediaActive()) return;
+          finish("completed");
+        }, delayMs);
       };
 
       const onBeforePrint = () => {
         sawPrintLifecycle = true;
+        clearFocusTimer();
         if (startupWatchdog !== null) {
           window.clearTimeout(startupWatchdog);
           startupWatchdog = null;
@@ -465,6 +493,7 @@ export function printRenderedDocument(
 
       const onWindowBlur = () => {
         sawWindowBlur = true;
+        clearFocusTimer();
         if (startupWatchdog !== null) {
           window.clearTimeout(startupWatchdog);
           startupWatchdog = null;
@@ -474,16 +503,18 @@ export function printRenderedDocument(
       const onPrintMediaChange = (e: MediaQueryListEvent) => {
         if (e.matches) {
           sawPrintLifecycle = true;
+          clearFocusTimer();
           if (startupWatchdog !== null) {
             window.clearTimeout(startupWatchdog);
             startupWatchdog = null;
           }
         } else {
-          finishOk();
+          finish("completed");
         }
       };
 
       const onWindowFocus = () => {
+        if (isPrintMediaActive()) return;
         scheduleFocusFinish(150);
       };
 
@@ -491,6 +522,7 @@ export function printRenderedDocument(
         if (
           document.visibilityState === "visible" &&
           (sawWindowBlur || sawPrintLifecycle) &&
+          !isPrintMediaActive() &&
           hasDocumentFocus()
         ) {
           scheduleFocusFinish(150);
@@ -498,11 +530,12 @@ export function printRenderedDocument(
       };
 
       const onUserReturn = () => {
-        finishOk();
+        if (isPrintMediaActive()) return;
+        finish("completed");
       };
 
       window.addEventListener("beforeprint", onBeforePrint);
-      window.addEventListener("afterprint", finishOk, { once: true });
+      window.addEventListener("afterprint", onAfterPrint, { once: true });
       window.addEventListener("blur", onWindowBlur);
       if (typeof window.matchMedia === "function") {
         mql = window.matchMedia("print");
@@ -517,31 +550,30 @@ export function printRenderedDocument(
           if (focusedAtPrintStart && !hasDocumentFocus()) {
             sawWindowBlur = true;
           }
-          window.addEventListener("focus", onWindowFocus, { once: true });
+          window.addEventListener("focus", onWindowFocus);
           window.addEventListener("pointerdown", onUserReturn, {
-            once: true,
             capture: true,
           });
           window.addEventListener("keydown", onUserReturn, {
-            once: true,
             capture: true,
           });
           document.addEventListener("visibilitychange", onVisibilityChange);
 
           // Tauri's native print command returns Ok(()) without awaiting sheet dismissal or
           // surfacing a silent webview print failure. If no print lifecycle or window blur
-          // ever occurs within `fallbackCleanupMs`, tear down so the modal never stays stuck.
-          if (!sawPrintLifecycle && !sawWindowBlur) {
+          // ever occurs within `fallbackCleanupMs`, tear down and report `"no_dialog_detected"`
+          // so the UI never stays stuck and never falsely claims a dialog opened.
+          if (!sawPrintLifecycle && !sawWindowBlur && !isPrintMediaActive()) {
             startupWatchdog = window.setTimeout(() => {
               startupWatchdog = null;
               if (
                 !cleaned &&
                 !sawPrintLifecycle &&
                 !sawWindowBlur &&
-                !mql?.matches &&
+                !isPrintMediaActive() &&
                 (!focusedAtPrintStart || hasDocumentFocus())
               ) {
-                finishOk();
+                finish("no_dialog_detected");
               }
             }, fallbackCleanupMs);
           }
@@ -554,13 +586,17 @@ export function printRenderedDocument(
           );
           focusPollInterval = window.setInterval(() => {
             if (cleaned) return;
+            if (isPrintMediaActive()) {
+              clearFocusTimer();
+              return;
+            }
             if (focusedAtPrintStart && !hasDocumentFocus()) {
               sawWindowBlur = true;
               return;
             }
             if (
               (sawWindowBlur || sawPrintLifecycle) &&
-              !mql?.matches &&
+              !isPrintMediaActive() &&
               hasDocumentFocus()
             ) {
               scheduleFocusFinish(Math.min(150, pollMs));
