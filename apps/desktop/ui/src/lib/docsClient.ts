@@ -1,15 +1,101 @@
 import { isTauri } from "@tauri-apps/api/core";
 import {
   commands,
+  type CloudPath,
   type DocsSessionState_Deserialize,
   type DocsSessionState_Serialize,
+  type DocTemplateItem_Serialize,
+  type FormulaEntry,
+  type ImportFormulasResult,
   type NotebookNode_Serialize,
+  type UpsertFormulaRequest_Deserialize,
   type WorkspaceOverview_Serialize,
 } from "../bindings/tauri";
 import { PREVIEW_FILES_BY_DIR } from "./previewFixtures";
 import { loadWorkspaceOverview } from "./workspaceClient";
 
 const BROWSER_DOCS_SESSION_KEY = "fr.docs.previewSession.v1";
+const BROWSER_FORMULAS_KEY = "fr.docs.previewFormulas.v1";
+
+const PREVIEW_DEFAULT_FORMULAS: FormulaEntry[] = [
+  {
+    id: "builtin-fluid-downforce",
+    name: "Aerodynamic Downforce",
+    category: "Fluid Mechanics",
+    latex: "F_L = \\frac{1}{2} \\rho v^2 C_L A",
+    description: "Vertical aerodynamic load for wing/undertray",
+    isBuiltin: true,
+    updatedAt: "2026-12-01T12:00:00Z",
+  },
+  {
+    id: "builtin-mech-bending",
+    name: "Bending Stress",
+    category: "Mechanics",
+    latex: "\\sigma = \\frac{M y}{I}",
+    description: "Normal stress in a beam under bending moment M",
+    isBuiltin: true,
+    updatedAt: "2026-12-01T12:00:00Z",
+  },
+  {
+    id: "builtin-eng-pack-energy",
+    name: "Accumulator Pack Energy",
+    category: "Engineering",
+    latex: "E_{\\text{pack}} = N_s V_{\\text{cell}} \\cdot N_p C_{\\text{cell}}",
+    description: "Series/parallel HV battery pack energy (Wh)",
+    isBuiltin: true,
+    updatedAt: "2026-12-01T12:00:00Z",
+  },
+];
+
+const PREVIEW_TEMPLATES: DocTemplateItem_Serialize[] = [
+  {
+    id: "builtin-blank",
+    name: "Blank Note",
+    description: "Clean Markdown document with a top-level title heading.",
+    category: "Starter",
+    source: "builtin",
+    cloudPath: null,
+    content: "# {{title}}\n\n",
+  },
+  {
+    id: "builtin-meeting",
+    name: "Meeting Notes",
+    description: "Structured agenda, decisions, and actionable checklist.",
+    category: "Team",
+    source: "builtin",
+    cloudPath: null,
+    content: "# {{title}}\n\n**Date:** {{date}}\n\n## Agenda\n\n1. Status updates\n\n## Action Items\n\n- [ ] Follow up\n",
+  },
+  {
+    id: "builtin-engineering-spec",
+    name: "Engineering Specification",
+    description: "Technical spec with requirements table, equations, and diagram.",
+    category: "Engineering",
+    source: "builtin",
+    cloudPath: null,
+    content: "# {{title}}\n\n**Date:** {{date}}\n\n## 1. Overview\n\n## 2. Requirements\n\n| ID | Parameter | Target |\n| --- | --- | ---: |\n| REQ-01 | Mass | 0.0 kg |\n",
+  },
+];
+
+function readPreviewFormulas(): FormulaEntry[] {
+  try {
+    const raw = window.localStorage.getItem(BROWSER_FORMULAS_KEY);
+    if (raw) {
+      return JSON.parse(raw) as FormulaEntry[];
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return [...PREVIEW_DEFAULT_FORMULAS];
+}
+
+function writePreviewFormulas(items: FormulaEntry[]) {
+  try {
+    window.localStorage.setItem(BROWSER_FORMULAS_KEY, JSON.stringify(items));
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 function buildPreviewNotebookTree(rootPath: string): NotebookNode_Serialize[] {
   const normalized =
@@ -142,4 +228,185 @@ export async function saveDocsSession(
     return;
   }
   await commands.saveDocsSession(session);
+}
+
+export async function setDocsTemplatesFolder(
+  folderPath: string | null,
+): Promise<WorkspaceOverview_Serialize> {
+  if (!isTauri()) {
+    const overview = await loadWorkspaceOverview();
+    return {
+      ...overview,
+      config: {
+        ...overview.config,
+        docsTemplatesFolder: folderPath,
+      },
+    };
+  }
+  return commands.setDocsTemplatesFolder(folderPath);
+}
+
+export async function listDocsTemplates(): Promise<DocTemplateItem_Serialize[]> {
+  if (!isTauri()) {
+    return PREVIEW_TEMPLATES;
+  }
+  return commands.listDocsTemplates();
+}
+
+export async function createDocFromTemplate(
+  targetPath: string,
+  templateContent: string,
+  title: string,
+): Promise<CloudPath> {
+  if (!isTauri()) {
+    return targetPath;
+  }
+  return commands.createDocFromTemplate(targetPath, templateContent, title);
+}
+
+export async function uploadDocAssetBase64(
+  docPath: string,
+  fileName: string,
+  dataBase64: string,
+): Promise<string> {
+  if (!isTauri()) {
+    const safeName = fileName.replace(/[^A-Za-z0-9._-]/g, "-") || "image.png";
+    return `./assets/${safeName}`;
+  }
+  return commands.uploadDocAssetBase64(docPath, fileName, dataBase64);
+}
+
+let formulaLibraryQueue: Promise<unknown> = Promise.resolve();
+
+function enqueueFormulaLibraryOp<T>(op: () => Promise<T>): Promise<T> {
+  const next = formulaLibraryQueue.then(op, op);
+  formulaLibraryQueue = next.catch(() => {});
+  return next;
+}
+
+export async function listFormulaLibrary(
+  category: string | null = null,
+  query: string | null = null,
+): Promise<FormulaEntry[]> {
+  return enqueueFormulaLibraryOp(async () => {
+    if (!isTauri()) {
+      const all = readPreviewFormulas();
+      const catNeedle = category?.trim().toLowerCase() ?? "";
+      const qNeedle = query?.trim().toLowerCase() ?? "";
+      return all.filter((f) => {
+        if (
+          catNeedle &&
+          catNeedle !== "all" &&
+          f.category.toLowerCase() !== catNeedle
+        ) {
+          return false;
+        }
+        if (
+          qNeedle &&
+          !f.name.toLowerCase().includes(qNeedle) &&
+          !f.category.toLowerCase().includes(qNeedle) &&
+          !f.latex.toLowerCase().includes(qNeedle) &&
+          !f.description.toLowerCase().includes(qNeedle)
+        ) {
+          return false;
+        }
+        return true;
+      });
+    }
+    return commands.listFormulaLibrary(category, query);
+  });
+}
+
+export async function upsertFormulaEntry(
+  request: UpsertFormulaRequest_Deserialize,
+): Promise<FormulaEntry> {
+  return enqueueFormulaLibraryOp(async () => {
+    if (!isTauri()) {
+      const all = readPreviewFormulas();
+      const entry: FormulaEntry = {
+        id: request.id?.trim() || `usr-${Date.now()}`,
+        name: request.name.trim(),
+        category: request.category.trim() || "Custom",
+        latex: request.latex.trim(),
+        description: request.description.trim(),
+        isBuiltin: false,
+        updatedAt: new Date().toISOString(),
+      };
+      const next = [...all.filter((f) => f.id !== entry.id), entry];
+      writePreviewFormulas(next);
+      return entry;
+    }
+    return commands.upsertFormulaEntry(request);
+  });
+}
+
+export async function deleteFormulaEntry(id: string): Promise<boolean> {
+  return enqueueFormulaLibraryOp(async () => {
+    if (!isTauri()) {
+      const all = readPreviewFormulas();
+      const next = all.filter((f) => f.id !== id);
+      writePreviewFormulas(next);
+      return next.length !== all.length;
+    }
+    return commands.deleteFormulaEntry(id);
+  });
+}
+
+export async function importFormulaLibraryJson(
+  jsonText: string,
+): Promise<ImportFormulasResult> {
+  return enqueueFormulaLibraryOp(async () => {
+    if (!isTauri()) {
+      const parsed = JSON.parse(jsonText) as
+        | Array<Partial<FormulaEntry>>
+        | { formulas?: Array<Partial<FormulaEntry>> };
+      const items = Array.isArray(parsed) ? parsed : (parsed.formulas ?? []);
+      const all = readPreviewFormulas();
+      let importedCount = 0;
+      let skippedCount = 0;
+      for (const item of items) {
+        if (!item.name?.trim() || !item.latex?.trim()) {
+          skippedCount += 1;
+          continue;
+        }
+        all.push({
+          id: `imp-${Date.now()}-${importedCount}`,
+          name: item.name.trim(),
+          category: item.category?.trim() || "Custom",
+          latex: item.latex.trim(),
+          description: item.description?.trim() || "",
+          isBuiltin: false,
+          updatedAt: new Date().toISOString(),
+        });
+        importedCount += 1;
+      }
+      writePreviewFormulas(all);
+      return { importedCount, skippedCount, formulas: all };
+    }
+    return commands.importFormulaLibraryJson(jsonText);
+  });
+}
+
+export const MAX_DOC_ASSET_BYTES = 15 * 1024 * 1024;
+export const MAX_FORMULA_IMPORT_BYTES = 1024 * 1024;
+
+export function fileToBase64(file: File): Promise<string> {
+  if (file.size === 0) {
+    return Promise.reject(new Error("Image file is empty."));
+  }
+  if (file.size > MAX_DOC_ASSET_BYTES) {
+    return Promise.reject(
+      new Error("Image file exceeds the 15 MiB maximum size."),
+    );
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const commaIdx = result.indexOf(",");
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error("Could not read image file."));
+    reader.readAsDataURL(file);
+  });
 }

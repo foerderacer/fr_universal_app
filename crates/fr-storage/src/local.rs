@@ -461,6 +461,45 @@ impl StorageBackend for LocalFsBackend {
         .map_err(|err| FrError::Other(format!("write task failed: {err}")))?
     }
 
+    async fn create_new(&self, path: &CloudPath, data: Bytes) -> Result<Etag> {
+        if path.is_root() {
+            return Err(FrError::InvalidPath("cannot write directly to root".into()));
+        }
+
+        let guard = self.root_lock().write_owned().await;
+        let root = self.root.clone();
+        let path = path.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let fs_path = Self::resolve_contained_sync(&root, &path, true)?;
+
+            if std::fs::symlink_metadata(&fs_path).is_ok() {
+                return Err(FrError::AlreadyExists(path.to_string()));
+            }
+
+            let parent = fs_path.parent().ok_or_else(|| {
+                FrError::InvalidPath("target path has no parent directory".into())
+            })?;
+            std::fs::create_dir_all(parent)?;
+
+            let new_etag = Self::compute_etag(&data);
+            let mut tmp = NamedTempFile::new_in(parent)?;
+            tmp.write_all(&data)?;
+            tmp.as_file().sync_all()?;
+            tmp.persist_noclobber(&fs_path).map_err(|err| {
+                if err.error.kind() == std::io::ErrorKind::AlreadyExists {
+                    FrError::AlreadyExists(path.to_string())
+                } else {
+                    FrError::Io(err.error)
+                }
+            })?;
+            Ok(new_etag)
+        })
+        .await
+        .map_err(|err| FrError::Other(format!("create_new task failed: {err}")))?
+    }
+
     async fn mkdir(&self, path: &CloudPath) -> Result<()> {
         let guard = self.root_lock().write_owned().await;
         let root = self.root.clone();

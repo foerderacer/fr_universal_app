@@ -2,24 +2,43 @@ import { isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   AlertTriangle,
+  Bold,
+  Bookmark,
   BookOpen,
+  CalendarRange,
   Check,
+  CheckSquare,
   CloudOff,
+  Code,
   Columns2,
   Eye,
   FileCode2,
   FilePlus,
+  FilePlus2,
   FileText,
+  GitBranch,
   Hash,
+  Heading1,
+  Heading2,
+  Heading3,
+  Image as ImageIcon,
+  Italic,
   Link2,
+  List,
+  ListOrdered,
   Loader2,
   Minus,
   Plus,
+  Quote,
   RefreshCw,
   RotateCcw,
   Save,
   Search,
   Settings,
+  Sigma,
+  SquareCode,
+  Strikethrough,
+  Table2,
   Unlink2,
   WrapText,
   X,
@@ -38,6 +57,10 @@ import {
   CodeMirrorPane,
   type CodeMirrorPaneHandle,
 } from "../components/docs/CodeMirrorPane";
+import {
+  DocsContextMenu,
+  type DocsContextMenuItem,
+} from "../components/docs/DocsContextMenu";
 import { DocsOutlineInspector } from "../components/docs/DocsOutlineInspector";
 import {
   MarkdownPreviewPane,
@@ -46,6 +69,13 @@ import {
 } from "../components/docs/MarkdownPreviewPane";
 import { NotebooksSidebar } from "../components/docs/NotebooksSidebar";
 import { RichWysiwygPane } from "../components/docs/RichWysiwygPane";
+import { FlowchartWizardModal } from "../components/docs/wizards/FlowchartWizardModal";
+import { FootnoteWizardModal } from "../components/docs/wizards/FootnoteWizardModal";
+import { FormulaWizardModal } from "../components/docs/wizards/FormulaWizardModal";
+import { GanttWizardModal } from "../components/docs/wizards/GanttWizardModal";
+import { ImageLinkWizardModal } from "../components/docs/wizards/ImageLinkWizardModal";
+import { TableWizardModal } from "../components/docs/wizards/TableWizardModal";
+import { TemplatePickerModal } from "../components/docs/wizards/TemplatePickerModal";
 import { InspectorEmptyPane } from "../components/shell/InspectorEmptyPane";
 import { WorkspaceLayout } from "../components/shell/WorkspaceLayout";
 import { InlineDeleteConfirm } from "../components/ui/InlineDeleteConfirm";
@@ -56,7 +86,9 @@ import {
   listDocsNotebookTree,
   saveDocsSession,
   setDocsNotebooks,
+  setDocsTemplatesFolder,
 } from "../lib/docsClient";
+import { appendFootnoteDefinition } from "../lib/docsWizards";
 import {
   createFolder,
   createMarkdownFile,
@@ -268,6 +300,7 @@ interface FilesMutatedPayload {
 
 interface DocsViewProps {
   notebooks: string[];
+  templatesFolder?: string | null;
   defaultViewMode: string;
   isNextcloudConnected: boolean;
   pendingOpenPath: string | null;
@@ -348,6 +381,7 @@ function tabDomId(index: number): string {
 
 export function DocsView({
   notebooks,
+  templatesFolder = null,
   defaultViewMode,
   isNextcloudConnected,
   pendingOpenPath,
@@ -392,6 +426,39 @@ export function DocsView({
   const [showLineNumbers, setShowLineNumbers] = useState(true);
   const [outlineMode, setOutlineMode] = useState<OutlineMode>("off");
   const [zoomPercent, setZoomPercent] = useState(100);
+
+  // Phase 3: Insert Wizards & Context Menu state
+  type ActiveWizardPayload =
+    | { kind: "table"; targetPath: string }
+    | { kind: "formula"; targetPath: string; initialLatex?: string }
+    | { kind: "flowchart"; targetPath: string }
+    | { kind: "gantt"; targetPath: string }
+    | { kind: "footnote"; targetPath: string }
+    | {
+        kind: "imageLink";
+        mode: "image" | "link";
+        targetPath: string;
+        initialText?: string;
+        initialImageFile?: File | null;
+      }
+    | { kind: "template" };
+  type ActiveWizardState = ActiveWizardPayload & { instanceId: number };
+  const wizardSeqRef = useRef(0);
+  const [activeWizard, setActiveWizard] = useState<ActiveWizardState | null>(
+    null,
+  );
+  const openWizard = useCallback((payload: ActiveWizardPayload) => {
+    const instanceId = ++wizardSeqRef.current;
+    setActiveWizard({ ...payload, instanceId });
+  }, []);
+  const closeWizardInstance = useCallback((instanceId: number) => {
+    setActiveWizard((cur) => (cur?.instanceId === instanceId ? null : cur));
+  }, []);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    items: DocsContextMenuItem[];
+  } | null>(null);
 
   const editorRef = useRef<CodeMirrorPaneHandle | null>(null);
   const previewRef = useRef<MarkdownPreviewPaneHandle | null>(null);
@@ -1364,7 +1431,7 @@ export function DocsView({
           type="button"
           disabled={!canSaveActive}
           onClick={() => void handleSave(activeTab.path, false)}
-          className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--accent)] px-2.5 text-xs font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+          className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--accent)] px-2.5 text-xs font-medium text-[var(--accent-fg)] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-45"
         >
           {activeTab.saving ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.5} />
@@ -1449,7 +1516,251 @@ export function DocsView({
     [handleEditorContentChange],
   );
 
+  const handleInsertIntoDoc = useCallback(
+    (targetPath: string, snippet: string) => {
+      if (!snippet) return;
+      const current = tabsRef.current.find((t) => t.path === targetPath);
+      if (!current || !current.loaded || current.loading) return;
+      if (
+        activePathRef.current === targetPath &&
+        (viewMode === "editor" || viewMode === "split") &&
+        editorRef.current
+      ) {
+        editorRef.current.insertText(snippet);
+      } else {
+        const sep =
+          current.content.length > 0 && !current.content.endsWith("\n")
+            ? "\n"
+            : "";
+        handleEditorContentChange(targetPath, `${current.content}${sep}${snippet}`);
+      }
+    },
+    [viewMode, handleEditorContentChange],
+  );
+
+  const handleInsertFootnoteIntoDoc = useCallback(
+    (targetPath: string, id: string, definitionText: string): boolean => {
+      const current = tabsRef.current.find((t) => t.path === targetPath);
+      if (!current || !current.loaded || current.loading) return false;
+      const cleanId = id.trim().replace(/[\s\]]+/g, "") || "1";
+      if (
+        activePathRef.current === targetPath &&
+        (viewMode === "editor" || viewMode === "split") &&
+        editorRef.current
+      ) {
+        return editorRef.current.insertFootnote(cleanId, definitionText);
+      }
+      if (extractFootnotes(current.content).some((f) => f.id === cleanId)) {
+        return false;
+      }
+      const inlineRef = `[^${cleanId}]`;
+      const withRef = `${current.content}${inlineRef}`;
+      const withDef = appendFootnoteDefinition(withRef, cleanId, definitionText);
+      handleEditorContentChange(targetPath, withDef);
+      return true;
+    },
+    [viewMode, handleEditorContentChange],
+  );
+
+  const handleUpdateTemplatesFolder = useCallback(
+    async (folderPath: string | null) => {
+      const updated = await setDocsTemplatesFolder(folderPath);
+      onOverviewUpdated(updated);
+    },
+    [onOverviewUpdated],
+  );
+
+  const handleEditorImageFile = useCallback(
+    (docPath: string, file: File) => {
+      openWizard({
+        kind: "imageLink",
+        mode: "image",
+        targetPath: docPath,
+        initialImageFile: file,
+      });
+    },
+    [openWizard],
+  );
+
+  const openEditorContextMenu = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>, docPath: string) => {
+      e.preventDefault();
+      const selection = editorRef.current?.getSelectionText() ?? "";
+      const hasSel = selection.length > 0;
+      const originPath = docPath;
+      const originReloadEpoch =
+        tabsRef.current.find((t) => t.path === docPath)?.reloadEpoch ?? 0;
+      const originEditor = editorRef.current;
+      const items: DocsContextMenuItem[] = [
+        {
+          id: "copy",
+          label: "Copy selection",
+          shortcut: `${MOD_KEY}+C`,
+          disabled: !hasSel,
+          onSelect: () => {
+            if (hasSel && navigator.clipboard?.writeText) {
+              void navigator.clipboard.writeText(selection).catch(() => {});
+            }
+          },
+        },
+        {
+          id: "paste",
+          label: "Paste text",
+          shortcut: `${MOD_KEY}+V`,
+          onSelect: () => {
+            if (navigator.clipboard?.readText) {
+              void navigator.clipboard
+                .readText()
+                .then((txt) => {
+                  if (!txt) return;
+                  if (activePathRef.current !== originPath) return;
+                  const currentTab = tabsRef.current.find(
+                    (t) => t.path === originPath,
+                  );
+                  if (
+                    !currentTab ||
+                    !currentTab.loaded ||
+                    currentTab.loading ||
+                    currentTab.reloadEpoch !== originReloadEpoch
+                  ) {
+                    return;
+                  }
+                  if (!originEditor || editorRef.current !== originEditor) {
+                    return;
+                  }
+                  originEditor.insertText(txt);
+                })
+                .catch(() => {});
+            }
+          },
+        },
+        {
+          id: "bold",
+          label: "Bold",
+          dividerBefore: true,
+          onSelect: () => editorRef.current?.wrapSelection("**", "**", "bold text"),
+        },
+        {
+          id: "italic",
+          label: "Italic",
+          onSelect: () => editorRef.current?.wrapSelection("*", "*", "italic text"),
+        },
+        {
+          id: "code",
+          label: "Inline code",
+          onSelect: () => editorRef.current?.wrapSelection("`", "`", "code"),
+        },
+        {
+          id: "ins-table",
+          label: "Insert Table…",
+          dividerBefore: true,
+          onSelect: () => openWizard({ kind: "table", targetPath: docPath }),
+        },
+        {
+          id: "ins-formula",
+          label: "Insert Formula / Library…",
+          onSelect: () =>
+            openWizard({
+              kind: "formula",
+              targetPath: docPath,
+              initialLatex: selection.trim() || undefined,
+            }),
+        },
+        {
+          id: "ins-flowchart",
+          label: "Insert Flowchart…",
+          onSelect: () => openWizard({ kind: "flowchart", targetPath: docPath }),
+        },
+        {
+          id: "ins-gantt",
+          label: "Insert Gantt Chart…",
+          onSelect: () => openWizard({ kind: "gantt", targetPath: docPath }),
+        },
+        {
+          id: "ins-footnote",
+          label: "Insert Footnote…",
+          onSelect: () => openWizard({ kind: "footnote", targetPath: docPath }),
+        },
+        {
+          id: "ins-image",
+          label: "Insert Image…",
+          onSelect: () =>
+            openWizard({
+              kind: "imageLink",
+              mode: "image",
+              targetPath: docPath,
+              initialText: selection.trim() || undefined,
+            }),
+        },
+        {
+          id: "ins-link",
+          label: "Insert Link…",
+          onSelect: () =>
+            openWizard({
+              kind: "imageLink",
+              mode: "link",
+              targetPath: docPath,
+              initialText: selection.trim() || undefined,
+            }),
+        },
+        {
+          id: "find",
+          label: "Find & Replace",
+          shortcut: `${MOD_KEY}+F`,
+          dividerBefore: true,
+          onSelect: () => editorRef.current?.openSearch(),
+        },
+      ];
+      setContextMenu({ x: e.clientX, y: e.clientY, items });
+    },
+    [openWizard],
+  );
+
+  const openPreviewContextMenu = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>, docContent: string) => {
+      e.preventDefault();
+      const selected = window.getSelection()?.toString() ?? "";
+      const items: DocsContextMenuItem[] = [
+        {
+          id: "copy-sel",
+          label: "Copy selected text",
+          disabled: !selected,
+          onSelect: () => {
+            if (selected && navigator.clipboard?.writeText) {
+              void navigator.clipboard.writeText(selected).catch(() => {});
+            }
+          },
+        },
+        {
+          id: "copy-md",
+          label: "Copy Markdown source",
+          onSelect: () => {
+            if (navigator.clipboard?.writeText) {
+              void navigator.clipboard.writeText(docContent).catch(() => {});
+            }
+          },
+        },
+        {
+          id: "view-split",
+          label: viewMode === "split" ? "Switch to Preview Only" : "Switch to Split View",
+          dividerBefore: true,
+          onSelect: () =>
+            setViewMode((prev) => (prev === "split" ? "preview" : "split")),
+        },
+        {
+          id: "zoom-reset",
+          label: "Reset zoom (100%)",
+          disabled: zoomPercent === 100,
+          onSelect: () => setZoomPercent(100),
+        },
+      ];
+      setContextMenu({ x: e.clientX, y: e.clientY, items });
+    },
+    [viewMode, zoomPercent],
+  );
+
   return (
+    <>
     <WorkspaceLayout
       moduleId="docs"
       headerLeft={headerLeft}
@@ -1502,7 +1813,7 @@ export function DocsView({
             <button
               type="button"
               onClick={onOpenSettings}
-              className="mt-4 inline-flex h-8 items-center gap-1.5 rounded-md bg-[var(--accent)] px-3 text-xs font-medium text-white transition-colors hover:bg-[var(--accent-hover)]"
+              className="mt-4 inline-flex h-8 items-center gap-1.5 rounded-md bg-[var(--accent)] px-3 text-xs font-medium text-[var(--accent-fg)] transition-colors hover:bg-[var(--accent-hover)]"
             >
               <Settings className="h-3.5 w-3.5" strokeWidth={1.5} />
               Open Settings
@@ -1535,14 +1846,22 @@ export function DocsView({
                   <span className="mono-num mx-1">.md</span>
                   file from Files, or start a new document.
                 </p>
-                <div className="mt-4 flex items-center justify-center gap-2">
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                   <button
                     type="button"
                     onClick={handleCreateQuickNote}
-                    className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[var(--accent)] px-3 text-xs font-medium text-white transition-colors hover:bg-[var(--accent-hover)]"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[var(--accent)] px-3 text-xs font-medium text-[var(--accent-fg)] transition-colors hover:bg-[var(--accent-hover)]"
                   >
                     <FilePlus className="h-3.5 w-3.5" strokeWidth={1.5} />
                     New Markdown note
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openWizard({ kind: "template" })}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                  >
+                    <FilePlus2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    New from template
                   </button>
                 </div>
                 {recentFiles.length > 0 && (
@@ -1603,7 +1922,7 @@ export function DocsView({
                           type="button"
                           disabled={activeTab.saving}
                           onClick={() => void handleSaveCopy(activeTab.path)}
-                          className="h-6 rounded bg-[var(--accent)] px-2.5 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                          className="h-6 rounded bg-[var(--accent)] px-2.5 text-[11px] font-medium text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
                         >
                           Save as a copy
                         </button>
@@ -1636,7 +1955,7 @@ export function DocsView({
                     <button
                       type="button"
                       onClick={() => handleRestoreDraft(activeTab.path)}
-                      className="h-6 rounded bg-[var(--accent)] px-2 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                      className="h-6 rounded bg-[var(--accent)] px-2 text-[11px] font-medium text-[var(--accent-fg)] hover:bg-[var(--accent-hover)]"
                     >
                       Restore draft
                     </button>
@@ -1680,7 +1999,7 @@ export function DocsView({
                           type="button"
                           disabled={activeTab.saving}
                           onClick={() => void handleSaveCopy(activeTab.path)}
-                          className="h-6 rounded bg-[var(--accent)] px-2.5 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                          className="h-6 rounded bg-[var(--accent)] px-2.5 text-[11px] font-medium text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
                         >
                           Save as a copy (Recommended)
                         </button>
@@ -1759,16 +2078,249 @@ export function DocsView({
                 />
               ) : (
                 <>
-                  {/* Compact Editor & View Utility Bar */}
+                  {/* Single-Row Formatting, Insert Wizards & Utility Bar */}
                   <div
                     role="toolbar"
-                    aria-label="Document view controls"
+                    aria-label="Document formatting and insert controls"
                     onKeyDown={handleToolbarKeyDown}
-                    className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-sidebar)] px-2.5"
+                    className="flex h-8 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-[var(--border-hairline)] bg-[var(--bg-sidebar)] px-2.5"
                   >
-                    <div className="flex items-center gap-1">
+                    <div className="flex shrink-0 items-center gap-0.5">
                       {viewMode !== "preview" && (
                         <>
+                          <IconButton
+                            size="xs"
+                            label="Bold"
+                            onClick={() =>
+                              editorRef.current?.wrapSelection("**", "**", "bold")
+                            }
+                          >
+                            <Bold className="h-3.5 w-3.5" strokeWidth={1.5} />
+                          </IconButton>
+                          <IconButton
+                            size="xs"
+                            label="Italic"
+                            onClick={() =>
+                              editorRef.current?.wrapSelection("*", "*", "italic")
+                            }
+                          >
+                            <Italic className="h-3.5 w-3.5" strokeWidth={1.5} />
+                          </IconButton>
+                          <IconButton
+                            size="xs"
+                            label="Strikethrough"
+                            onClick={() =>
+                              editorRef.current?.wrapSelection("~~", "~~", "text")
+                            }
+                          >
+                            <Strikethrough
+                              className="h-3.5 w-3.5"
+                              strokeWidth={1.5}
+                            />
+                          </IconButton>
+                          <span className="mx-1 h-4 w-px bg-[var(--border-hairline)]" />
+                          <IconButton
+                            size="xs"
+                            label="Heading 1"
+                            onClick={() => editorRef.current?.insertLinePrefix("# ")}
+                          >
+                            <Heading1 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                          </IconButton>
+                          <IconButton
+                            size="xs"
+                            label="Heading 2"
+                            onClick={() => editorRef.current?.insertLinePrefix("## ")}
+                          >
+                            <Heading2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                          </IconButton>
+                          <IconButton
+                            size="xs"
+                            label="Heading 3"
+                            onClick={() => editorRef.current?.insertLinePrefix("### ")}
+                          >
+                            <Heading3 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                          </IconButton>
+                          <span className="mx-1 h-4 w-px bg-[var(--border-hairline)]" />
+                          <IconButton
+                            size="xs"
+                            label="Inline code"
+                            onClick={() =>
+                              editorRef.current?.wrapSelection("`", "`", "code")
+                            }
+                          >
+                            <Code className="h-3.5 w-3.5" strokeWidth={1.5} />
+                          </IconButton>
+                          <IconButton
+                            size="xs"
+                            label="Code block"
+                            onClick={() =>
+                              editorRef.current?.wrapSelection(
+                                "\n```ts\n",
+                                "\n```\n",
+                                "// code",
+                              )
+                            }
+                          >
+                            <SquareCode
+                              className="h-3.5 w-3.5"
+                              strokeWidth={1.5}
+                            />
+                          </IconButton>
+                          <IconButton
+                            size="xs"
+                            label="Blockquote"
+                            onClick={() => editorRef.current?.insertLinePrefix("> ")}
+                          >
+                            <Quote className="h-3.5 w-3.5" strokeWidth={1.5} />
+                          </IconButton>
+                          <IconButton
+                            size="xs"
+                            label="Bullet list"
+                            onClick={() => editorRef.current?.insertLinePrefix("- ")}
+                          >
+                            <List className="h-3.5 w-3.5" strokeWidth={1.5} />
+                          </IconButton>
+                          <IconButton
+                            size="xs"
+                            label="Ordered list"
+                            onClick={() => editorRef.current?.insertLinePrefix("1. ")}
+                          >
+                            <ListOrdered
+                              className="h-3.5 w-3.5"
+                              strokeWidth={1.5}
+                            />
+                          </IconButton>
+                          <IconButton
+                            size="xs"
+                            label="Task checklist"
+                            onClick={() =>
+                              editorRef.current?.insertLinePrefix("- [ ] ")
+                            }
+                          >
+                            <CheckSquare
+                              className="h-3.5 w-3.5"
+                              strokeWidth={1.5}
+                            />
+                          </IconButton>
+                          <span className="mx-1 h-4 w-px bg-[var(--border-hairline)]" />
+                          <IconButton
+                            size="xs"
+                            label="Insert Table"
+                            onClick={() =>
+                              openWizard({
+                                kind: "table",
+                                targetPath: activeTab.path,
+                              })
+                            }
+                          >
+                            <Table2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                          </IconButton>
+                          <IconButton
+                            size="xs"
+                            label="Formula Editor & Library"
+                            onClick={() =>
+                              openWizard({
+                                kind: "formula",
+                                targetPath: activeTab.path,
+                                initialLatex:
+                                  editorRef.current?.getSelectionText().trim() ||
+                                  undefined,
+                              })
+                            }
+                          >
+                            <Sigma className="h-3.5 w-3.5" strokeWidth={1.5} />
+                          </IconButton>
+                          <IconButton
+                            size="xs"
+                            label="Insert Flowchart"
+                            onClick={() =>
+                              openWizard({
+                                kind: "flowchart",
+                                targetPath: activeTab.path,
+                              })
+                            }
+                          >
+                            <GitBranch
+                              className="h-3.5 w-3.5"
+                              strokeWidth={1.5}
+                            />
+                          </IconButton>
+                          <IconButton
+                            size="xs"
+                            label="Insert Gantt Chart"
+                            onClick={() =>
+                              openWizard({
+                                kind: "gantt",
+                                targetPath: activeTab.path,
+                              })
+                            }
+                          >
+                            <CalendarRange
+                              className="h-3.5 w-3.5"
+                              strokeWidth={1.5}
+                            />
+                          </IconButton>
+                          <IconButton
+                            size="xs"
+                            label="Insert Footnote"
+                            onClick={() =>
+                              openWizard({
+                                kind: "footnote",
+                                targetPath: activeTab.path,
+                              })
+                            }
+                          >
+                            <Bookmark
+                              className="h-3.5 w-3.5"
+                              strokeWidth={1.5}
+                            />
+                          </IconButton>
+                          <IconButton
+                            size="xs"
+                            label="Insert Image"
+                            onClick={() =>
+                              openWizard({
+                                kind: "imageLink",
+                                mode: "image",
+                                targetPath: activeTab.path,
+                                initialText:
+                                  editorRef.current?.getSelectionText().trim() ||
+                                  undefined,
+                              })
+                            }
+                          >
+                            <ImageIcon
+                              className="h-3.5 w-3.5"
+                              strokeWidth={1.5}
+                            />
+                          </IconButton>
+                          <IconButton
+                            size="xs"
+                            label="Insert Link"
+                            onClick={() =>
+                              openWizard({
+                                kind: "imageLink",
+                                mode: "link",
+                                targetPath: activeTab.path,
+                                initialText:
+                                  editorRef.current?.getSelectionText().trim() ||
+                                  undefined,
+                              })
+                            }
+                          >
+                            <Link2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                          </IconButton>
+                          <IconButton
+                            size="xs"
+                            label="New from Template"
+                            onClick={() => openWizard({ kind: "template" })}
+                          >
+                            <FilePlus2
+                              className="h-3.5 w-3.5"
+                              strokeWidth={1.5}
+                            />
+                          </IconButton>
+                          <span className="mx-1 h-4 w-px bg-[var(--border-hairline)]" />
                           <IconButton
                             size="xs"
                             label="Find & replace"
@@ -1802,8 +2354,7 @@ export function DocsView({
                           >
                             <Hash className="h-3.5 w-3.5" strokeWidth={1.5} />
                           </IconButton>
-                          <span className="mx-1 h-4 w-px bg-[var(--border-hairline)]" />
-                          <div className="w-36">
+                          <div className="ml-1 w-32">
                             <Select
                               size="sm"
                               ariaLabel="Outline numbering mode"
@@ -1818,7 +2369,7 @@ export function DocsView({
                       )}
                     </div>
 
-                    <div className="flex items-center gap-1">
+                    <div className="flex shrink-0 items-center gap-1">
                       <IconButton
                         size="xs"
                         label="Zoom out"
@@ -1867,6 +2418,12 @@ export function DocsView({
                         onCursorChange={(line, col) =>
                           setCursorPos({ line, col })
                         }
+                        onImageFile={(file) =>
+                          handleEditorImageFile(activeTab.path, file)
+                        }
+                        onContextMenu={(e) =>
+                          openEditorContextMenu(e, activeTab.path)
+                        }
                       />
                     </div>
                   ) : viewMode === "preview" ? (
@@ -1877,6 +2434,9 @@ export function DocsView({
                         docPath={activeTab.path}
                         zoomPercent={zoomPercent}
                         onToggleCheckbox={handleTogglePreviewCheckbox}
+                        onContextMenu={(e) =>
+                          openPreviewContextMenu(e, activeTab.content)
+                        }
                       />
                     </div>
                   ) : (
@@ -1907,6 +2467,12 @@ export function DocsView({
                               previewRef.current?.scrollToLine(topLine);
                             }
                           }}
+                          onImageFile={(file) =>
+                            handleEditorImageFile(activeTab.path, file)
+                          }
+                          onContextMenu={(e) =>
+                            openEditorContextMenu(e, activeTab.path)
+                          }
                         />
                       </div>
 
@@ -1930,6 +2496,9 @@ export function DocsView({
                               editorRef.current?.scrollToTopLine(visLine);
                             }
                           }}
+                          onContextMenu={(e) =>
+                            openPreviewContextMenu(e, activeTab.content)
+                          }
                         />
                       </div>
                     </div>
@@ -1963,5 +2532,84 @@ export function DocsView({
         </div>
       )}
     </WorkspaceLayout>
+      {activeWizard?.kind === "table" && (
+        <TableWizardModal
+          key={activeWizard.instanceId}
+          onInsert={(md) => handleInsertIntoDoc(activeWizard.targetPath, md)}
+          onClose={() => closeWizardInstance(activeWizard.instanceId)}
+        />
+      )}
+      {activeWizard?.kind === "formula" && (
+        <FormulaWizardModal
+          key={activeWizard.instanceId}
+          initialLatex={activeWizard.initialLatex}
+          onInsert={(md) => handleInsertIntoDoc(activeWizard.targetPath, md)}
+          onClose={() => closeWizardInstance(activeWizard.instanceId)}
+        />
+      )}
+      {activeWizard?.kind === "flowchart" && (
+        <FlowchartWizardModal
+          key={activeWizard.instanceId}
+          onInsert={(md) => handleInsertIntoDoc(activeWizard.targetPath, md)}
+          onClose={() => closeWizardInstance(activeWizard.instanceId)}
+        />
+      )}
+      {activeWizard?.kind === "gantt" && (
+        <GanttWizardModal
+          key={activeWizard.instanceId}
+          onInsert={(md) => handleInsertIntoDoc(activeWizard.targetPath, md)}
+          onClose={() => closeWizardInstance(activeWizard.instanceId)}
+        />
+      )}
+      {activeWizard?.kind === "footnote" && (
+        <FootnoteWizardModal
+          key={activeWizard.instanceId}
+          markdown={
+            tabs.find((t) => t.path === activeWizard.targetPath)?.content ?? ""
+          }
+          onInsertFootnote={(id, def) =>
+            handleInsertFootnoteIntoDoc(activeWizard.targetPath, id, def)
+          }
+          onJumpToLine={handleJumpToLine}
+          onClose={() => closeWizardInstance(activeWizard.instanceId)}
+        />
+      )}
+      {activeWizard?.kind === "imageLink" && (
+        <ImageLinkWizardModal
+          key={activeWizard.instanceId}
+          initialMode={activeWizard.mode}
+          docPath={activeWizard.targetPath}
+          initialText={activeWizard.initialText}
+          initialImageFile={activeWizard.initialImageFile}
+          onInsert={(md) => handleInsertIntoDoc(activeWizard.targetPath, md)}
+          onClose={() => closeWizardInstance(activeWizard.instanceId)}
+        />
+      )}
+      {activeWizard?.kind === "template" && (
+        <TemplatePickerModal
+          key={activeWizard.instanceId}
+          defaultFolder={
+            activeTab
+              ? parentDirFromPath(activeTab.path)
+              : (notebooks[0] ?? "/Docs")
+          }
+          templatesFolder={templatesFolder}
+          onUpdateTemplatesFolder={handleUpdateTemplatesFolder}
+          onCreated={(createdPath) => {
+            void refreshAllNotebooks();
+            openDocument(createdPath);
+          }}
+          onClose={() => closeWizardInstance(activeWizard.instanceId)}
+        />
+      )}
+      {contextMenu && (
+        <DocsContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          items={contextMenu.items}
+          onClose={() => setContextMenu(null)}
+        />
+      )}
+    </>
   );
 }

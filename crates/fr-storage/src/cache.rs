@@ -869,6 +869,23 @@ impl<B: StorageBackend + 'static> StorageBackend for CachedStorage<B> {
         Ok(new_etag)
     }
 
+    async fn create_new(&self, path: &CloudPath, data: Bytes) -> Result<Etag> {
+        let new_etag = self.inner.create_new(path, data.clone()).await?;
+        let cache = self.cache.clone();
+        let path_clone = path.clone();
+        let parent = path.parent();
+        let etag_clone = new_etag.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = cache.invalidate_path_blobs(&path_clone);
+            let _ = cache.put_blob(&path_clone, &etag_clone, &data);
+            if let Some(p) = parent {
+                let _ = cache.invalidate_dir(&p);
+            }
+        })
+        .await;
+        Ok(new_etag)
+    }
+
     async fn mkdir(&self, path: &CloudPath) -> Result<()> {
         self.inner.mkdir(path).await?;
         if let Some(parent) = path.parent() {

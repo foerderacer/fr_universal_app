@@ -39,6 +39,7 @@ import {
   computeOutlineBackspace,
   computeOutlineEnter,
   computeOutlineTab,
+  extractFootnotes,
   type OutlineMode,
 } from "../../lib/markdownPipeline";
 
@@ -46,6 +47,8 @@ export interface CodeMirrorPaneHandle {
   focus: () => void;
   insertText: (text: string) => void;
   wrapSelection: (before: string, after?: string, fallback?: string) => void;
+  insertLinePrefix: (prefix: string) => void;
+  insertFootnote: (id: string, definitionText: string) => boolean;
   scrollToLine: (lineNumber: number, focusEditor?: boolean) => void;
   scrollToTopLine: (lineNumber: number) => void;
   openSearch: () => void;
@@ -57,12 +60,42 @@ interface CodeMirrorPaneProps {
   onChange: (next: string) => void;
   onCursorChange?: (line: number, col: number) => void;
   onTopLineChange?: (lineNumber: number) => void;
+  onImageFile?: (file: File) => void;
+  onContextMenu?: (event: React.MouseEvent<HTMLDivElement>) => void;
   outlineMode?: OutlineMode;
   readOnly?: boolean;
   wordWrap?: boolean;
   showLineNumbers?: boolean;
   fontSizePercent?: number;
   placeholder?: string;
+}
+
+const SUPPORTED_IMAGE_MIME_RE = /^image\/(png|jpeg|webp|gif)$/i;
+
+function extractRasterImageFile(
+  list: FileList | DataTransferItemList | null,
+): File | null {
+  if (!list) return null;
+  for (let i = 0; i < list.length; i += 1) {
+    const entry = list[i];
+    if (!entry) continue;
+    if (entry instanceof File) {
+      if (
+        SUPPORTED_IMAGE_MIME_RE.test(entry.type) ||
+        /\.(png|jpe?g|webp|gif)$/i.test(entry.name)
+      ) {
+        return entry;
+      }
+    } else if (
+      "kind" in entry &&
+      entry.kind === "file" &&
+      SUPPORTED_IMAGE_MIME_RE.test(entry.type)
+    ) {
+      const file = entry.getAsFile();
+      if (file) return file;
+    }
+  }
+  return null;
 }
 
 const appEditorTheme = EditorView.theme({
@@ -238,6 +271,8 @@ export const CodeMirrorPane = forwardRef<
     onChange,
     onCursorChange,
     onTopLineChange,
+    onImageFile,
+    onContextMenu,
     outlineMode = "off",
     readOnly = false,
     wordWrap = true,
@@ -298,6 +333,61 @@ export const CodeMirrorPane = forwardRef<
       });
       view.focus();
     },
+    insertLinePrefix: (prefix: string) => {
+      const view = viewRef.current;
+      if (!view || view.state.readOnly) return;
+      const { from, to } = view.state.selection.main;
+      const startLine = view.state.doc.lineAt(from).number;
+      const endLine = view.state.doc.lineAt(to).number;
+      const changes: Array<{ from: number; insert: string }> = [];
+      for (let ln = startLine; ln <= endLine; ln += 1) {
+        const line = view.state.doc.line(ln);
+        changes.push({ from: line.from, insert: prefix });
+      }
+      view.dispatch({
+        changes,
+        selection: { anchor: from + prefix.length },
+      });
+      view.focus();
+    },
+    insertFootnote: (id: string, definitionText: string): boolean => {
+      const view = viewRef.current;
+      if (!view || view.state.readOnly) return false;
+      const cleanId = id.trim().replace(/[\s\]]+/g, "") || "1";
+      const docStr = view.state.doc.toString();
+      if (extractFootnotes(docStr).some((f) => f.id === cleanId)) {
+        return false;
+      }
+      const cleanText = definitionText.replace(/\r?\n+/g, " ").trim();
+      const inlineRef = `[^${cleanId}]`;
+      const defLine = `[^${cleanId}]: ${cleanText}`;
+      const { from, to } = view.state.selection.main;
+      const docLen = view.state.doc.length;
+      const trailingWsMatch = docStr.match(/\s+$/);
+      const trimStart = trailingWsMatch
+        ? docLen - trailingWsMatch[0].length
+        : docLen;
+
+      if (to < trimStart) {
+        view.dispatch({
+          changes: [
+            { from, to, insert: inlineRef },
+            { from: trimStart, to: docLen, insert: `\n\n${defLine}\n` },
+          ],
+          selection: { anchor: from + inlineRef.length },
+        });
+      } else {
+        // Cursor is in/at trailing whitespace: combine cleanly in one range
+        const beforeCursor = docStr.slice(0, from);
+        const inserted = `${inlineRef}\n\n${defLine}\n`;
+        view.dispatch({
+          changes: { from, to: docLen, insert: inserted },
+          selection: { anchor: beforeCursor.length + inlineRef.length },
+        });
+      }
+      view.focus();
+      return true;
+    },
     scrollToLine: (lineNumber: number, focusEditor = true) => {
       const view = viewRef.current;
       if (!view) return;
@@ -342,7 +432,7 @@ export const CodeMirrorPane = forwardRef<
       const { from, to } = view.state.selection.main;
       return view.state.sliceDoc(from, to);
     },
-  }));
+  }), []);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -596,6 +686,31 @@ export const CodeMirrorPane = forwardRef<
       ref={hostRef}
       style={{ fontSize: `${(0.8125 * fontSizePercent) / 100}rem` }}
       className="h-full min-h-0 w-full min-w-0 overflow-hidden bg-[var(--bg-surface)]"
+      onContextMenu={onContextMenu}
+      onPasteCapture={(e) => {
+        if (readOnly || !onImageFile) return;
+        const img = extractRasterImageFile(e.clipboardData?.items ?? null);
+        if (img) {
+          e.preventDefault();
+          e.stopPropagation();
+          onImageFile(img);
+        }
+      }}
+      onDragOver={(e) => {
+        if (readOnly || !onImageFile) return;
+        if (e.dataTransfer?.types?.includes("Files")) {
+          e.preventDefault();
+        }
+      }}
+      onDropCapture={(e) => {
+        if (readOnly || !onImageFile) return;
+        const img = extractRasterImageFile(e.dataTransfer?.files ?? null);
+        if (img) {
+          e.preventDefault();
+          e.stopPropagation();
+          onImageFile(img);
+        }
+      }}
     />
   );
 });

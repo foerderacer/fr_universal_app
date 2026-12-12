@@ -790,6 +790,7 @@ export function App() {
         >
           <DocsView
             notebooks={overview.config.docsNotebooks}
+            templatesFolder={overview.config.docsTemplatesFolder ?? null}
             defaultViewMode={overview.config.docsDefaultViewMode}
             isNextcloudConnected={isNextcloudConnected}
             pendingOpenPath={pendingDocPath}

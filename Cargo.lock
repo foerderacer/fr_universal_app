@@ -1405,6 +1405,7 @@ dependencies = [
  "specta",
  "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
