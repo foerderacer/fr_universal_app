@@ -634,8 +634,23 @@ export function extractHeadings(markdown: string): HeadingItem[] {
 export function extractFootnotes(markdown: string): FootnoteItem[] {
   const md = createConfiguredMarkdownIt();
   const collected: FootnoteItem[] = [];
-  const seenLabels = new Set<string>();
-  const lines = markdown.split(/\r\n|\r|\n/);
+  const defLineByTokenIdx = new Map<number, number>();
+
+  // Record the exact 1-based startLine immediately before `markdown-it-footnote`'s
+  // `footnote_def` block rule runs. Whenever `footnote_def` matches, it pushes
+  // `footnote_reference_open` at `state.tokens[tokenIdx]`, giving the exact definition
+  // line even for empty definitions or definitions whose body begins on a later line,
+  // while never matching inside fenced/indented code or HTML blocks.
+  md.block.ruler.before(
+    "footnote_def",
+    "track_footnote_def_line",
+    (state, startLine, _endLine, silent) => {
+      if (!silent) {
+        defLineByTokenIdx.set(state.tokens.length, startLine + 1);
+      }
+      return false;
+    },
+  );
 
   md.core.ruler.before("footnote_tail", "collect_footnotes", (state) => {
     const tokens = state.tokens;
@@ -646,7 +661,7 @@ export function extractFootnotes(markdown: string): FootnoteItem[] {
         typeof tok.meta?.label === "string" ? tok.meta.label.trim() : "";
       if (!label) continue;
 
-      let line = 0;
+      let line = defLineByTokenIdx.get(i) ?? 0;
       const textParts: string[] = [];
       let depth = 1;
       for (let j = i + 1; j < tokens.length; j += 1) {
@@ -666,41 +681,15 @@ export function extractFootnotes(markdown: string): FootnoteItem[] {
         }
       }
 
-      if (line === 0) {
-        const needle = `[^${label}]:`;
-        const foundIdx = lines.findIndex((l) => l.includes(needle));
-        line = foundIdx >= 0 ? foundIdx + 1 : 1;
-      }
-
-      seenLabels.add(label);
       collected.push({
         id: label,
         text: textParts.join(" ").replace(/\s+/g, " ").trim(),
-        line,
+        line: line || 1,
       });
     }
   });
 
-  const env: { footnotes?: { refs?: Record<string, number> } } = {};
-  md.parse(markdown, env);
-
-  // Safety net: ensure any label recorded in `env.footnotes.refs` is present.
-  const refs = env.footnotes?.refs;
-  if (refs) {
-    for (const key of Object.keys(refs)) {
-      const label = key.startsWith(":") ? key.slice(1) : key;
-      if (label && !seenLabels.has(label)) {
-        const needle = `[^${label}]:`;
-        const foundIdx = lines.findIndex((l) => l.includes(needle));
-        collected.push({
-          id: label,
-          text: "",
-          line: foundIdx >= 0 ? foundIdx + 1 : 1,
-        });
-      }
-    }
-  }
-
+  md.parse(markdown, {});
   return collected;
 }
 

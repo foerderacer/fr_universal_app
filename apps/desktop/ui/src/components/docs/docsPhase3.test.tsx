@@ -1,6 +1,18 @@
 import { act, createRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const tauriMockState = vi.hoisted(() => ({ isTauri: false }));
+
+vi.mock("@tauri-apps/api/core", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@tauri-apps/api/core")>();
+  return {
+    ...actual,
+    isTauri: () => tauriMockState.isTauri,
+  };
+});
+
+import { commands, type FormulaEntry } from "../../bindings/tauri";
 import {
   fileToBase64,
   listFormulaLibrary,
@@ -11,6 +23,7 @@ import { extractFootnotes } from "../../lib/markdownPipeline";
 import { CodeMirrorPane, type CodeMirrorPaneHandle } from "./CodeMirrorPane";
 import { DocsContextMenu } from "./DocsContextMenu";
 import { FootnoteWizardModal } from "./wizards/FootnoteWizardModal";
+import { FormulaWizardModal } from "./wizards/FormulaWizardModal";
 
 (
   globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -20,6 +33,7 @@ let host: HTMLDivElement;
 let root: Root;
 
 beforeEach(() => {
+  tauriMockState.isTauri = false;
   if (typeof Range !== "undefined" && !Range.prototype.getClientRects) {
     Range.prototype.getClientRects = () =>
       ({
@@ -37,6 +51,8 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  tauriMockState.isTauri = false;
+  vi.restoreAllMocks();
   await act(async () => {
     root.unmount();
   });
@@ -65,7 +81,6 @@ describe("Phase 3 Docs wizard & context menu guards", () => {
     ) as HTMLTextAreaElement;
     expect(idInput.value).toBe("2");
 
-    // Enter note text and change ID to an already-existing footnote label ("1")
     const setNativeValue = (
       el: HTMLInputElement | HTMLTextAreaElement,
       val: string,
@@ -91,7 +106,6 @@ describe("Phase 3 Docs wizard & context menu guards", () => {
     expect(document.body.textContent).toContain("already exists");
     expect(onInsert).not.toHaveBeenCalled();
 
-    // Switching back to unused label "2" re-enables Insert
     await act(async () => {
       setNativeValue(idInput, "2");
     });
@@ -159,24 +173,34 @@ describe("Phase 3 Docs wizard & context menu guards", () => {
     readSpy.mockRestore();
   });
 
-  it("detects footnote definitions inside block quotes and lists and blocks duplicates", () => {
+  it("detects footnote definitions inside block quotes/lists and reports exact definition lines for multiline and empty entries", () => {
     const md = [
-      "Intro[^1] and second[^q].",
-      "",
-      "> [^1]: Quoted source",
-      "",
-      "- [^q]: List source",
-      "",
-      "```md",
-      "[^code]: Not a real footnote",
-      "```",
+      "Intro[^1], [^q], [^multi], [^empty].", // line 1
+      "", // line 2
+      "```md", // line 3
+      "[^empty]: Fenced fake example", // line 4
+      "[^code]: Not a real footnote", // line 5
+      "```", // line 6
+      "", // line 7
+      "> [^1]: Quoted source", // line 8
+      "", // line 9
+      "- [^q]: List source", // line 10
+      "", // line 11
+      "[^multi]:", // line 12
+      "", // line 13
+      "    Body starts on line 14", // line 14
+      "", // line 15
+      "[^empty]:", // line 16
     ].join("\n");
 
     const found = extractFootnotes(md);
-    const ids = found.map((f) => f.id);
-    expect(ids).toContain("1");
-    expect(ids).toContain("q");
-    expect(ids).not.toContain("code");
+    const byId = new Map(found.map((f) => [f.id, f]));
+    expect(byId.get("1")?.line).toBe(8);
+    expect(byId.get("q")?.line).toBe(10);
+    expect(byId.get("multi")?.line).toBe(12);
+    expect(byId.get("multi")?.text).toBe("Body starts on line 14");
+    expect(byId.get("empty")?.line).toBe(16);
+    expect(byId.has("code")).toBe(false);
   });
 
   it("keeps CodeMirrorPane imperative handle referentially stable across rerenders for async context-menu paste", async () => {
@@ -211,18 +235,127 @@ describe("Phase 3 Docs wizard & context menu guards", () => {
     expect(latestDoc).toContain("World");
   });
 
-  it("serializes Formula Library writes and reads in FIFO order across operations", async () => {
-    const uniqueName = `FIFO Test Formula ${Date.now()}`;
+  it("serializes deferred async Tauri Formula Library writes before subsequent reads", async () => {
+    tauriMockState.isTauri = true;
+    const stored: FormulaEntry[] = [];
+    const callOrder: string[] = [];
+
+    let resolveWrite!: (entry: FormulaEntry) => void;
+    const writeDeferred = new Promise<FormulaEntry>((resolve) => {
+      resolveWrite = resolve;
+    });
+
+    vi.spyOn(commands, "upsertFormulaEntry").mockImplementation(async (req) => {
+      callOrder.push("upsert:start");
+      const saved = await writeDeferred;
+      stored.push(saved);
+      callOrder.push("upsert:end");
+      return { ...saved, name: req.name };
+    });
+
+    const listSpy = vi
+      .spyOn(commands, "listFormulaLibrary")
+      .mockImplementation(async () => {
+        callOrder.push("list:run");
+        return [...stored];
+      });
+
     const writePromise = upsertFormulaEntry({
       id: null,
-      name: uniqueName,
+      name: "Deferred Formula",
       category: "Custom",
       latex: "E = m c^2",
-      description: "FIFO ordering check",
+      description: "Deferred IPC FIFO test",
     });
     const readPromise = listFormulaLibrary(null, null);
 
+    // Yield microtasks: listFormulaLibrary must wait behind the in-flight upsert
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(callOrder).toEqual(["upsert:start"]);
+    expect(listSpy).not.toHaveBeenCalled();
+
+    resolveWrite({
+      id: "usr-deferred",
+      name: "Deferred Formula",
+      category: "Custom",
+      latex: "E = m c^2",
+      description: "Deferred IPC FIFO test",
+      isBuiltin: false,
+      updatedAt: "2026-12-12T00:00:00Z",
+    });
+
     const [saved, listed] = await Promise.all([writePromise, readPromise]);
-    expect(listed.some((item) => item.id === saved.id && item.name === uniqueName)).toBe(true);
+    expect(callOrder).toEqual(["upsert:start", "upsert:end", "list:run"]);
+    expect(listed.some((item) => item.id === saved.id)).toBe(true);
+  });
+
+  it("blocks FormulaWizardModal Insert close while a library delete mutation is pending", async () => {
+    tauriMockState.isTauri = true;
+    const sample: FormulaEntry = {
+      id: "usr-1",
+      name: "Wheel Torque",
+      category: "Mechanics",
+      latex: "\\tau = F r",
+      description: "Torque",
+      isBuiltin: false,
+      updatedAt: "2026-12-12T00:00:00Z",
+    };
+
+    vi.spyOn(commands, "listFormulaLibrary").mockResolvedValue([sample]);
+    let resolveDelete!: (ok: boolean) => void;
+    vi.spyOn(commands, "deleteFormulaEntry").mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveDelete = resolve;
+        }),
+    );
+
+    const onInsert = vi.fn();
+    const onClose = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <FormulaWizardModal onInsert={onInsert} onClose={onClose} />,
+      );
+    });
+
+    // Switch to Formula Library tab
+    const libTabBtn = Array.from(document.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("Formula Library"),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      libTabBtn.click();
+    });
+
+    // Arm and confirm delete so a delete mutation is in flight
+    const armBtn = document.querySelector(
+      'button[aria-label="Delete formula Wheel Torque"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      armBtn.click();
+    });
+    const confirmDeleteBtn = Array.from(
+      document.querySelectorAll("button"),
+    ).find((b) => b.textContent?.trim() === "Delete") as HTMLButtonElement;
+    await act(async () => {
+      confirmDeleteBtn.click();
+    });
+
+    // Insert button in library row must be disabled and must NOT close the modal
+    const rowInsertBtn = Array.from(document.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Insert",
+    ) as HTMLButtonElement;
+    expect(rowInsertBtn.disabled).toBe(true);
+    await act(async () => {
+      rowInsertBtn.click();
+    });
+    expect(onInsert).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Settle the deferred delete cleanly
+    await act(async () => {
+      resolveDelete(true);
+    });
   });
 });

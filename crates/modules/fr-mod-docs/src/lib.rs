@@ -1190,9 +1190,9 @@ impl DocsService {
         let (stem, ext) = sanitize_asset_filename(file_name)?;
         self.ensure_dir_recursive(&assets_dir).await?;
 
-        // Always allocate a unique random suffix (`{stem}-{8hex}.{ext}`) so concurrent uploads
-        // from independent remote Nextcloud clients never collide on a shared filename like
-        // `image.png`, while still using `create_new` so an existing file is never overwritten.
+        // Allocate a fresh 8-hex random suffix (`{stem}-{8hex}.{ext}`) and write with `create_new`
+        // to greatly reduce cross-client filename collisions (e.g., concurrent `image.png` pastes)
+        // and retry with a fresh suffix if the backend reports `AlreadyExists`.
         for _ in 0..8 {
             let short_id = &Uuid::new_v4().simple().to_string()[..8];
             let candidate_name = format!("{stem}-{short_id}.{ext}");

@@ -229,17 +229,30 @@ export function buildGanttMermaidSource(
       let start: string;
       const afterMatch = trimmedStart.match(/^after\s+(.+)$/i);
       if (afterMatch) {
-        // Consult raw-ID map BEFORE stripping punctuation so IDs like `cad:freeze` map to `cad_freeze`.
-        const depTokens = afterMatch[1]
-          .split(/\s+/)
-          .map((tok) => tok.trim())
-          .filter(Boolean)
-          .map((tok) => {
-            const direct = rawToSafeId.get(tok);
-            if (direct) return direct;
-            const normalized = sanitizeMermaidId(tok, tok);
-            return normalizedToSafeId.get(normalized) ?? normalized;
-          });
+        // Consult exact raw-ID map BEFORE splitting separator commas so IDs like `cad:freeze`
+        // map to `cad_freeze`, while comma-separated lists like `after cad, fea` become `after cad fea`.
+        const depTokens: string[] = [];
+        for (const rawTok of afterMatch[1].split(/\s+/)) {
+          const tok = rawTok.trim();
+          if (!tok) continue;
+          const direct = rawToSafeId.get(tok);
+          if (direct) {
+            depTokens.push(direct);
+            continue;
+          }
+          const parts = tok.includes(",") ? tok.split(",") : [tok];
+          for (const rawPart of parts) {
+            const part = rawPart.trim();
+            if (!part) continue;
+            const partDirect = rawToSafeId.get(part);
+            if (partDirect) {
+              depTokens.push(partDirect);
+            } else {
+              const normalized = sanitizeMermaidId(part, part);
+              depTokens.push(normalizedToSafeId.get(normalized) ?? normalized);
+            }
+          }
+        }
         start =
           depTokens.length > 0 ? `after ${depTokens.join(" ")}` : "2026-01-01";
       } else {

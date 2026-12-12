@@ -634,13 +634,15 @@ export function FormulaWizardModal({
                       <div className="flex shrink-0 items-center gap-1.5">
                         <button
                           type="button"
+                          disabled={mutatingLib}
                           onClick={() => {
+                            if (mutatingLib) return;
                             onInsert(
                               buildFormulaSnippet(entry.latex, displayMode),
                             );
                             onClose();
                           }}
-                          className="h-7 rounded-md bg-[var(--accent)] px-2.5 text-[11px] font-medium text-[var(--accent-fg)] hover:bg-[var(--accent-hover)]"
+                          className="h-7 rounded-md bg-[var(--accent)] px-2.5 text-[11px] font-medium text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
                         >
                           Insert
                         </button>
@@ -697,8 +699,9 @@ export function FormulaWizardModal({
             {activeTab === "editor" && (
               <button
                 type="button"
-                disabled={!latex.trim()}
+                disabled={mutatingLib || !latex.trim()}
                 onClick={() => {
+                  if (mutatingLib) return;
                   onInsert(buildFormulaSnippet(latex, displayMode));
                   onClose();
                 }}
