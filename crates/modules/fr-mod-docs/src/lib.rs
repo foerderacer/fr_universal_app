@@ -147,6 +147,19 @@ impl DocsStore {
             .conn
             .lock()
             .map_err(|_| FrError::Other("DocsStore mutex poisoned".into()))?;
+        Self::read_session_locked(&conn, account_scope)
+    }
+
+    /// Persists the normalized Docs session for `account_scope`.
+    pub fn save_session(&self, account_scope: &str, session: &DocsSessionState) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| FrError::Other("DocsStore mutex poisoned".into()))?;
+        Self::write_session_locked(&conn, account_scope, session)
+    }
+
+    fn read_session_locked(conn: &Connection, account_scope: &str) -> Result<DocsSessionState> {
         let raw: Option<String> = conn
             .query_row(
                 "SELECT session_json FROM docs_sessions WHERE account_scope = ?1",
@@ -165,15 +178,14 @@ impl DocsStore {
         }
     }
 
-    /// Persists the normalized Docs session for `account_scope`.
-    pub fn save_session(&self, account_scope: &str, session: &DocsSessionState) -> Result<()> {
+    fn write_session_locked(
+        conn: &Connection,
+        account_scope: &str,
+        session: &DocsSessionState,
+    ) -> Result<()> {
         let normalized = normalize_session(session.clone());
         let json = serde_json::to_string(&normalized)?;
         let now = Utc::now().to_rfc3339();
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| FrError::Other("DocsStore mutex poisoned".into()))?;
         conn.execute(
             "INSERT INTO docs_sessions (account_scope, session_json, updated_at)
              VALUES (?1, ?2, ?3)
@@ -186,15 +198,20 @@ impl DocsStore {
         Ok(())
     }
 
-    /// Reconciles persisted open tabs, active tab, and recent files when a file or folder
-    /// is renamed or moved (e.g. from the Files module while Docs is unmounted).
+    /// Reconciles persisted open tabs, active tab, and recent files atomically when a file
+    /// or folder is renamed or moved (e.g. from the Files module while Docs is unmounted).
     pub fn reconcile_rename(
         &self,
         account_scope: &str,
         from: &CloudPath,
         to: &CloudPath,
     ) -> Result<()> {
-        let mut session = self.get_session(account_scope)?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| FrError::Other("DocsStore mutex poisoned".into()))?;
+        let tx = conn.transaction().map_err(sqlite_err)?;
+        let mut session = Self::read_session_locked(&tx, account_scope)?;
         let mut changed = false;
 
         for tab in &mut session.open_tabs {
@@ -218,15 +235,21 @@ impl DocsStore {
         }
 
         if changed {
-            self.save_session(account_scope, &session)?;
+            Self::write_session_locked(&tx, account_scope, &session)?;
         }
+        tx.commit().map_err(sqlite_err)?;
         Ok(())
     }
 
-    /// Reconciles persisted open tabs, active tab, and recent files when a file or folder
-    /// is deleted elsewhere in the workspace.
+    /// Reconciles persisted open tabs, active tab, and recent files atomically when a file
+    /// or folder is deleted elsewhere in the workspace.
     pub fn reconcile_delete(&self, account_scope: &str, deleted: &CloudPath) -> Result<()> {
-        let mut session = self.get_session(account_scope)?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| FrError::Other("DocsStore mutex poisoned".into()))?;
+        let tx = conn.transaction().map_err(sqlite_err)?;
+        let mut session = Self::read_session_locked(&tx, account_scope)?;
         let orig_tabs = session.open_tabs.len();
         let orig_recents = session.recent_files.len();
         let orig_active = session.active_tab.clone();
@@ -249,8 +272,9 @@ impl DocsStore {
             || session.recent_files.len() != orig_recents
             || session.active_tab != orig_active
         {
-            self.save_session(account_scope, &session)?;
+            Self::write_session_locked(&tx, account_scope, &session)?;
         }
+        tx.commit().map_err(sqlite_err)?;
         Ok(())
     }
 }

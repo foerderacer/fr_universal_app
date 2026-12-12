@@ -283,6 +283,7 @@ export function hasAdvancedMarkdownSyntax(md: string): boolean {
     /(^|[^\\])\$[^$\n]+\$/.test(md) ||
     /```mermaid\b/i.test(md) ||
     /\[\^[^\]]+\]/.test(md) ||
+    /^\s*\d+\.\s+\[[ xX]\]/m.test(md) ||
     /<[a-zA-Z][^>]*>/.test(md)
   );
 }

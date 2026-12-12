@@ -1,3 +1,4 @@
+import { isTauri } from "@tauri-apps/api/core";
 import Image from "@tiptap/extension-image";
 import Placeholder from "@tiptap/extension-placeholder";
 import { Table } from "@tiptap/extension-table";
@@ -23,7 +24,7 @@ import {
   Table as TableIcon,
 } from "lucide-react";
 import { marked } from "marked";
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import TurndownService from "turndown";
 import { getMediaProxyUrl } from "../../lib/filesClient";
 import {
@@ -94,7 +95,12 @@ function createTurndown(docParentDir: string): TurndownService {
     replacement: (content, node) => {
       const checked =
         (node as HTMLElement).getAttribute("data-checked") === "true";
-      return `- [${checked ? "x" : " "}] ${content.trim()}\n`;
+      const normalized = content
+        .replace(/^\n+/, "")
+        .replace(/\n+$/, "")
+        .replace(/\n{2,}(?=(?: {2})*(?:- \[|[-*+] |\d+\. ))/g, "\n")
+        .replace(/\n/gm, "\n  ");
+      return `- [${checked ? "x" : " "}] ${normalized}\n`;
     },
   });
 
@@ -138,6 +144,8 @@ export function RichWysiwygPane({
   const turndown = useMemo(() => createTurndown(docParentDir), [docParentDir]);
   const syncingRef = useRef(false);
   const hydratedRef = useRef(false);
+  const [hydrated, setHydrated] = useState(false);
+  const [hasUnresolvedImages, setHasUnresolvedImages] = useState(false);
   const seqRef = useRef(0);
   const lastEmittedRef = useRef<string | null>(null);
   const onChangeRef = useRef(onChange);
@@ -147,14 +155,15 @@ export function RichWysiwygPane({
     () => hasAdvancedMarkdownSyntax(markdown),
     [markdown],
   );
-  // Keep documents with math, Mermaid, footnotes, or raw HTML read-only in Rich mode
-  // so Turndown can never silently strip unsupported syntax.
-  const effectiveReadOnly = readOnly || hasAdvanced;
+  // Keep editor strictly read-only until async hydration completes, or when the document
+  // contains unsupported syntax or unresolved Tauri relative images that Rich mode would lose.
+  const effectiveReadOnly =
+    readOnly || hasAdvanced || !hydrated || hasUnresolvedImages;
   const effectiveReadOnlyRef = useRef(effectiveReadOnly);
   effectiveReadOnlyRef.current = effectiveReadOnly;
 
   const editor = useEditor({
-    editable: !effectiveReadOnly,
+    editable: false,
     extensions: [
       StarterKit.configure({
         link: { openOnClick: false },
@@ -197,6 +206,8 @@ export function RichWysiwygPane({
     if (!editor) return;
     if (lastEmittedRef.current === markdown) return;
     const seq = ++seqRef.current;
+    hydratedRef.current = false;
+    setHydrated(false);
 
     const sync = async () => {
       const rawHtml = marked.parse(markdown, { async: false }) as string;
@@ -204,6 +215,7 @@ export function RichWysiwygPane({
       const parser = new DOMParser();
       const parsed = parser.parseFromString(cleanHtml, "text/html");
       const imgs = Array.from(parsed.querySelectorAll("img"));
+      let unresolvedCount = 0;
       await Promise.all(
         imgs.map(async (img) => {
           const src = img.getAttribute("src")?.trim();
@@ -211,10 +223,16 @@ export function RichWysiwygPane({
           const cloudPath = resolveRelativeCloudPath(docParentDir, src);
           if (!cloudPath) {
             img.removeAttribute("src");
+            if (isTauri()) unresolvedCount += 1;
             return;
           }
           const proxyUrl = await getMediaProxyUrl(cloudPath).catch(() => null);
-          if (proxyUrl) img.setAttribute("src", proxyUrl);
+          if (proxyUrl) {
+            img.setAttribute("src", proxyUrl);
+          } else if (isTauri()) {
+            img.removeAttribute("src");
+            unresolvedCount += 1;
+          }
         }),
       );
       if (seq !== seqRef.current || editor.isDestroyed) return;
@@ -225,6 +243,8 @@ export function RichWysiwygPane({
         });
         lastEmittedRef.current = markdown;
         hydratedRef.current = true;
+        setHasUnresolvedImages(unresolvedCount > 0);
+        setHydrated(true);
       } finally {
         syncingRef.current = false;
       }
@@ -235,7 +255,7 @@ export function RichWysiwygPane({
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-surface)]">
-      {hasAdvanced && (
+      {(hasAdvanced || hasUnresolvedImages) && (
         <div
           role="status"
           className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] px-3 py-1.5 text-[11px] text-[var(--text-primary)]"
@@ -246,8 +266,9 @@ export function RichWysiwygPane({
               strokeWidth={1.5}
             />
             <span className="truncate">
-              Read-only in Rich mode to protect math, Mermaid diagrams,
-              footnotes, or raw HTML. Switch to Split mode to edit safely.
+              {hasAdvanced
+                ? "Read-only in Rich mode to protect math, Mermaid diagrams, footnotes, ordered checklists, or raw HTML. Switch to Split mode to edit safely."
+                : "Read-only in Rich mode because a relative image couldn't be resolved. Switch to Split mode to edit without losing image links."}
             </span>
           </span>
           <button
