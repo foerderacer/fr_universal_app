@@ -10,13 +10,18 @@ import {
   FileCode2,
   FilePlus,
   FileText,
-  FolderOpen,
+  Hash,
+  Link2,
   Loader2,
+  Minus,
   Plus,
   RefreshCw,
   RotateCcw,
   Save,
+  Search,
   Settings,
+  Unlink2,
+  WrapText,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -33,12 +38,17 @@ import {
   CodeMirrorPane,
   type CodeMirrorPaneHandle,
 } from "../components/docs/CodeMirrorPane";
-import { MarkdownPreviewPane } from "../components/docs/MarkdownPreviewPane";
+import { DocsOutlineInspector } from "../components/docs/DocsOutlineInspector";
+import {
+  MarkdownPreviewPane,
+  type MarkdownPreviewPaneHandle,
+} from "../components/docs/MarkdownPreviewPane";
 import { NotebooksSidebar } from "../components/docs/NotebooksSidebar";
 import { RichWysiwygPane } from "../components/docs/RichWysiwygPane";
 import { InspectorEmptyPane } from "../components/shell/InspectorEmptyPane";
 import { WorkspaceLayout } from "../components/shell/WorkspaceLayout";
 import { InlineDeleteConfirm } from "../components/ui/InlineDeleteConfirm";
+import { Select } from "../components/ui/Select";
 import { IconButton } from "../components/ui/Tooltip";
 import {
   getDocsSession,
@@ -58,9 +68,53 @@ import {
   saveMarkdownDraft,
   saveMarkdownFile,
 } from "../lib/filesClient";
+import {
+  computeDocStats,
+  extractFootnotes,
+  extractHeadings,
+  toggleCheckboxAtLine,
+  type OutlineMode,
+} from "../lib/markdownPipeline";
 import { MOD_KEY } from "../lib/platform";
-import { hasActiveOverlay } from "../lib/shortcuts";
+import { handleToolbarKeyDown, hasActiveOverlay } from "../lib/shortcuts";
 import { toUserFacingError } from "../lib/workspaceClient";
+
+const SPLIT_RATIO_KEY = "fr.docs.splitRatio.v1";
+const SYNC_SCROLL_KEY = "fr.docs.syncScroll.v1";
+const OUTLINE_MODE_OPTIONS: Array<{ value: OutlineMode; label: string }> = [
+  { value: "off", label: "Outline: Off" },
+  { value: "numeric", label: "Outline: 1.1." },
+  { value: "mixed", label: "Outline: 1. / a. / I." },
+  { value: "roman", label: "Outline: I. / A. / 1." },
+];
+
+function readSplitRatio(): number {
+  try {
+    const raw = window.localStorage.getItem(SPLIT_RATIO_KEY);
+    if (!raw) return 50;
+    const n = Number.parseFloat(raw);
+    if (Number.isFinite(n) && n >= 20 && n <= 80) return n;
+  } catch {
+    // Ignore storage read errors.
+  }
+  return 50;
+}
+
+function writeSplitRatio(ratio: number) {
+  try {
+    window.localStorage.setItem(SPLIT_RATIO_KEY, String(Math.round(ratio)));
+  } catch {
+    // Ignore storage write errors.
+  }
+}
+
+function readSyncScroll(): boolean {
+  try {
+    return window.localStorage.getItem(SYNC_SCROLL_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
 
 export type DocsViewMode = "editor" | "split" | "preview" | "rich";
 
@@ -210,8 +264,19 @@ export function DocsView({
     line: 1,
     col: 1,
   });
+  const [splitRatio, setSplitRatio] = useState<number>(() => readSplitRatio());
+  const [isSplitting, setIsSplitting] = useState(false);
+  const [syncScroll, setSyncScroll] = useState<boolean>(() => readSyncScroll());
+  const [wordWrap, setWordWrap] = useState(true);
+  const [showLineNumbers, setShowLineNumbers] = useState(true);
+  const [outlineMode, setOutlineMode] = useState<OutlineMode>("off");
+  const [zoomPercent, setZoomPercent] = useState(100);
 
   const editorRef = useRef<CodeMirrorPaneHandle | null>(null);
+  const previewRef = useRef<MarkdownPreviewPaneHandle | null>(null);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
+  const splitRatioRef = useRef(splitRatio);
+  splitRatioRef.current = splitRatio;
   const tabListRef = useRef<HTMLDivElement | null>(null);
   const loadSeqRef = useRef<Record<string, number>>({});
   const sessionFetchStartedRef = useRef(false);
@@ -966,16 +1031,49 @@ export function DocsView({
     [tabs, openDocument],
   );
 
-  const activeStats = useMemo(() => {
-    if (!activeTab) return { lines: 0, words: 0, chars: 0, readMin: 0 };
-    const text = activeTab.content;
-    const lines = text.length === 0 ? 0 : text.split("\n").length;
-    const trimmed = text.trim();
-    const words = trimmed ? trimmed.split(/\s+/).length : 0;
-    const chars = text.length;
-    const readMin = Math.max(1, Math.ceil(words / 200));
-    return { lines, words, chars, readMin };
-  }, [activeTab]);
+  // Draggable split pane divider mouse listeners
+  useEffect(() => {
+    if (!isSplitting) return;
+    const onMove = (e: MouseEvent) => {
+      const box = splitContainerRef.current?.getBoundingClientRect();
+      if (!box || box.width <= 0) return;
+      const pct = ((e.clientX - box.left) / box.width) * 100;
+      const clamped = Math.max(20, Math.min(80, pct));
+      setSplitRatio(clamped);
+    };
+    const onUp = () => {
+      setIsSplitting(false);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      writeSplitRatio(splitRatioRef.current);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+    };
+  }, [isSplitting]);
+
+  const activeStats = useMemo(
+    () =>
+      activeTab
+        ? computeDocStats(activeTab.content)
+        : { lines: 0, words: 0, chars: 0, readingMinutes: 0 },
+    [activeTab],
+  );
+
+  const activeHeadings = useMemo(
+    () => (activeTab && activeTab.loaded ? extractHeadings(activeTab.content) : []),
+    [activeTab],
+  );
+
+  const activeFootnotes = useMemo(
+    () => (activeTab && activeTab.loaded ? extractFootnotes(activeTab.content) : []),
+    [activeTab],
+  );
 
   const headerLeft = (
     <div className="flex min-w-0 flex-1 items-center gap-1.5">
@@ -1102,6 +1200,32 @@ export function DocsView({
         </span>
       )}
 
+      {/* Sync Scroll Toggle (in Split mode) */}
+      {viewMode === "split" && (
+        <IconButton
+          size="xs"
+          label={syncScroll ? "Synchronized scroll: On" : "Synchronized scroll: Off"}
+          active={syncScroll}
+          onClick={() => {
+            setSyncScroll((prev) => {
+              const next = !prev;
+              try {
+                window.localStorage.setItem(SYNC_SCROLL_KEY, next ? "1" : "0");
+              } catch {
+                // Ignore storage write errors.
+              }
+              return next;
+            });
+          }}
+        >
+          {syncScroll ? (
+            <Link2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+          ) : (
+            <Unlink2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+          )}
+        </IconButton>
+      )}
+
       {/* View Mode Switcher */}
       <div
         role="group"
@@ -1163,116 +1287,39 @@ export function DocsView({
     </div>
   ) : null;
 
+  const handleJumpToHeading = useCallback((line: number, slug: string) => {
+    editorRef.current?.scrollToLine(line, false);
+    previewRef.current?.scrollToHeading(slug);
+  }, []);
+
+  const handleJumpToLine = useCallback((line: number) => {
+    editorRef.current?.scrollToLine(line, true);
+    previewRef.current?.scrollToLine(line);
+  }, []);
+
   const inspectorNode = quickChatInspector ? (
     quickChatInspector
   ) : activeTab ? (
-    <div className="flex h-full flex-col bg-[var(--bg-sidebar)]">
-      <div className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] px-3">
-        <span className="text-xs font-medium text-[var(--text-primary)]">
-          Document
-        </span>
-        <span className="mono-num rounded border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
-          MD
-        </span>
-      </div>
-
-      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-3 text-xs">
-        <div>
-          <h2 className="mb-1.5 text-[11px] font-medium tracking-wider text-[var(--text-muted)] uppercase">
-            Properties
-          </h2>
-          <dl className="space-y-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2.5">
-            <div className="flex items-start justify-between gap-2">
-              <dt className="text-[var(--text-muted)]">Path</dt>
-              <dd className="mono-num truncate text-right text-[11px] text-[var(--text-primary)]">
-                {activeTab.path}
-              </dd>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <dt className="text-[var(--text-muted)]">Status</dt>
-              <dd className="text-[11px] font-medium text-[var(--text-primary)]">
-                {!activeTab.loaded
-                  ? "Unavailable"
-                  : activeTab.dirty
-                    ? "Unsaved edits"
-                    : "Synced with Nextcloud"}
-              </dd>
-            </div>
-            {activeTab.etag && (
-              <div className="flex items-center justify-between gap-2">
-                <dt className="text-[var(--text-muted)]">ETag</dt>
-                <dd className="mono-num truncate text-[11px] text-[var(--text-muted)]">
-                  {activeTab.etag}
-                </dd>
-              </div>
-            )}
-          </dl>
-        </div>
-
-        <div>
-          <h2 className="mb-1.5 text-[11px] font-medium tracking-wider text-[var(--text-muted)] uppercase">
-            Statistics
-          </h2>
-          <div className="grid grid-cols-2 gap-1.5">
-            <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2">
-              <p className="text-[10px] text-[var(--text-muted)] uppercase">
-                Words
-              </p>
-              <p className="mono-num mt-0.5 text-sm font-medium text-[var(--text-primary)]">
-                {activeStats.words}
-              </p>
-            </div>
-            <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2">
-              <p className="text-[10px] text-[var(--text-muted)] uppercase">
-                Lines
-              </p>
-              <p className="mono-num mt-0.5 text-sm font-medium text-[var(--text-primary)]">
-                {activeStats.lines}
-              </p>
-            </div>
-            <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2">
-              <p className="text-[10px] text-[var(--text-muted)] uppercase">
-                Characters
-              </p>
-              <p className="mono-num mt-0.5 text-sm font-medium text-[var(--text-primary)]">
-                {activeStats.chars}
-              </p>
-            </div>
-            <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2">
-              <p className="text-[10px] text-[var(--text-muted)] uppercase">
-                Read time
-              </p>
-              <p className="mono-num mt-0.5 text-sm font-medium text-[var(--text-primary)]">
-                ~{activeStats.readMin} min
-              </p>
-            </div>
-          </div>
-        </div>
-
-        <div>
-          <button
-            type="button"
-            onClick={() => onRevealInFiles(activeTab.path)}
-            className="flex h-7 w-full items-center justify-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          >
-            <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.5} />
-            Reveal in Files
-          </button>
-        </div>
-      </div>
-
-      <div className="mono-num flex h-8 shrink-0 items-center justify-between border-t border-[var(--border-hairline)] bg-[var(--bg-app)] px-3 text-[11px] text-[var(--text-muted)]">
-        <span>
-          Ln {cursorPos.line}, Col {cursorPos.col}
-        </span>
-        <span>{viewMode.toUpperCase()}</span>
-      </div>
-    </div>
+    <DocsOutlineInspector
+      path={activeTab.path}
+      etag={activeTab.etag}
+      loaded={activeTab.loaded}
+      dirty={activeTab.dirty}
+      headings={activeHeadings}
+      footnotes={activeFootnotes}
+      stats={activeStats}
+      cursorLine={cursorPos.line}
+      cursorCol={cursorPos.col}
+      viewModeLabel={viewMode.toUpperCase()}
+      onJumpToHeading={handleJumpToHeading}
+      onJumpToLine={handleJumpToLine}
+      onRevealInFiles={onRevealInFiles}
+    />
   ) : (
     <InspectorEmptyPane
       icon={BookOpen}
       title="No document open"
-      description="Open a Markdown file from a notebook or create a new document to inspect stats and structure."
+      description="Open a Markdown file from a notebook or create a new document to inspect outline, footnotes, and stats."
       footerLeft="Docs"
       footerRight={`${tabs.length} tabs`}
     />
@@ -1288,6 +1335,20 @@ export function DocsView({
       }));
     },
     [updateTab],
+  );
+
+  const handleTogglePreviewCheckbox = useCallback(
+    (oneBasedLine: number) => {
+      const current = tabsRef.current.find(
+        (t) => t.path === activePathRef.current,
+      );
+      if (!current || !current.loaded || current.loading) return;
+      const updated = toggleCheckboxAtLine(current.content, oneBasedLine);
+      if (updated !== current.content) {
+        handleEditorContentChange(current.path, updated);
+      }
+    },
+    [handleEditorContentChange],
   );
 
   return (
@@ -1598,47 +1659,250 @@ export function DocsView({
                   }
                   onSwitchToSplit={() => setViewMode("split")}
                 />
-              ) : viewMode === "editor" ? (
-                <div className="min-h-0 flex-1 overflow-hidden">
-                  <CodeMirrorPane
-                    key={`${activeTab.path}#${activeTab.reloadEpoch}`}
-                    ref={editorRef}
-                    value={activeTab.content}
-                    onChange={(next) =>
-                      handleEditorContentChange(activeTab.path, next)
-                    }
-                    onCursorChange={(line, col) => setCursorPos({ line, col })}
-                  />
-                </div>
-              ) : viewMode === "preview" ? (
-                <div className="min-h-0 flex-1 overflow-hidden">
-                  <MarkdownPreviewPane
-                    markdown={activeTab.content}
-                    docPath={activeTab.path}
-                  />
-                </div>
               ) : (
-                <div className="flex min-h-0 flex-1 overflow-hidden">
-                  <div className="min-h-0 min-w-0 flex-1 overflow-hidden border-r border-[var(--border-hairline)]">
-                    <CodeMirrorPane
-                      key={`${activeTab.path}#${activeTab.reloadEpoch}`}
-                      ref={editorRef}
-                      value={activeTab.content}
-                      onChange={(next) =>
-                        handleEditorContentChange(activeTab.path, next)
-                      }
-                      onCursorChange={(line, col) =>
-                        setCursorPos({ line, col })
-                      }
-                    />
+                <>
+                  {/* Compact Editor & View Utility Bar */}
+                  <div
+                    role="toolbar"
+                    aria-label="Document view controls"
+                    onKeyDown={handleToolbarKeyDown}
+                    className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-sidebar)] px-2.5"
+                  >
+                    <div className="flex items-center gap-1">
+                      {viewMode !== "preview" && (
+                        <>
+                          <IconButton
+                            size="xs"
+                            label="Find & replace"
+                            shortcut={`${MOD_KEY}+F`}
+                            onClick={() => editorRef.current?.openSearch()}
+                          >
+                            <Search className="h-3.5 w-3.5" strokeWidth={1.5} />
+                          </IconButton>
+                          <IconButton
+                            size="xs"
+                            label={
+                              wordWrap ? "Word wrap: On" : "Word wrap: Off"
+                            }
+                            active={wordWrap}
+                            onClick={() => setWordWrap((p) => !p)}
+                          >
+                            <WrapText
+                              className="h-3.5 w-3.5"
+                              strokeWidth={1.5}
+                            />
+                          </IconButton>
+                          <IconButton
+                            size="xs"
+                            label={
+                              showLineNumbers
+                                ? "Line numbers: On"
+                                : "Line numbers: Off"
+                            }
+                            active={showLineNumbers}
+                            onClick={() => setShowLineNumbers((p) => !p)}
+                          >
+                            <Hash className="h-3.5 w-3.5" strokeWidth={1.5} />
+                          </IconButton>
+                          <span className="mx-1 h-4 w-px bg-[var(--border-hairline)]" />
+                          <div className="w-36">
+                            <Select
+                              size="sm"
+                              ariaLabel="Outline numbering mode"
+                              value={outlineMode}
+                              onChange={(v) =>
+                                setOutlineMode(v as OutlineMode)
+                              }
+                              options={OUTLINE_MODE_OPTIONS}
+                            />
+                          </div>
+                        </>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1">
+                      <IconButton
+                        size="xs"
+                        label="Zoom out"
+                        disabled={zoomPercent <= 50}
+                        onClick={() =>
+                          setZoomPercent((z) => Math.max(50, z - 10))
+                        }
+                      >
+                        <Minus className="h-3 w-3" strokeWidth={1.5} />
+                      </IconButton>
+                      <button
+                        type="button"
+                        aria-label="Reset zoom to 100%"
+                        onClick={() => setZoomPercent(100)}
+                        className="mono-num h-6 min-w-[42px] rounded px-1 text-center text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        {zoomPercent}%
+                      </button>
+                      <IconButton
+                        size="xs"
+                        label="Zoom in"
+                        disabled={zoomPercent >= 200}
+                        onClick={() =>
+                          setZoomPercent((z) => Math.min(200, z + 10))
+                        }
+                      >
+                        <Plus className="h-3 w-3" strokeWidth={1.5} />
+                      </IconButton>
+                    </div>
                   </div>
-                  <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
-                    <MarkdownPreviewPane
-                      markdown={activeTab.content}
-                      docPath={activeTab.path}
-                    />
-                  </div>
-                </div>
+
+                  {/* Main Editor / Split / Preview Canvas */}
+                  {viewMode === "editor" ? (
+                    <div className="min-h-0 flex-1 overflow-hidden">
+                      <CodeMirrorPane
+                        key={`${activeTab.path}#${activeTab.reloadEpoch}`}
+                        ref={editorRef}
+                        value={activeTab.content}
+                        outlineMode={outlineMode}
+                        wordWrap={wordWrap}
+                        showLineNumbers={showLineNumbers}
+                        fontSizePercent={zoomPercent}
+                        onChange={(next) =>
+                          handleEditorContentChange(activeTab.path, next)
+                        }
+                        onCursorChange={(line, col) =>
+                          setCursorPos({ line, col })
+                        }
+                      />
+                    </div>
+                  ) : viewMode === "preview" ? (
+                    <div className="min-h-0 flex-1 overflow-hidden">
+                      <MarkdownPreviewPane
+                        ref={previewRef}
+                        markdown={activeTab.content}
+                        docPath={activeTab.path}
+                        zoomPercent={zoomPercent}
+                        onToggleCheckbox={handleTogglePreviewCheckbox}
+                      />
+                    </div>
+                  ) : (
+                    <div
+                      ref={splitContainerRef}
+                      className="flex min-h-0 flex-1 overflow-hidden"
+                    >
+                      <div
+                        style={{ width: `${splitRatio}%` }}
+                        className="min-h-0 min-w-0 shrink-0 overflow-hidden"
+                      >
+                        <CodeMirrorPane
+                          key={`${activeTab.path}#${activeTab.reloadEpoch}`}
+                          ref={editorRef}
+                          value={activeTab.content}
+                          outlineMode={outlineMode}
+                          wordWrap={wordWrap}
+                          showLineNumbers={showLineNumbers}
+                          fontSizePercent={zoomPercent}
+                          onChange={(next) =>
+                            handleEditorContentChange(activeTab.path, next)
+                          }
+                          onCursorChange={(line, col) =>
+                            setCursorPos({ line, col })
+                          }
+                          onTopLineChange={(topLine) => {
+                            if (syncScroll) {
+                              previewRef.current?.scrollToLine(topLine);
+                            }
+                          }}
+                        />
+                      </div>
+
+                      {/* Draggable Vertical Splitter (matches WorkspaceLayout handle) */}
+                      <div
+                        role="separator"
+                        tabIndex={0}
+                        aria-orientation="vertical"
+                        aria-label="Resize editor and preview split (Arrow keys, Home or 0 to reset to 50/50, double-click to reset)"
+                        aria-valuemin={20}
+                        aria-valuemax={80}
+                        aria-valuenow={Math.round(splitRatio)}
+                        aria-valuetext={`${Math.round(splitRatio)} percent editor`}
+                        onDoubleClick={() => {
+                          setSplitRatio(50);
+                          writeSplitRatio(50);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            const step = e.shiftKey ? 10 : 4;
+                            const delta =
+                              e.key === "ArrowRight" ? step : -step;
+                            const next = Math.max(
+                              20,
+                              Math.min(80, splitRatio + delta),
+                            );
+                            setSplitRatio(next);
+                            writeSplitRatio(next);
+                          } else if (e.key === "Home" || e.key === "0") {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setSplitRatio(50);
+                            writeSplitRatio(50);
+                          } else if (e.key === "End") {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setSplitRatio(80);
+                            writeSplitRatio(80);
+                          }
+                        }}
+                        onMouseDown={() => {
+                          setIsSplitting(true);
+                          document.body.style.cursor = "col-resize";
+                          document.body.style.userSelect = "none";
+                        }}
+                        className="group/sep relative z-10 flex w-1.5 shrink-0 cursor-col-resize items-center justify-center border-x border-[var(--border-hairline)] bg-[var(--bg-sidebar)] transition-colors hover:bg-[var(--border-strong)]/25 focus-visible:bg-[var(--border-strong)]/25"
+                      >
+                        <span
+                          aria-hidden="true"
+                          className="h-6 w-[2px] rounded-full bg-[var(--border-strong)] opacity-40 transition-all group-hover/sep:h-10 group-hover/sep:bg-[var(--accent)] group-hover/sep:opacity-100 group-focus-visible/sep:h-10 group-focus-visible/sep:bg-[var(--accent)] group-focus-visible/sep:opacity-100"
+                        />
+                      </div>
+
+                      <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
+                        <MarkdownPreviewPane
+                          ref={previewRef}
+                          markdown={activeTab.content}
+                          docPath={activeTab.path}
+                          zoomPercent={zoomPercent}
+                          onToggleCheckbox={handleTogglePreviewCheckbox}
+                          onVisibleLineChange={(visLine) => {
+                            if (syncScroll) {
+                              editorRef.current?.scrollToTopLine(visLine);
+                            }
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Bottom Monospace Status Bar */}
+                  <footer className="mono-num flex h-7 shrink-0 items-center justify-between gap-3 border-t border-[var(--border-hairline)] bg-[var(--bg-app)] px-3 text-[11px] text-[var(--text-muted)]">
+                    <div className="flex min-w-0 items-center gap-3">
+                      <span>
+                        Ln {cursorPos.line}, Col {cursorPos.col}
+                      </span>
+                      <span className="hidden sm:inline">
+                        {activeStats.lines} lines · {activeStats.words} words ·{" "}
+                        {activeStats.chars} chars
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2.5">
+                      {outlineMode !== "off" && (
+                        <span className="rounded border border-[var(--accent-border)] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-text)]">
+                          Outline: {outlineMode}
+                        </span>
+                      )}
+                      <span>{viewMode.toUpperCase()}</span>
+                      <span>{zoomPercent}%</span>
+                    </div>
+                  </footer>
+                </>
               )}
             </div>
           )}

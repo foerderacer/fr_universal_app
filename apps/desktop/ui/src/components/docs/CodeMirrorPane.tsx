@@ -3,12 +3,18 @@ import {
   history,
   historyKeymap,
   indentWithTab,
+  moveLineDown,
+  moveLineUp,
 } from "@codemirror/commands";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { languages } from "@codemirror/language-data";
-import { highlightSelectionMatches, searchKeymap } from "@codemirror/search";
-import { EditorState } from "@codemirror/state";
+import {
+  highlightSelectionMatches,
+  openSearchPanel,
+  searchKeymap,
+} from "@codemirror/search";
+import { Compartment, EditorState, Prec } from "@codemirror/state";
 import {
   EditorView,
   highlightActiveLine,
@@ -24,12 +30,20 @@ import {
   useImperativeHandle,
   useRef,
 } from "react";
+import {
+  computeOutlineBackspace,
+  computeOutlineEnter,
+  computeOutlineTab,
+  type OutlineMode,
+} from "../../lib/markdownPipeline";
 
 export interface CodeMirrorPaneHandle {
   focus: () => void;
   insertText: (text: string) => void;
   wrapSelection: (before: string, after?: string, fallback?: string) => void;
-  scrollToLine: (lineNumber: number) => void;
+  scrollToLine: (lineNumber: number, focusEditor?: boolean) => void;
+  scrollToTopLine: (lineNumber: number) => void;
+  openSearch: () => void;
   getSelectionText: () => string;
 }
 
@@ -37,6 +51,8 @@ interface CodeMirrorPaneProps {
   value: string;
   onChange: (next: string) => void;
   onCursorChange?: (line: number, col: number) => void;
+  onTopLineChange?: (lineNumber: number) => void;
+  outlineMode?: OutlineMode;
   readOnly?: boolean;
   wordWrap?: boolean;
   showLineNumbers?: boolean;
@@ -160,7 +176,11 @@ const appHighlightStyle = HighlightStyle.define([
   { tag: tags.heading, color: "var(--accent-text)", fontWeight: "600" },
   { tag: tags.strong, fontWeight: "700", color: "var(--text-primary)" },
   { tag: tags.emphasis, fontStyle: "italic", color: "var(--text-primary)" },
-  { tag: tags.strikethrough, textDecoration: "line-through", color: "var(--text-muted)" },
+  {
+    tag: tags.strikethrough,
+    textDecoration: "line-through",
+    color: "var(--text-muted)",
+  },
   { tag: tags.link, color: "var(--accent-text)", textDecoration: "underline" },
   { tag: tags.url, color: "var(--chart-2)" },
   { tag: tags.monospace, color: "var(--chart-2)" },
@@ -183,6 +203,8 @@ export const CodeMirrorPane = forwardRef<
     value,
     onChange,
     onCursorChange,
+    onTopLineChange,
+    outlineMode = "off",
     readOnly = false,
     wordWrap = true,
     showLineNumbers = true,
@@ -197,9 +219,20 @@ export const CodeMirrorPane = forwardRef<
   onChangeRef.current = onChange;
   const onCursorChangeRef = useRef(onCursorChange);
   onCursorChangeRef.current = onCursorChange;
+  const onTopLineChangeRef = useRef(onTopLineChange);
+  onTopLineChangeRef.current = onTopLineChange;
+  const outlineModeRef = useRef<OutlineMode>(outlineMode);
+  outlineModeRef.current = outlineMode;
   const applyingExternalRef = useRef(false);
+  const programmaticScrollUntilRef = useRef(0);
   const latestValueRef = useRef(value);
   latestValueRef.current = value;
+  const wrapCompartmentRef = useRef(new Compartment());
+  const lineNumCompartmentRef = useRef(new Compartment());
+  const readOnlyCompartmentRef = useRef(new Compartment());
+  const initialWordWrapRef = useRef(wordWrap);
+  const initialShowLineNumbersRef = useRef(showLineNumbers);
+  const initialReadOnlyRef = useRef(readOnly);
 
   useImperativeHandle(ref, () => ({
     focus: () => {
@@ -230,15 +263,34 @@ export const CodeMirrorPane = forwardRef<
       });
       view.focus();
     },
-    scrollToLine: (lineNumber: number) => {
+    scrollToLine: (lineNumber: number, focusEditor = true) => {
       const view = viewRef.current;
       if (!view) return;
       const clamped = Math.max(1, Math.min(view.state.doc.lines, lineNumber));
       const line = view.state.doc.line(clamped);
+      programmaticScrollUntilRef.current = Date.now() + 260;
       view.dispatch({
         selection: { anchor: line.from },
-        effects: EditorView.scrollIntoView(line.from, { y: "start", yMargin: 24 }),
+        effects: EditorView.scrollIntoView(line.from, {
+          y: "start",
+          yMargin: 24,
+        }),
       });
+      if (focusEditor) view.focus();
+    },
+    scrollToTopLine: (lineNumber: number) => {
+      const view = viewRef.current;
+      if (!view) return;
+      const clamped = Math.max(1, Math.min(view.state.doc.lines, lineNumber));
+      const line = view.state.doc.line(clamped);
+      programmaticScrollUntilRef.current = Date.now() + 260;
+      const block = view.lineBlockAt(line.from);
+      view.scrollDOM.scrollTop = Math.max(0, block.top - 12);
+    },
+    openSearch: () => {
+      const view = viewRef.current;
+      if (!view) return;
+      openSearchPanel(view);
       view.focus();
     },
     getSelectionText: () => {
@@ -253,6 +305,103 @@ export const CodeMirrorPane = forwardRef<
     const host = hostRef.current;
     if (!host) return;
 
+    const outlineKeymap = Prec.high(
+      keymap.of([
+        {
+          key: "Enter",
+          run: (view) => {
+            const mode = outlineModeRef.current;
+            if (mode === "off") return false;
+            const sel = view.state.selection.main;
+            if (!sel.empty) return false;
+            const line = view.state.doc.lineAt(sel.head);
+            const edit = computeOutlineEnter(
+              line.text,
+              sel.head - line.from,
+              mode,
+            );
+            if (!edit) return false;
+            view.dispatch({
+              changes: {
+                from: line.from + edit.fromOffset,
+                to: line.from + edit.toOffset,
+                insert: edit.insert,
+              },
+              selection: { anchor: line.from + edit.cursorOffset },
+            });
+            return true;
+          },
+        },
+        {
+          key: "Tab",
+          run: (view) => {
+            const mode = outlineModeRef.current;
+            if (mode === "off") return false;
+            const sel = view.state.selection.main;
+            if (!sel.empty) return false;
+            const line = view.state.doc.lineAt(sel.head);
+            const edit = computeOutlineTab(line.text, mode, false);
+            if (!edit) return false;
+            view.dispatch({
+              changes: {
+                from: line.from + edit.fromOffset,
+                to: line.from + edit.toOffset,
+                insert: edit.insert,
+              },
+              selection: { anchor: line.from + edit.cursorOffset },
+            });
+            return true;
+          },
+        },
+        {
+          key: "Shift-Tab",
+          run: (view) => {
+            const mode = outlineModeRef.current;
+            if (mode === "off") return false;
+            const sel = view.state.selection.main;
+            if (!sel.empty) return false;
+            const line = view.state.doc.lineAt(sel.head);
+            const edit = computeOutlineTab(line.text, mode, true);
+            if (!edit) return false;
+            view.dispatch({
+              changes: {
+                from: line.from + edit.fromOffset,
+                to: line.from + edit.toOffset,
+                insert: edit.insert,
+              },
+              selection: { anchor: line.from + edit.cursorOffset },
+            });
+            return true;
+          },
+        },
+        {
+          key: "Backspace",
+          run: (view) => {
+            const mode = outlineModeRef.current;
+            if (mode === "off") return false;
+            const sel = view.state.selection.main;
+            if (!sel.empty) return false;
+            const line = view.state.doc.lineAt(sel.head);
+            const edit = computeOutlineBackspace(
+              line.text,
+              sel.head - line.from,
+              mode,
+            );
+            if (!edit) return false;
+            view.dispatch({
+              changes: {
+                from: line.from + edit.fromOffset,
+                to: line.from + edit.toOffset,
+                insert: edit.insert,
+              },
+              selection: { anchor: line.from + edit.cursorOffset },
+            });
+            return true;
+          },
+        },
+      ]),
+    );
+
     const extensions = [
       history(),
       highlightActiveLine(),
@@ -261,8 +410,21 @@ export const CodeMirrorPane = forwardRef<
       syntaxHighlighting(appHighlightStyle),
       appEditorTheme,
       cmPlaceholder(placeholder),
-      EditorState.readOnly.of(readOnly),
+      readOnlyCompartmentRef.current.of(
+        EditorState.readOnly.of(initialReadOnlyRef.current),
+      ),
+      wrapCompartmentRef.current.of(
+        initialWordWrapRef.current ? EditorView.lineWrapping : [],
+      ),
+      lineNumCompartmentRef.current.of(
+        initialShowLineNumbersRef.current
+          ? [lineNumbers(), highlightActiveLineGutter()]
+          : [],
+      ),
+      outlineKeymap,
       keymap.of([
+        { key: "Alt-Shift-ArrowUp", run: moveLineUp },
+        { key: "Alt-Shift-ArrowDown", run: moveLineDown },
         ...defaultKeymap,
         ...historyKeymap,
         ...searchKeymap,
@@ -280,13 +442,6 @@ export const CodeMirrorPane = forwardRef<
       }),
     ];
 
-    if (showLineNumbers) {
-      extensions.push(lineNumbers(), highlightActiveLineGutter());
-    }
-    if (wordWrap) {
-      extensions.push(EditorView.lineWrapping);
-    }
-
     const state = EditorState.create({
       doc: latestValueRef.current,
       extensions,
@@ -302,11 +457,60 @@ export const CodeMirrorPane = forwardRef<
     const line = view.state.doc.lineAt(head);
     onCursorChangeRef.current?.(line.number, head - line.from + 1);
 
+    let rafId: number | null = null;
+    const onScroll = () => {
+      if (Date.now() < programmaticScrollUntilRef.current) return;
+      if (!onTopLineChangeRef.current) return;
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        if (!viewRef.current) return;
+        const block = viewRef.current.lineBlockAtHeight(
+          viewRef.current.scrollDOM.scrollTop + 12,
+        );
+        const topLine = viewRef.current.state.doc.lineAt(block.from).number;
+        onTopLineChangeRef.current?.(topLine);
+      });
+    };
+    view.scrollDOM.addEventListener("scroll", onScroll, { passive: true });
+
     return () => {
+      view.scrollDOM.removeEventListener("scroll", onScroll);
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
       view.destroy();
       viewRef.current = null;
     };
-  }, [readOnly, wordWrap, showLineNumbers, placeholder]);
+  }, [placeholder]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: wrapCompartmentRef.current.reconfigure(
+        wordWrap ? EditorView.lineWrapping : [],
+      ),
+    });
+  }, [wordWrap]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: lineNumCompartmentRef.current.reconfigure(
+        showLineNumbers ? [lineNumbers(), highlightActiveLineGutter()] : [],
+      ),
+    });
+  }, [showLineNumbers]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: readOnlyCompartmentRef.current.reconfigure(
+        EditorState.readOnly.of(readOnly),
+      ),
+    });
+  }, [readOnly]);
 
   useEffect(() => {
     const view = viewRef.current;

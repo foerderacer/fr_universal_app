@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "katex/dist/katex.min.css";
 
 @custom-variant dark (&:where(.dark, .dark *));
 
@@ -540,6 +541,216 @@ input[type="number"] {
   border-radius: 6px;
   border: 1px solid var(--border-hairline);
   margin: 0.5rem 0;
+}
+
+/* Task list checkboxes in Docs preview (matches .fr-prose checkbox style) */
+.fr-md-preview li.fr-task-item {
+  list-style: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  margin-left: -1.45rem;
+}
+
+.fr-md-preview input.fr-task-checkbox {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: 0.25rem;
+  border-radius: 3px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  cursor: pointer;
+  flex-shrink: 0;
+  position: relative;
+}
+
+.fr-md-preview input.fr-task-checkbox:checked {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.fr-md-preview input.fr-task-checkbox:checked::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 1px;
+  width: 4px;
+  height: 8px;
+  border: solid #ffffff;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+
+/* Syntax-highlighted code blocks with copy header */
+.fr-md-preview .fr-code-block {
+  margin: 0.75rem 0;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-app);
+  overflow: hidden;
+}
+
+.fr-md-preview .fr-code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.25rem 0.65rem;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-sidebar);
+  font-size: 0.6875rem;
+  color: var(--text-muted);
+}
+
+.fr-md-preview .fr-code-lang {
+  font-family: "JetBrains Mono", "SF Mono", ui-monospace, monospace;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.fr-md-preview .fr-code-copy {
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  border-radius: 4px;
+  padding: 0.1rem 0.45rem;
+  font-size: 0.6875rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms, color 120ms;
+}
+
+.fr-md-preview .fr-code-copy:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.fr-md-preview .fr-code-block pre {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+/* highlight.js theme tokens mapped to FR Universal App design tokens */
+.fr-md-preview .hljs {
+  color: var(--text-primary);
+  background: transparent;
+}
+
+.fr-md-preview .hljs-comment,
+.fr-md-preview .hljs-quote {
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.fr-md-preview .hljs-keyword,
+.fr-md-preview .hljs-selector-tag,
+.fr-md-preview .hljs-literal,
+.fr-md-preview .hljs-section,
+.fr-md-preview .hljs-link {
+  color: var(--accent-text);
+  font-weight: 500;
+}
+
+.fr-md-preview .hljs-string,
+.fr-md-preview .hljs-attr,
+.fr-md-preview .hljs-addition {
+  color: var(--status-positive-text);
+}
+
+.fr-md-preview .hljs-number,
+.fr-md-preview .hljs-built_in,
+.fr-md-preview .hljs-type,
+.fr-md-preview .hljs-class .hljs-title {
+  color: var(--chart-4);
+}
+
+.fr-md-preview .hljs-title,
+.fr-md-preview .hljs-function,
+.fr-md-preview .hljs-name {
+  color: var(--chart-2);
+}
+
+.fr-md-preview .hljs-variable,
+.fr-md-preview .hljs-template-variable,
+.fr-md-preview .hljs-attribute {
+  color: var(--chart-5);
+}
+
+.fr-md-preview .hljs-deletion {
+  color: var(--status-danger-text);
+}
+
+/* KaTeX math display containers */
+.fr-md-preview .fr-math-block {
+  margin: 0.85rem 0;
+  overflow-x: auto;
+  padding: 0.45rem 0.5rem;
+  text-align: center;
+}
+
+.fr-md-preview .fr-math-error {
+  display: inline-block;
+  padding: 0.15rem 0.4rem;
+  border-radius: 4px;
+  border: 1px solid var(--status-danger);
+  background: var(--status-danger-soft);
+  color: var(--status-danger-text);
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 0.75rem;
+}
+
+/* Mermaid diagram containers */
+.fr-md-preview .fr-mermaid-block {
+  margin: 0.85rem 0;
+  padding: 0.75rem;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-sidebar);
+  overflow-x: auto;
+  display: flex;
+  justify-content: center;
+}
+
+.fr-md-preview .fr-mermaid-block svg {
+  max-width: 100%;
+  height: auto;
+}
+
+.fr-md-preview .fr-mermaid-error {
+  width: 100%;
+  padding: 0.5rem 0.75rem;
+  border-radius: 4px;
+  border: 1px solid var(--status-warning);
+  background: var(--status-warning-soft);
+  color: var(--text-primary);
+  font-size: 0.75rem;
+}
+
+/* GFM Footnotes */
+.fr-md-preview .footnotes {
+  margin-top: 1.5rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border-hairline);
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+
+.fr-md-preview .footnotes-sep {
+  display: none;
+}
+
+.fr-md-preview .footnotes-list {
+  padding-left: 1.25rem;
+  margin: 0.35rem 0 0;
+}
+
+.fr-md-preview .footnote-ref a,
+.fr-md-preview .footnote-backref {
+  text-decoration: none;
+  font-variant-numeric: tabular-nums;
 }
 
 /* Unified accent focus ring across all interactive controls (>= 5:1 in both themes).

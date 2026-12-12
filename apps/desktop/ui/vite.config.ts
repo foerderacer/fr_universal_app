@@ -27,8 +27,17 @@ export default defineConfig({
           if (id.includes("@tiptap") || id.includes("prosemirror")) {
             return "vendor-tiptap";
           }
+          if (id.includes("@codemirror") || id.includes("@lezer")) {
+            return "vendor-codemirror";
+          }
+          if (id.includes("katex")) return "vendor-katex";
+          if (id.includes("highlight.js")) return "vendor-hljs";
+          if (id.includes("mermaid") || id.includes("cytoscape") || id.includes("d3")) {
+            return "vendor-mermaid";
+          }
           if (
             id.includes("marked") ||
+            id.includes("markdown-it") ||
             id.includes("turndown") ||
             id.includes("dompurify") ||
             id.includes("dxf-parser")
