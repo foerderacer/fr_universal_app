@@ -349,6 +349,7 @@ describe("extractHeadings & computeDocStats", () => {
       "## fn1",
       "## FR Setup",
       "## fr-mmd-1",
+      "## fr-mermaid-abc-0",
       "",
       "[Jump](#fr-setup) and note[^1].",
       "",
@@ -368,6 +369,7 @@ describe("extractHeadings & computeDocStats", () => {
       { level: 2, text: "fn1", slug: "fn1-1" },
       { level: 2, text: "FR Setup", slug: "fr-setup" },
       { level: 2, text: "fr-mmd-1", slug: "heading-fr-mmd-1" },
+      { level: 2, text: "fr-mermaid-abc-0", slug: "heading-fr-mermaid-abc-0" },
     ]);
 
     const doc = new DOMParser().parseFromString(rendered.html, "text/html");
@@ -384,12 +386,14 @@ describe("extractHeadings & computeDocStats", () => {
     // Normal `FR Setup` heading keeps `#fr-setup` so fragment links stay intact
     expect(doc.getElementById("fr-setup")?.tagName.toLowerCase()).toBe("h2");
     expect(doc.querySelector('a[href="#fr-setup"]')).not.toBeNull();
-    // Internal Mermaid ID prefix remains reserved
+    // Internal Mermaid ID prefixes remain reserved
     expect(doc.getElementById("fr-mmd-1")).toBeNull();
     expect(doc.getElementById("heading-fr-mmd-1")?.tagName.toLowerCase()).toBe("h2");
+    expect(doc.getElementById("fr-mermaid-abc-0")).toBeNull();
+    expect(doc.getElementById("heading-fr-mermaid-abc-0")?.tagName.toLowerCase()).toBe("h2");
 
     const stats = computeDocStats(md);
-    expect(stats.lines).toBe(25);
+    expect(stats.lines).toBe(26);
     expect(stats.words).toBeGreaterThan(10);
     expect(stats.readingMinutes).toBe(1);
   });

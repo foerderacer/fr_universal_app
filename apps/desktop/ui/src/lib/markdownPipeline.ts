@@ -509,7 +509,7 @@ export function slugifyHeading(text: string): string {
   return base || "section";
 }
 
-const INTERNAL_SLOT_ID_RE = /^fr-(?:mmd|katex|code|task)-/;
+const INTERNAL_SLOT_ID_RE = /^fr-(?:mmd|mermaid|katex|code|task)-/;
 
 function allocateUniqueSlug(rawText: string, usedIds: Set<string>): string {
   const rawBase = slugifyHeading(rawText);
