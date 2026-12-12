@@ -1431,7 +1431,7 @@ export function DocsView({
           type="button"
           disabled={!canSaveActive}
           onClick={() => void handleSave(activeTab.path, false)}
-          className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--accent)] px-2.5 text-xs font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+          className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--accent)] px-2.5 text-xs font-medium text-[var(--accent-fg)] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-45"
         >
           {activeTab.saving ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.5} />
@@ -1813,7 +1813,7 @@ export function DocsView({
             <button
               type="button"
               onClick={onOpenSettings}
-              className="mt-4 inline-flex h-8 items-center gap-1.5 rounded-md bg-[var(--accent)] px-3 text-xs font-medium text-white transition-colors hover:bg-[var(--accent-hover)]"
+              className="mt-4 inline-flex h-8 items-center gap-1.5 rounded-md bg-[var(--accent)] px-3 text-xs font-medium text-[var(--accent-fg)] transition-colors hover:bg-[var(--accent-hover)]"
             >
               <Settings className="h-3.5 w-3.5" strokeWidth={1.5} />
               Open Settings
@@ -1922,7 +1922,7 @@ export function DocsView({
                           type="button"
                           disabled={activeTab.saving}
                           onClick={() => void handleSaveCopy(activeTab.path)}
-                          className="h-6 rounded bg-[var(--accent)] px-2.5 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                          className="h-6 rounded bg-[var(--accent)] px-2.5 text-[11px] font-medium text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
                         >
                           Save as a copy
                         </button>
@@ -1955,7 +1955,7 @@ export function DocsView({
                     <button
                       type="button"
                       onClick={() => handleRestoreDraft(activeTab.path)}
-                      className="h-6 rounded bg-[var(--accent)] px-2 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                      className="h-6 rounded bg-[var(--accent)] px-2 text-[11px] font-medium text-[var(--accent-fg)] hover:bg-[var(--accent-hover)]"
                     >
                       Restore draft
                     </button>
@@ -1999,7 +1999,7 @@ export function DocsView({
                           type="button"
                           disabled={activeTab.saving}
                           onClick={() => void handleSaveCopy(activeTab.path)}
-                          className="h-6 rounded bg-[var(--accent)] px-2.5 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                          className="h-6 rounded bg-[var(--accent)] px-2.5 text-[11px] font-medium text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
                         >
                           Save as a copy (Recommended)
                         </button>

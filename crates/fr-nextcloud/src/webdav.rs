@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
+
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -7,6 +10,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_perc
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use reqwest::{Method, StatusCode};
+use tokio::sync::Mutex as AsyncMutex;
 use url::Url;
 use uuid::Uuid;
 
@@ -88,6 +92,27 @@ impl NextcloudBackend {
 
     pub fn credentials(&self) -> &NextcloudCredentials {
         &self.creds
+    }
+
+    fn create_path_lock(&self, path: &CloudPath) -> Arc<AsyncMutex<()>> {
+        static LOCKS: OnceLock<StdMutex<HashMap<String, Weak<AsyncMutex<()>>>>> = OnceLock::new();
+        let map_mutex = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+        let key = format!(
+            "{}\0{}\0{}",
+            self.creds.server_url.trim_end_matches('/'),
+            self.creds.login_name,
+            path.as_str().to_ascii_lowercase()
+        );
+        let mut map = map_mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let fresh = Arc::new(AsyncMutex::new(()));
+        map.insert(key, Arc::downgrade(&fresh));
+        fresh
     }
 
     fn dav_url(&self, path: &CloudPath) -> String {
@@ -376,6 +401,18 @@ impl StorageBackend for NextcloudBackend {
             return Ok(Bytes::new());
         }
 
+        let max_needed_opt = match end {
+            Some(inclusive_end) => {
+                // Use u128 so `start = 0, end = u64::MAX` never overflows u64 before validation.
+                let needed_u128 = u128::from(inclusive_end - start) + 1;
+                let max_needed = usize::try_from(needed_u128).map_err(|_| {
+                    FrError::InvalidInput("requested range exceeds addressable memory".into())
+                })?;
+                Some((inclusive_end, max_needed))
+            }
+            None => None,
+        };
+
         let url = self.dav_url(path);
         let range_header = match end {
             Some(inclusive_end) => format!("bytes={start}-{inclusive_end}"),
@@ -399,32 +436,32 @@ impl StorageBackend for NextcloudBackend {
         }
 
         let status = resp.status();
-        if let Some(inclusive_end) = end {
-            let max_needed = usize::try_from(inclusive_end - start + 1).map_err(|_| {
-                FrError::InvalidInput("requested range exceeds addressable memory".into())
-            })?;
+        if let Some((inclusive_end, max_needed)) = max_needed_opt {
             let mut out = Vec::with_capacity(max_needed.min(64 * 1024));
 
             if status == StatusCode::OK {
-                // Server ignored Range and sent the full body; stream and stop as soon as we pass `inclusive_end`.
+                // Server ignored Range and sent the full body; stream and stop as soon as we collect `max_needed` bytes starting at `start`.
                 let mut offset: u64 = 0;
                 while let Some(chunk) = resp
                     .chunk()
                     .await
                     .map_err(|err| FrError::Network(format!("failed reading range body: {err}")))?
                 {
+                    let remaining = max_needed.saturating_sub(out.len());
+                    if remaining == 0 {
+                        break;
+                    }
                     let chunk_len = chunk.len() as u64;
                     let chunk_end = offset.saturating_add(chunk_len);
                     if chunk_end > start && offset <= inclusive_end {
                         let slice_start = start.saturating_sub(offset) as usize;
-                        let slice_end =
-                            ((inclusive_end.saturating_add(1)).min(chunk_end) - offset) as usize;
-                        if slice_start < slice_end && slice_end <= chunk.len() {
+                        let slice_end = chunk.len().min(slice_start.saturating_add(remaining));
+                        if slice_start < slice_end {
                             out.extend_from_slice(&chunk[slice_start..slice_end]);
                         }
                     }
                     offset = chunk_end;
-                    if offset > inclusive_end {
+                    if out.len() >= max_needed || offset > inclusive_end {
                         break;
                     }
                 }
@@ -518,6 +555,14 @@ impl StorageBackend for NextcloudBackend {
         if path.is_root() {
             return Err(FrError::InvalidPath("cannot write directly to root".into()));
         }
+
+        // Serialize concurrent in-process creations for the same (server, account, path)
+        // before sending WebDAV create-only preconditions (`If-None-Match: *` / `Overwrite: F`).
+        // Note: upstream Nextcloud/SabreDAV evaluates preconditions before running the write/
+        // chunk-finalizer handler without locking non-existent paths, so cross-client races on
+        // the exact same user-chosen path still have a narrow server-side window.
+        let path_lock = self.create_path_lock(path);
+        let _guard = path_lock.lock().await;
 
         if data.len() > self.chunk_threshold {
             return self.write_chunked(path, data, None, true).await;
@@ -1205,5 +1250,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bytes, Bytes::from_static(b"2345"));
+    }
+
+    #[tokio::test]
+    async fn webdav_range_read_full_u64_max_rejects_without_overflow() {
+        let server = MockServer::start().await;
+        let backend = test_backend(server.uri());
+        let err = backend
+            .read_range(&CloudPath::parse("/huge.md").unwrap(), 0, Some(u64::MAX))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FrError::InvalidInput(_)));
     }
 }

@@ -626,42 +626,82 @@ export function extractHeadings(markdown: string): HeadingItem[] {
 }
 
 /**
- * Extracts GFM footnote definitions (`[^label]: content`), skipping fenced code blocks.
+ * Extracts GFM footnote definitions (`[^label]: content`) using the exact same
+ * `markdown-it` + `markdown-it-footnote` parser as the live renderer, so
+ * definitions inside block quotes or lists are detected while fenced/indented
+ * code blocks and raw HTML blocks are skipped.
  */
 export function extractFootnotes(markdown: string): FootnoteItem[] {
+  const md = createConfiguredMarkdownIt();
+  const collected: FootnoteItem[] = [];
+  const seenLabels = new Set<string>();
   const lines = markdown.split(/\r\n|\r|\n/);
-  const footnotes: FootnoteItem[] = [];
-  let fenceChar: string | null = null;
-  let fenceLen = 0;
 
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i] ?? "";
-    const fenceMatch = line.match(/^\s{0,3}(`{3,}|~{3,})/);
-    if (fenceMatch) {
-      const marker = fenceMatch[1] ?? "";
-      if (!fenceChar) {
-        fenceChar = marker[0] ?? "`";
-        fenceLen = marker.length;
-      } else if (marker[0] === fenceChar && marker.length >= fenceLen) {
-        fenceChar = null;
-        fenceLen = 0;
+  md.core.ruler.before("footnote_tail", "collect_footnotes", (state) => {
+    const tokens = state.tokens;
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (tok?.type !== "footnote_reference_open") continue;
+      const label =
+        typeof tok.meta?.label === "string" ? tok.meta.label.trim() : "";
+      if (!label) continue;
+
+      let line = 0;
+      const textParts: string[] = [];
+      let depth = 1;
+      for (let j = i + 1; j < tokens.length; j += 1) {
+        const inner = tokens[j];
+        if (!inner) continue;
+        if (inner.type === "footnote_reference_open") {
+          depth += 1;
+        } else if (inner.type === "footnote_reference_close") {
+          depth -= 1;
+          if (depth === 0) break;
+        }
+        if (line === 0 && inner.map && inner.map.length > 0) {
+          line = inner.map[0] + 1;
+        }
+        if (inner.type === "inline" && inner.content.trim()) {
+          textParts.push(inner.content.trim());
+        }
       }
-      continue;
-    }
-    if (fenceChar) continue;
 
-    const fnMatch = line.match(/^\s{0,3}\[\^([^\]]+)\]:\s*(.*)$/);
-    if (!fnMatch) continue;
-    const id = (fnMatch[1] ?? "").trim();
-    if (!id) continue;
-    footnotes.push({
-      id,
-      text: (fnMatch[2] ?? "").trim(),
-      line: i + 1,
-    });
+      if (line === 0) {
+        const needle = `[^${label}]:`;
+        const foundIdx = lines.findIndex((l) => l.includes(needle));
+        line = foundIdx >= 0 ? foundIdx + 1 : 1;
+      }
+
+      seenLabels.add(label);
+      collected.push({
+        id: label,
+        text: textParts.join(" ").replace(/\s+/g, " ").trim(),
+        line,
+      });
+    }
+  });
+
+  const env: { footnotes?: { refs?: Record<string, number> } } = {};
+  md.parse(markdown, env);
+
+  // Safety net: ensure any label recorded in `env.footnotes.refs` is present.
+  const refs = env.footnotes?.refs;
+  if (refs) {
+    for (const key of Object.keys(refs)) {
+      const label = key.startsWith(":") ? key.slice(1) : key;
+      if (label && !seenLabels.has(label)) {
+        const needle = `[^${label}]:`;
+        const foundIdx = lines.findIndex((l) => l.includes(needle));
+        collected.push({
+          id: label,
+          text: "",
+          line: foundIdx >= 0 ? foundIdx + 1 : 1,
+        });
+      }
+    }
   }
 
-  return footnotes;
+  return collected;
 }
 
 export function computeDocStats(markdown: string): DocStats {

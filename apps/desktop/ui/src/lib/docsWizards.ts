@@ -225,10 +225,11 @@ export function buildGanttMermaidSource(
       const parts: string[] = [];
       if (task.status) parts.push(task.status);
       parts.push(id);
-      const rawStart = sanitizeMermaidText(task.startOrAfter).replace(/[:,]/g, "").trim();
-      let start = rawStart || "2026-01-01";
-      const afterMatch = rawStart.match(/^after\s+(.+)$/i);
+      const trimmedStart = sanitizeMermaidText(task.startOrAfter).trim();
+      let start: string;
+      const afterMatch = trimmedStart.match(/^after\s+(.+)$/i);
       if (afterMatch) {
+        // Consult raw-ID map BEFORE stripping punctuation so IDs like `cad:freeze` map to `cad_freeze`.
         const depTokens = afterMatch[1]
           .split(/\s+/)
           .map((tok) => tok.trim())
@@ -239,9 +240,10 @@ export function buildGanttMermaidSource(
             const normalized = sanitizeMermaidId(tok, tok);
             return normalizedToSafeId.get(normalized) ?? normalized;
           });
-        if (depTokens.length > 0) {
-          start = `after ${depTokens.join(" ")}`;
-        }
+        start =
+          depTokens.length > 0 ? `after ${depTokens.join(" ")}` : "2026-01-01";
+      } else {
+        start = trimmedStart.replace(/[:,]/g, "").trim() || "2026-01-01";
       }
       const dur = sanitizeMermaidText(task.duration).replace(/[:,]/g, "").trim() || "5d";
       parts.push(start, dur);

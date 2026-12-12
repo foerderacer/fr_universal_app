@@ -1190,20 +1190,9 @@ impl DocsService {
         let (stem, ext) = sanitize_asset_filename(file_name)?;
         self.ensure_dir_recursive(&assets_dir).await?;
 
-        for attempt in 1u32..=100 {
-            let candidate_name = if attempt == 1 {
-                format!("{stem}.{ext}")
-            } else {
-                format!("{stem}-{attempt}.{ext}")
-            };
-            let dest = assets_dir.join(&candidate_name)?;
-            match self.storage.create_new(&dest, bytes.clone()).await {
-                Ok(_) => return Ok((dest, format!("./assets/{candidate_name}"))),
-                Err(FrError::AlreadyExists(_)) => continue,
-                Err(err) => return Err(err),
-            }
-        }
-
+        // Always allocate a unique random suffix (`{stem}-{8hex}.{ext}`) so concurrent uploads
+        // from independent remote Nextcloud clients never collide on a shared filename like
+        // `image.png`, while still using `create_new` so an existing file is never overwritten.
         for _ in 0..8 {
             let short_id = &Uuid::new_v4().simple().to_string()[..8];
             let candidate_name = format!("{stem}-{short_id}.{ext}");
@@ -1726,39 +1715,33 @@ mod tests {
         let storage: Arc<dyn StorageBackend> = Arc::new(LocalFsBackend::new(dir.path()));
         let service = DocsService::new(storage.clone());
 
-        let rel1 = service
-            .upload_doc_asset(
+        let (path1, rel1) = service
+            .upload_doc_asset_with_path(
                 "/Docs/Aero/spec.md",
                 "../../wing plot (1).PNG",
                 Bytes::from_static(b"\x89PNG\r\n\x1a\nfake"),
             )
             .await
             .unwrap();
-        assert_eq!(rel1, "./assets/wing-plot-1.png");
+        assert!(rel1.starts_with("./assets/wing-plot-1-"));
+        assert!(rel1.ends_with(".png"));
 
-        // Uploading same name again gets collision-safe `-2` suffix
-        let rel2 = service
-            .upload_doc_asset(
+        // Uploading same name again produces a distinct collision-free filename
+        let (path2, rel2) = service
+            .upload_doc_asset_with_path(
                 "/Docs/Aero/spec.md",
                 "wing plot (1).png",
                 Bytes::from_static(b"\x89PNG\r\n\x1a\nfake2"),
             )
             .await
             .unwrap();
-        assert_eq!(rel2, "./assets/wing-plot-1-2.png");
+        assert!(rel2.starts_with("./assets/wing-plot-1-"));
+        assert!(rel2.ends_with(".png"));
+        assert_ne!(rel1, rel2);
+        assert_ne!(path1, path2);
 
-        assert!(
-            storage
-                .stat(&CloudPath::parse("/Docs/Aero/assets/wing-plot-1.png").unwrap())
-                .await
-                .is_ok()
-        );
-        assert!(
-            storage
-                .stat(&CloudPath::parse("/Docs/Aero/assets/wing-plot-1-2.png").unwrap())
-                .await
-                .is_ok()
-        );
+        assert!(storage.stat(&path1).await.is_ok());
+        assert!(storage.stat(&path2).await.is_ok());
 
         // SVG and empty payloads rejected
         assert!(

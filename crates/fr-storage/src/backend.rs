@@ -19,8 +19,17 @@ pub trait StorageBackend: Send + Sync {
         data: Bytes,
         expected_etag: Option<&Etag>,
     ) -> Result<Etag>;
-    /// Atomically creates a new file at `path`, returning `FrError::AlreadyExists`
-    /// without overwriting if a file or directory already exists at `path`.
+    /// Creates a new file at `path` only if it does not already exist, returning
+    /// `FrError::AlreadyExists` instead of overwriting an existing file or directory.
+    ///
+    /// Guarantees:
+    /// - `LocalFsBackend` enforces strict filesystem atomicity (`root_lock` + `persist_noclobber`).
+    /// - `NextcloudBackend` serializes concurrent in-process callers per path and sends the
+    ///   strongest WebDAV create-only preconditions (`If-None-Match: *` for single PUT,
+    ///   `Overwrite: F` for chunked MOVE). Note that upstream Nextcloud/SabreDAV checks those
+    ///   preconditions before running the write/finalizer handler without locking missing paths,
+    ///   so a narrow server-side window remains if two independent remote clients race on the
+    ///   exact same non-existent path.
     async fn create_new(&self, path: &CloudPath, data: Bytes) -> Result<Etag>;
     async fn mkdir(&self, path: &CloudPath) -> Result<()>;
     async fn rename(&self, from: &CloudPath, to: &CloudPath) -> Result<()>;

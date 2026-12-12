@@ -432,7 +432,7 @@ export const CodeMirrorPane = forwardRef<
       const { from, to } = view.state.selection.main;
       return view.state.sliceDoc(from, to);
     },
-  }));
+  }), []);
 
   useEffect(() => {
     const host = hostRef.current;

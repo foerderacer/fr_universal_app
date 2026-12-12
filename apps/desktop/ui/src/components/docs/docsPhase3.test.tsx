@@ -1,7 +1,14 @@
-import { act } from "react";
+import { act, createRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fileToBase64, MAX_DOC_ASSET_BYTES } from "../../lib/docsClient";
+import {
+  fileToBase64,
+  listFormulaLibrary,
+  MAX_DOC_ASSET_BYTES,
+  upsertFormulaEntry,
+} from "../../lib/docsClient";
+import { extractFootnotes } from "../../lib/markdownPipeline";
+import { CodeMirrorPane, type CodeMirrorPaneHandle } from "./CodeMirrorPane";
 import { DocsContextMenu } from "./DocsContextMenu";
 import { FootnoteWizardModal } from "./wizards/FootnoteWizardModal";
 
@@ -13,6 +20,17 @@ let host: HTMLDivElement;
 let root: Root;
 
 beforeEach(() => {
+  if (typeof Range !== "undefined" && !Range.prototype.getClientRects) {
+    Range.prototype.getClientRects = () =>
+      ({
+        length: 0,
+        item: () => null,
+        [Symbol.iterator]: function* () {},
+      }) as unknown as DOMRectList;
+  }
+  if (typeof Range !== "undefined" && !Range.prototype.getBoundingClientRect) {
+    Range.prototype.getBoundingClientRect = () => new DOMRect(0, 0, 0, 0);
+  }
   host = document.createElement("div");
   document.body.appendChild(host);
   root = createRoot(host);
@@ -139,5 +157,72 @@ describe("Phase 3 Docs wizard & context menu guards", () => {
     await expect(fileToBase64(fakeOversized)).rejects.toThrow("15 MiB");
     expect(readSpy).not.toHaveBeenCalled();
     readSpy.mockRestore();
+  });
+
+  it("detects footnote definitions inside block quotes and lists and blocks duplicates", () => {
+    const md = [
+      "Intro[^1] and second[^q].",
+      "",
+      "> [^1]: Quoted source",
+      "",
+      "- [^q]: List source",
+      "",
+      "```md",
+      "[^code]: Not a real footnote",
+      "```",
+    ].join("\n");
+
+    const found = extractFootnotes(md);
+    const ids = found.map((f) => f.id);
+    expect(ids).toContain("1");
+    expect(ids).toContain("q");
+    expect(ids).not.toContain("code");
+  });
+
+  it("keeps CodeMirrorPane imperative handle referentially stable across rerenders for async context-menu paste", async () => {
+    const editorRef = createRef<CodeMirrorPaneHandle>();
+    let latestDoc = "Hello ";
+    const renderEditor = async (zoom: number) => {
+      await act(async () => {
+        root.render(
+          <CodeMirrorPane
+            ref={editorRef}
+            value={latestDoc}
+            fontSizePercent={zoom}
+            onChange={(next) => {
+              latestDoc = next;
+            }}
+          />,
+        );
+      });
+    };
+
+    await renderEditor(100);
+    const handleBeforeRerender = editorRef.current;
+    expect(handleBeforeRerender).not.toBeNull();
+
+    // Simulate parent rerender (e.g. closing context menu) while clipboard.readText() is pending
+    await renderEditor(110);
+    expect(editorRef.current).toBe(handleBeforeRerender);
+
+    await act(async () => {
+      handleBeforeRerender?.insertText("World");
+    });
+    expect(latestDoc).toContain("World");
+  });
+
+  it("serializes Formula Library writes and reads in FIFO order across operations", async () => {
+    const uniqueName = `FIFO Test Formula ${Date.now()}`;
+    const writePromise = upsertFormulaEntry({
+      id: null,
+      name: uniqueName,
+      category: "Custom",
+      latex: "E = m c^2",
+      description: "FIFO ordering check",
+    });
+    const readPromise = listFormulaLibrary(null, null);
+
+    const [saved, listed] = await Promise.all([writePromise, readPromise]);
+    expect(listed.some((item) => item.id === saved.id && item.name === uniqueName)).toBe(true);
   });
 });

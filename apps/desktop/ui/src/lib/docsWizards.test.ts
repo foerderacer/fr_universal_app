@@ -58,24 +58,24 @@ describe("docsWizards Markdown & diagram generators", () => {
         name: "Chassis: Aero",
         tasks: [
           {
-            id: "design-1",
+            id: "cad:freeze",
             label: "CAD Freeze",
             status: "done",
             startOrAfter: "2026-01-10",
             duration: "14d",
           },
           {
-            id: "design_1",
+            id: "cad_freeze",
             label: "Stress Check",
             status: "done",
-            startOrAfter: "after design-1",
+            startOrAfter: "after cad:freeze",
             duration: "4d",
           },
           {
             id: "layup",
             label: "Carbon Layup",
             status: "active",
-            startOrAfter: "after design-1 design_1",
+            startOrAfter: "after cad:freeze cad_freeze",
             duration: "21d",
           },
         ],
@@ -83,9 +83,9 @@ describe("docsWizards Markdown & diagram generators", () => {
     ]);
     expect(validateMermaidSource(gantt)).toBeNull();
     expect(gantt).toContain("gantt");
-    expect(gantt).toContain("CAD Freeze :done, design_1, 2026-01-10, 14d");
-    expect(gantt).toContain("Stress Check :done, design_1_2, after design_1, 4d");
-    expect(gantt).toContain("Carbon Layup :active, layup, after design_1 design_1_2, 21d");
+    expect(gantt).toContain("CAD Freeze :done, cad_freeze, 2026-01-10, 14d");
+    expect(gantt).toContain("Stress Check :done, cad_freeze_2, after cad_freeze, 4d");
+    expect(gantt).toContain("Carbon Layup :active, layup, after cad_freeze cad_freeze_2, 21d");
   });
 
   it("computes next footnote number and formats safe citations", () => {

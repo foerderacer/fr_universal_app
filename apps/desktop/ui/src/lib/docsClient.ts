@@ -276,95 +276,115 @@ export async function uploadDocAssetBase64(
   return commands.uploadDocAssetBase64(docPath, fileName, dataBase64);
 }
 
+let formulaLibraryQueue: Promise<unknown> = Promise.resolve();
+
+function enqueueFormulaLibraryOp<T>(op: () => Promise<T>): Promise<T> {
+  const next = formulaLibraryQueue.then(op, op);
+  formulaLibraryQueue = next.catch(() => {});
+  return next;
+}
+
 export async function listFormulaLibrary(
   category: string | null = null,
   query: string | null = null,
 ): Promise<FormulaEntry[]> {
-  if (!isTauri()) {
-    const all = readPreviewFormulas();
-    const catNeedle = category?.trim().toLowerCase() ?? "";
-    const qNeedle = query?.trim().toLowerCase() ?? "";
-    return all.filter((f) => {
-      if (catNeedle && catNeedle !== "all" && f.category.toLowerCase() !== catNeedle) {
-        return false;
-      }
-      if (
-        qNeedle &&
-        !f.name.toLowerCase().includes(qNeedle) &&
-        !f.category.toLowerCase().includes(qNeedle) &&
-        !f.latex.toLowerCase().includes(qNeedle) &&
-        !f.description.toLowerCase().includes(qNeedle)
-      ) {
-        return false;
-      }
-      return true;
-    });
-  }
-  return commands.listFormulaLibrary(category, query);
+  return enqueueFormulaLibraryOp(async () => {
+    if (!isTauri()) {
+      const all = readPreviewFormulas();
+      const catNeedle = category?.trim().toLowerCase() ?? "";
+      const qNeedle = query?.trim().toLowerCase() ?? "";
+      return all.filter((f) => {
+        if (
+          catNeedle &&
+          catNeedle !== "all" &&
+          f.category.toLowerCase() !== catNeedle
+        ) {
+          return false;
+        }
+        if (
+          qNeedle &&
+          !f.name.toLowerCase().includes(qNeedle) &&
+          !f.category.toLowerCase().includes(qNeedle) &&
+          !f.latex.toLowerCase().includes(qNeedle) &&
+          !f.description.toLowerCase().includes(qNeedle)
+        ) {
+          return false;
+        }
+        return true;
+      });
+    }
+    return commands.listFormulaLibrary(category, query);
+  });
 }
 
 export async function upsertFormulaEntry(
   request: UpsertFormulaRequest_Deserialize,
 ): Promise<FormulaEntry> {
-  if (!isTauri()) {
-    const all = readPreviewFormulas();
-    const entry: FormulaEntry = {
-      id: request.id?.trim() || `usr-${Date.now()}`,
-      name: request.name.trim(),
-      category: request.category.trim() || "Custom",
-      latex: request.latex.trim(),
-      description: request.description.trim(),
-      isBuiltin: false,
-      updatedAt: new Date().toISOString(),
-    };
-    const next = [...all.filter((f) => f.id !== entry.id), entry];
-    writePreviewFormulas(next);
-    return entry;
-  }
-  return commands.upsertFormulaEntry(request);
+  return enqueueFormulaLibraryOp(async () => {
+    if (!isTauri()) {
+      const all = readPreviewFormulas();
+      const entry: FormulaEntry = {
+        id: request.id?.trim() || `usr-${Date.now()}`,
+        name: request.name.trim(),
+        category: request.category.trim() || "Custom",
+        latex: request.latex.trim(),
+        description: request.description.trim(),
+        isBuiltin: false,
+        updatedAt: new Date().toISOString(),
+      };
+      const next = [...all.filter((f) => f.id !== entry.id), entry];
+      writePreviewFormulas(next);
+      return entry;
+    }
+    return commands.upsertFormulaEntry(request);
+  });
 }
 
 export async function deleteFormulaEntry(id: string): Promise<boolean> {
-  if (!isTauri()) {
-    const all = readPreviewFormulas();
-    const next = all.filter((f) => f.id !== id);
-    writePreviewFormulas(next);
-    return next.length !== all.length;
-  }
-  return commands.deleteFormulaEntry(id);
+  return enqueueFormulaLibraryOp(async () => {
+    if (!isTauri()) {
+      const all = readPreviewFormulas();
+      const next = all.filter((f) => f.id !== id);
+      writePreviewFormulas(next);
+      return next.length !== all.length;
+    }
+    return commands.deleteFormulaEntry(id);
+  });
 }
 
 export async function importFormulaLibraryJson(
   jsonText: string,
 ): Promise<ImportFormulasResult> {
-  if (!isTauri()) {
-    const parsed = JSON.parse(jsonText) as
-      | Array<Partial<FormulaEntry>>
-      | { formulas?: Array<Partial<FormulaEntry>> };
-    const items = Array.isArray(parsed) ? parsed : (parsed.formulas ?? []);
-    const all = readPreviewFormulas();
-    let importedCount = 0;
-    let skippedCount = 0;
-    for (const item of items) {
-      if (!item.name?.trim() || !item.latex?.trim()) {
-        skippedCount += 1;
-        continue;
+  return enqueueFormulaLibraryOp(async () => {
+    if (!isTauri()) {
+      const parsed = JSON.parse(jsonText) as
+        | Array<Partial<FormulaEntry>>
+        | { formulas?: Array<Partial<FormulaEntry>> };
+      const items = Array.isArray(parsed) ? parsed : (parsed.formulas ?? []);
+      const all = readPreviewFormulas();
+      let importedCount = 0;
+      let skippedCount = 0;
+      for (const item of items) {
+        if (!item.name?.trim() || !item.latex?.trim()) {
+          skippedCount += 1;
+          continue;
+        }
+        all.push({
+          id: `imp-${Date.now()}-${importedCount}`,
+          name: item.name.trim(),
+          category: item.category?.trim() || "Custom",
+          latex: item.latex.trim(),
+          description: item.description?.trim() || "",
+          isBuiltin: false,
+          updatedAt: new Date().toISOString(),
+        });
+        importedCount += 1;
       }
-      all.push({
-        id: `imp-${Date.now()}-${importedCount}`,
-        name: item.name.trim(),
-        category: item.category?.trim() || "Custom",
-        latex: item.latex.trim(),
-        description: item.description?.trim() || "",
-        isBuiltin: false,
-        updatedAt: new Date().toISOString(),
-      });
-      importedCount += 1;
+      writePreviewFormulas(all);
+      return { importedCount, skippedCount, formulas: all };
     }
-    writePreviewFormulas(all);
-    return { importedCount, skippedCount, formulas: all };
-  }
-  return commands.importFormulaLibraryJson(jsonText);
+    return commands.importFormulaLibraryJson(jsonText);
+  });
 }
 
 export const MAX_DOC_ASSET_BYTES = 15 * 1024 * 1024;

@@ -302,8 +302,18 @@ export function FormulaWizardModal({
     });
   }
 
+  const handleSafeClose = () => {
+    if (mutatingLib) return;
+    onClose();
+  };
+
   return (
-    <Modal ariaLabel="Formula Editor and Engineering Library" onClose={onClose}>
+    <Modal
+      ariaLabel="Formula Editor and Engineering Library"
+      closeOnScrim={!mutatingLib}
+      closeOnEscape={!mutatingLib}
+      onClose={handleSafeClose}
+    >
       <div className="flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-xl">
         {/* Header with Mode Tabs */}
         <div className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-sidebar)] px-4">
@@ -341,7 +351,11 @@ export function FormulaWizardModal({
               </button>
             </div>
           </div>
-          <IconButton label="Close dialog" onClick={onClose}>
+          <IconButton
+            label="Close dialog"
+            disabled={mutatingLib}
+            onClick={handleSafeClose}
+          >
             <X className="h-4 w-4" strokeWidth={1.5} />
           </IconButton>
         </div>
@@ -674,8 +688,9 @@ export function FormulaWizardModal({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={onClose}
-              className="h-7 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              disabled={mutatingLib}
+              onClick={handleSafeClose}
+              className="h-7 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
             >
               Cancel
             </button>
