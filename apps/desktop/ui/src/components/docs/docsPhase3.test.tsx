@@ -353,9 +353,32 @@ describe("Phase 3 Docs wizard & context menu guards", () => {
     expect(onInsert).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
 
-    // Settle the deferred delete cleanly
+    // Switching to the LaTeX Editor tab while the delete is still pending must keep Insert Formula disabled
+    const editorTabBtn = Array.from(document.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "LaTeX Editor",
+    ) as HTMLButtonElement;
+    await act(async () => {
+      editorTabBtn.click();
+    });
+    const editorInsertBtn = Array.from(
+      document.querySelectorAll("button"),
+    ).find((b) => b.textContent?.trim() === "Insert Formula") as HTMLButtonElement;
+    expect(editorInsertBtn.disabled).toBe(true);
+    await act(async () => {
+      editorInsertBtn.click();
+    });
+    expect(onInsert).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Once the deferred delete settles, Insert Formula becomes enabled and works normally
     await act(async () => {
       resolveDelete(true);
     });
+    expect(editorInsertBtn.disabled).toBe(false);
+    await act(async () => {
+      editorInsertBtn.click();
+    });
+    expect(onInsert).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });
