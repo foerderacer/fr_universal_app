@@ -491,13 +491,15 @@ impl CacheStore {
         Ok(())
     }
 
-    /// Deletes a saved draft only if its stored content still equals `expected_content`,
-    /// preserving any newer edits written while an upload was in flight.
-    pub fn delete_markdown_draft_if_matches(
+    /// Deletes a saved draft if it was written at or before `saved_at_ms`, or if its
+    /// stored content matches `expected_content`. Any newer edits written after the save
+    /// began with different content are preserved.
+    pub fn delete_markdown_draft_if_not_newer(
         &self,
         server_scope: &str,
         path: &CloudPath,
         expected_content: &str,
+        saved_at_ms: i64,
     ) -> Result<bool> {
         let draft_key = hash_key(&format!("draft:{server_scope}:{}", path.as_str()));
         let conn = self
@@ -506,8 +508,9 @@ impl CacheStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let deleted = conn
             .execute(
-                "DELETE FROM markdown_drafts WHERE draft_key = ?1 AND content = ?2",
-                params![draft_key, expected_content],
+                "DELETE FROM markdown_drafts
+                 WHERE draft_key = ?1 AND (content = ?2 OR updated_at_ms <= ?3)",
+                params![draft_key, expected_content, saved_at_ms],
             )
             .map_err(sqlite_err)?;
         Ok(deleted > 0)
@@ -1095,19 +1098,42 @@ mod tests {
     }
 
     #[test]
-    fn delete_markdown_draft_if_matches_preserves_newer_edits() {
+    fn delete_markdown_draft_if_not_newer_cleans_stale_and_preserves_newer_edits() {
         let dir = tempdir().expect("tempdir");
         let cache = CacheStore::open(dir.path(), 64).unwrap();
         let scope = "https://cloud.example|alice";
         let path = CloudPath::parse("/Docs/spec.md").unwrap();
 
+        // Older draft written before save began (different text) MUST be cleaned up
+        cache
+            .save_markdown_draft(scope, &path, "v0 older draft", Some(&Etag::new("e1")))
+            .unwrap();
+        let after_old_draft_ms = Utc::now().timestamp_millis() + 10;
+        assert!(
+            cache
+                .delete_markdown_draft_if_not_newer(
+                    scope,
+                    &path,
+                    "v1 uploaded snapshot",
+                    after_old_draft_ms,
+                )
+                .unwrap()
+        );
+        assert!(cache.get_markdown_draft(scope, &path).unwrap().is_none());
+
+        // Newer draft written AFTER save began (different text) MUST be preserved
+        let save_started_ms = Utc::now().timestamp_millis() - 10_000;
         cache
             .save_markdown_draft(scope, &path, "v2 newer edits", Some(&Etag::new("e1")))
             .unwrap();
-
         assert!(
             !cache
-                .delete_markdown_draft_if_matches(scope, &path, "v1 uploaded snapshot")
+                .delete_markdown_draft_if_not_newer(
+                    scope,
+                    &path,
+                    "v1 uploaded snapshot",
+                    save_started_ms,
+                )
                 .unwrap()
         );
         assert_eq!(
@@ -1119,9 +1145,15 @@ mod tests {
             "v2 newer edits"
         );
 
+        // Matching content cleans up even if updated_at_ms > save_started_ms
         assert!(
             cache
-                .delete_markdown_draft_if_matches(scope, &path, "v2 newer edits")
+                .delete_markdown_draft_if_not_newer(
+                    scope,
+                    &path,
+                    "v2 newer edits",
+                    save_started_ms,
+                )
                 .unwrap()
         );
         assert!(cache.get_markdown_draft(scope, &path).unwrap().is_none());

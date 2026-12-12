@@ -115,11 +115,10 @@ fn require_files_service(state: &AppState) -> Result<FilesService, UserFacingErr
 fn require_authenticated_files_service(
     state: &AppState,
 ) -> Result<(FilesService, String), UserFacingError> {
-    let scope = state
-        .require_active_account_scope()
+    let (storage, scope) = state
+        .authenticated_storage_session()
         .map_err(UserFacingError::from)?;
-    let service = require_files_service(state)?;
-    Ok((service, scope))
+    Ok((FilesService::new(storage), scope))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -568,12 +567,20 @@ pub async fn rename_file(
 
     if let Some(ref cache) = state.cache {
         let cache = cache.clone();
+        let scope = account_scope.clone();
         let fp = from_path.clone();
         let tp = to_path.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            cache.rekey_markdown_drafts(&account_scope, &fp, &tp)
-        })
-        .await;
+        let _ = tokio::task::spawn_blocking(move || cache.rekey_markdown_drafts(&scope, &fp, &tp))
+            .await;
+    }
+
+    if let Some(ref docs_store) = state.docs_store {
+        let docs_store = docs_store.clone();
+        let scope = account_scope;
+        let fp = from_path.clone();
+        let tp = to_path.clone();
+        let _ = tokio::task::spawn_blocking(move || docs_store.reconcile_rename(&scope, &fp, &tp))
+            .await;
     }
 
     let _ = app.emit(
@@ -599,12 +606,19 @@ pub async fn delete_file(
     state: State<'_, AppState>,
     path: String,
 ) -> Result<(), UserFacingError> {
-    let (service, _account_scope) = require_authenticated_files_service(&state)?;
+    let (service, account_scope) = require_authenticated_files_service(&state)?;
     let parsed = CloudPath::parse(&path).map_err(UserFacingError::from)?;
     service
         .delete_item(parsed.as_str())
         .await
         .map_err(UserFacingError::from)?;
+    if let Some(ref docs_store) = state.docs_store {
+        let docs_store = docs_store.clone();
+        let p = parsed.clone();
+        let _ =
+            tokio::task::spawn_blocking(move || docs_store.reconcile_delete(&account_scope, &p))
+                .await;
+    }
     let _ = app.emit(
         "fr:files-mutated",
         FilesMutatedEvent {
@@ -757,6 +771,7 @@ pub async fn save_markdown_file(
         expected_etag.as_ref()
     };
 
+    let save_started_at_ms = Utc::now().timestamp_millis();
     let new_etag = service
         .write_markdown(cloud_path.as_str(), &content, etag_arg)
         .await
@@ -767,7 +782,12 @@ pub async fn save_markdown_file(
         let p = cloud_path.clone();
         let saved_snapshot = content.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            cache.delete_markdown_draft_if_matches(&account_scope, &p, &saved_snapshot)
+            cache.delete_markdown_draft_if_not_newer(
+                &account_scope,
+                &p,
+                &saved_snapshot,
+                save_started_at_ms,
+            )
         })
         .await;
     }
@@ -792,6 +812,7 @@ pub async fn save_markdown_copy(
     content: String,
 ) -> Result<SaveMarkdownResponse, UserFacingError> {
     let (service, account_scope) = require_authenticated_files_service(&state)?;
+    let save_started_at_ms = Utc::now().timestamp_millis();
     let (copy_path, etag) = service
         .save_markdown_as_copy(&original_path, &content)
         .await
@@ -803,7 +824,12 @@ pub async fn save_markdown_copy(
         let cache = cache.clone();
         let saved_snapshot = content.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            cache.delete_markdown_draft_if_matches(&account_scope, &orig, &saved_snapshot)
+            cache.delete_markdown_draft_if_not_newer(
+                &account_scope,
+                &orig,
+                &saved_snapshot,
+                save_started_at_ms,
+            )
         })
         .await;
     }
@@ -3260,10 +3286,12 @@ pub fn set_docs_notebooks(
 pub async fn get_docs_session(
     state: State<'_, AppState>,
 ) -> Result<DocsSessionState, UserFacingError> {
-    let store = state.docs_store.clone();
     let scope = state
         .require_active_account_scope()
         .map_err(UserFacingError::from)?;
+    let Some(store) = state.docs_store.clone() else {
+        return Ok(DocsSessionState::default());
+    };
     tokio::task::spawn_blocking(move || store.get_session(&scope))
         .await
         .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
@@ -3276,10 +3304,12 @@ pub async fn save_docs_session(
     state: State<'_, AppState>,
     session: DocsSessionState,
 ) -> Result<(), UserFacingError> {
-    let store = state.docs_store.clone();
     let scope = state
         .require_active_account_scope()
         .map_err(UserFacingError::from)?;
+    let Some(store) = state.docs_store.clone() else {
+        return Ok(());
+    };
     tokio::task::spawn_blocking(move || store.save_session(&scope, &session))
         .await
         .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?

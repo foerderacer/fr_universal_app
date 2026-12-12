@@ -371,18 +371,18 @@ export function DocsView({
           return merged.slice(0, 20);
         });
 
-        const toFetch: string[] = [];
-        setTabs((prev) => {
-          const existing = new Set(prev.map((t) => t.path));
-          const restored: DocTabState[] = [];
-          for (const p of session.openTabs) {
-            if (!existing.has(p)) {
-              restored.push(makeEmptyTab(p));
-              toFetch.push(p);
-            }
-          }
-          return [...restored, ...prev];
-        });
+        const existing = new Set(tabsRef.current.map((t) => t.path));
+        const toFetch = session.openTabs.filter((p) => !existing.has(p));
+
+        if (toFetch.length > 0) {
+          setTabs((prev) => {
+            const seen = new Set(prev.map((t) => t.path));
+            const restored = toFetch
+              .filter((p) => !seen.has(p))
+              .map((p) => makeEmptyTab(p));
+            return [...restored, ...prev];
+          });
+        }
 
         setActivePath((prev) => {
           if (prev) return prev;
@@ -580,28 +580,33 @@ export function DocsView({
           snapshotEtag,
           forceOverwrite,
         );
-        let needsFollowupDraft: string | null = null;
+        const latestTab = tabsRef.current.find((t) => t.path === path);
+        const editedDuringSave = Boolean(
+          latestTab &&
+            (latestTab.revision !== snapshotRevision ||
+              latestTab.content !== snapshotContent),
+        );
+        const followupContent =
+          editedDuringSave && latestTab ? latestTab.content : null;
+
         updateTab(path, (t) => {
-          const editedDuringSave =
+          const stillEdited =
             t.revision !== snapshotRevision || t.content !== snapshotContent;
-          if (editedDuringSave) {
-            needsFollowupDraft = t.content;
-          }
           return {
             ...t,
             etag: res.etag,
             serverEtag: res.etag,
             savedContent: snapshotContent,
-            dirty: editedDuringSave,
+            dirty: stillEdited,
             saving: false,
             draft: null,
-            draftNotice: editedDuringSave ? "Saving newer edits…" : null,
+            draftNotice: stillEdited ? "Saving newer edits…" : null,
             conflictOpen: false,
-            savedNotice: editedDuringSave ? "Saved earlier snapshot" : "Saved",
+            savedNotice: stillEdited ? "Saved earlier snapshot" : "Saved",
           };
         });
-        if (needsFollowupDraft !== null) {
-          void saveMarkdownDraft(path, needsFollowupDraft, res.etag)
+        if (followupContent !== null) {
+          void saveMarkdownDraft(path, followupContent, res.etag)
             .then(() => {
               updateTab(path, (t) => ({ ...t, draftNotice: "Draft saved" }));
             })
@@ -654,31 +659,35 @@ export function DocsView({
       updateTab(path, (t) => ({ ...t, saving: true, error: null }));
       try {
         const res = await saveMarkdownCopy(path, snapshotContent);
-        let needsFollowupDraft: { content: string; etag: Etag | null } | null =
-          null;
+        const latestTab = tabsRef.current.find((t) => t.path === path);
+        const editedDuringCopy = Boolean(
+          latestTab &&
+            (latestTab.revision !== snapshotRevision ||
+              latestTab.content !== snapshotContent),
+        );
+        const followupDraft =
+          editedDuringCopy && latestTab
+            ? { content: latestTab.content, etag: latestTab.etag }
+            : null;
+
         updateTab(path, (t) => {
-          const editedDuringCopy =
+          const stillEdited =
             t.revision !== snapshotRevision || t.content !== snapshotContent;
-          if (editedDuringCopy) {
-            needsFollowupDraft = { content: t.content, etag: t.etag };
-          }
           return {
             ...t,
             saving: false,
-            conflictOpen: editedDuringCopy ? t.conflictOpen : false,
-            dirty: editedDuringCopy,
+            conflictOpen: stillEdited ? t.conflictOpen : false,
+            dirty: stillEdited,
             draft: null,
-            draftNotice: editedDuringCopy ? "Draft saved" : null,
+            draftNotice: stillEdited ? "Draft saved" : null,
             savedNotice: `Saved copy: ${fileNameFromPath(res.path)}`,
           };
         });
-        if (needsFollowupDraft !== null) {
-          const draftToSave: { content: string; etag: Etag | null } =
-            needsFollowupDraft;
+        if (followupDraft !== null) {
           void saveMarkdownDraft(
             path,
-            draftToSave.content,
-            draftToSave.etag,
+            followupDraft.content,
+            followupDraft.etag,
           ).catch(() => {});
         }
         refreshAllNotebooks();
@@ -701,21 +710,26 @@ export function DocsView({
       const tab = tabsRef.current.find((t) => t.path === path);
       if (!tab?.draft) return;
       const draft = tab.draft;
+      const unknownBase = !draft.baseEtag;
       const divergedFromServer = Boolean(
         draft.baseEtag && tab.serverEtag && draft.baseEtag !== tab.serverEtag,
       );
       updateTab(path, (t) => ({
         ...t,
         content: draft.content,
-        // Preserve the draft's original baseEtag so saving detects newer Nextcloud revisions via HTTP 412
-        etag: draft.baseEtag ?? t.etag,
+        // Never substitute the current server ETag when baseEtag is null — keep null so
+        // ordinary conditional save cannot silently overwrite newer Nextcloud content.
+        etag: draft.baseEtag ?? null,
         revision: t.revision + 1,
         reloadEpoch: t.reloadEpoch + 1,
         dirty: true,
         draft: null,
-        draftNotice: divergedFromServer
-          ? "Draft restored (older revision)"
-          : "Draft restored",
+        conflictOpen: unknownBase || divergedFromServer,
+        draftNotice: unknownBase
+          ? "Draft restored (unknown base revision)"
+          : divergedFromServer
+            ? "Draft restored (older revision)"
+            : "Draft restored",
       }));
     },
     [updateTab],
@@ -1443,14 +1457,15 @@ export function DocsView({
                     An unsaved local draft for{" "}
                     <span className="font-medium">{activeTab.name}</span> was
                     recovered.
-                    {activeTab.draft.baseEtag &&
-                      activeTab.serverEtag &&
-                      activeTab.draft.baseEtag !== activeTab.serverEtag && (
-                        <span className="ml-1 text-[var(--status-warning-text)]">
-                          Nextcloud also has a newer revision; saving will ask
-                          how to resolve.
-                        </span>
-                      )}
+                    {(!activeTab.draft.baseEtag ||
+                      (activeTab.serverEtag &&
+                        activeTab.draft.baseEtag !== activeTab.serverEtag)) && (
+                      <span className="ml-1 text-[var(--status-warning-text)]">
+                        {!activeTab.draft.baseEtag
+                          ? "Original server revision is unknown; restoring will prompt how to save safely."
+                          : "Nextcloud also has a newer revision; restoring will prompt how to resolve."}
+                      </span>
+                    )}
                   </span>
                   <div className="flex items-center gap-1.5">
                     <button

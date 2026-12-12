@@ -69,15 +69,55 @@ const MARKDOWN_ALLOWED_ATTR = [
   "width",
 ];
 
-export function isSafeHref(rawHref: string): boolean {
-  const trimmed = rawHref.trim();
-  if (!trimmed) return false;
-  if (trimmed.startsWith("#")) return true;
-  if (trimmed.startsWith("//")) return false;
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
-    return /^(https?|mailto):/i.test(trimmed);
+const RICH_EDITOR_ALLOWED_ATTR = [
+  ...MARKDOWN_ALLOWED_ATTR,
+  "data-type",
+  "data-checked",
+];
+
+const SENTINEL_ORIGIN = "https://fr-local.invalid";
+
+function hasControlOrBackslash(s: string): boolean {
+  if (s.includes("\\")) return true;
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
   }
   return false;
+}
+
+export function isStrictHttpUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || hasControlOrBackslash(trimmed)) return false;
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+export function isSafeRelativeRef(rawRef: string): boolean {
+  const trimmed = rawRef.trim();
+  if (!trimmed || hasControlOrBackslash(trimmed)) return false;
+  if (trimmed.startsWith("//") || trimmed.startsWith("#")) return false;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed, `${SENTINEL_ORIGIN}/`);
+    return parsed.origin === SENTINEL_ORIGIN;
+  } catch {
+    return false;
+  }
+}
+
+export function isSafeHref(rawHref: string): boolean {
+  const trimmed = rawHref.trim();
+  if (!trimmed || hasControlOrBackslash(trimmed)) return false;
+  if (trimmed.startsWith("#")) return true;
+  if (isStrictHttpUrl(trimmed)) return true;
+  if (/^mailto:/i.test(trimmed)) return true;
+  return isSafeRelativeRef(trimmed);
 }
 
 export function resolveRelativeCloudPath(
@@ -85,19 +125,13 @@ export function resolveRelativeCloudPath(
   rawSrc: string,
 ): string | null {
   const trimmed = rawSrc.trim();
-  if (!trimmed) return null;
-  // Reject protocol-relative URLs (//host/path), explicit schemes (http:, data:, javascript:, ...), and pure hashes
-  if (
-    trimmed.startsWith("//") ||
-    trimmed.startsWith("#") ||
-    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
-  ) {
+  if (!isSafeRelativeRef(trimmed)) {
     return null;
   }
 
   // Strip query string and hash fragment before decoding path segments
   const withoutQuery = trimmed.split(/[?#]/, 1)[0] ?? "";
-  if (!withoutQuery || withoutQuery.includes("\\")) {
+  if (!withoutQuery || hasControlOrBackslash(withoutQuery)) {
     return null;
   }
 
@@ -134,6 +168,29 @@ export function resolveRelativeCloudPath(
   return `/${relParts.join("/")}`;
 }
 
+function enforceUrlAllowlist(html: string): string {
+  const parser = new DOMParser();
+  const parsed = parser.parseFromString(html, "text/html");
+
+  for (const el of Array.from(parsed.querySelectorAll("a[href]"))) {
+    const href = el.getAttribute("href") ?? "";
+    if (!isSafeHref(href)) {
+      el.removeAttribute("href");
+    } else if (isStrictHttpUrl(href)) {
+      el.setAttribute("rel", "noopener noreferrer");
+    }
+  }
+
+  for (const img of Array.from(parsed.querySelectorAll("img[src]"))) {
+    const src = img.getAttribute("src")?.trim() ?? "";
+    if (!isStrictHttpUrl(src) && !isSafeRelativeRef(src)) {
+      img.removeAttribute("src");
+    }
+  }
+
+  return parsed.body.innerHTML;
+}
+
 export function sanitizeMarkdownHtml(rawHtml: string): string {
   const clean = DOMPurify.sanitize(rawHtml, {
     ALLOWED_TAGS: MARKDOWN_ALLOWED_TAGS,
@@ -158,32 +215,66 @@ export function sanitizeMarkdownHtml(rawHtml: string): string {
     ALLOW_UNKNOWN_PROTOCOLS: false,
   });
 
-  // Enforce strict URL protocol validation on all retained href and src attributes
-  const parser = new DOMParser();
-  const parsed = parser.parseFromString(clean, "text/html");
+  return enforceUrlAllowlist(clean);
+}
 
-  for (const el of Array.from(parsed.querySelectorAll("a[href]"))) {
-    const href = el.getAttribute("href") ?? "";
-    if (!isSafeHref(href)) {
-      el.removeAttribute("href");
-    } else if (/^https?:/i.test(href)) {
-      el.setAttribute("rel", "noopener noreferrer");
+/**
+ * Converts marked's GFM checklist HTML (`<ul><li><input type="checkbox" checked>...`)
+ * into TipTap's `taskList` / `taskItem` structure, then runs the strict Markdown sanitizer
+ * while retaining only `data-type` and `data-checked` for TipTap task nodes.
+ */
+export function sanitizeRichEditorHtml(rawHtml: string): string {
+  const preParser = new DOMParser();
+  const doc = preParser.parseFromString(rawHtml, "text/html");
+
+  for (const ul of Array.from(doc.querySelectorAll("ul"))) {
+    const directItems = Array.from(ul.children).filter(
+      (child) => child.tagName === "LI",
+    );
+    const taskItems = directItems.filter((li) => {
+      const firstInput = li.querySelector(
+        ':scope > input[type="checkbox"], :scope > p > input[type="checkbox"]',
+      );
+      return Boolean(firstInput);
+    });
+    if (taskItems.length === 0) continue;
+
+    ul.setAttribute("data-type", "taskList");
+    for (const li of taskItems) {
+      const checkbox = li.querySelector<HTMLInputElement>(
+        ':scope > input[type="checkbox"], :scope > p > input[type="checkbox"]',
+      );
+      const checked = Boolean(checkbox?.hasAttribute("checked"));
+      checkbox?.remove();
+      li.setAttribute("data-type", "taskItem");
+      li.setAttribute("data-checked", checked ? "true" : "false");
     }
   }
 
-  for (const img of Array.from(parsed.querySelectorAll("img[src]"))) {
-    const src = img.getAttribute("src")?.trim() ?? "";
-    const isHttp = /^https?:\/\//i.test(src);
-    const isRelative =
-      Boolean(src) &&
-      !src.startsWith("//") &&
-      !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(src);
-    if (!isHttp && !isRelative) {
-      img.removeAttribute("src");
-    }
-  }
+  const clean = DOMPurify.sanitize(doc.body.innerHTML, {
+    ALLOWED_TAGS: MARKDOWN_ALLOWED_TAGS,
+    ALLOWED_ATTR: RICH_EDITOR_ALLOWED_ATTR,
+    FORBID_TAGS: [
+      "script",
+      "style",
+      "iframe",
+      "object",
+      "embed",
+      "form",
+      "input",
+      "button",
+      "textarea",
+      "select",
+      "meta",
+      "link",
+      "base",
+    ],
+    FORBID_ATTR: ["style", "srcset", "ping", "formaction", "xlink:href"],
+    ALLOW_DATA_ATTR: false,
+    ALLOW_UNKNOWN_PROTOCOLS: false,
+  });
 
-  return parsed.body.innerHTML;
+  return enforceUrlAllowlist(clean);
 }
 
 export function hasAdvancedMarkdownSyntax(md: string): boolean {

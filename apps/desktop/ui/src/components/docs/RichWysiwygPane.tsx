@@ -28,8 +28,9 @@ import TurndownService from "turndown";
 import { getMediaProxyUrl } from "../../lib/filesClient";
 import {
   hasAdvancedMarkdownSyntax,
+  isStrictHttpUrl,
   resolveRelativeCloudPath,
-  sanitizeMarkdownHtml,
+  sanitizeRichEditorHtml,
 } from "../../lib/markdownHelpers";
 import { handleToolbarKeyDown } from "../../lib/shortcuts";
 import { IconButton } from "../ui/Tooltip";
@@ -136,6 +137,7 @@ export function RichWysiwygPane({
   }, [docPath]);
   const turndown = useMemo(() => createTurndown(docParentDir), [docParentDir]);
   const syncingRef = useRef(false);
+  const hydratedRef = useRef(false);
   const seqRef = useRef(0);
   const lastEmittedRef = useRef<string | null>(null);
   const onChangeRef = useRef(onChange);
@@ -148,6 +150,8 @@ export function RichWysiwygPane({
   // Keep documents with math, Mermaid, footnotes, or raw HTML read-only in Rich mode
   // so Turndown can never silently strip unsupported syntax.
   const effectiveReadOnly = readOnly || hasAdvanced;
+  const effectiveReadOnlyRef = useRef(effectiveReadOnly);
+  effectiveReadOnlyRef.current = effectiveReadOnly;
 
   const editor = useEditor({
     editable: !effectiveReadOnly,
@@ -166,7 +170,13 @@ export function RichWysiwygPane({
     ],
     content: "",
     onUpdate: ({ editor: ed }) => {
-      if (syncingRef.current || effectiveReadOnly) return;
+      if (
+        !hydratedRef.current ||
+        syncingRef.current ||
+        effectiveReadOnlyRef.current
+      ) {
+        return;
+      }
       const nextMd = turndown.turndown(ed.getHTML());
       lastEmittedRef.current = nextMd;
       onChangeRef.current(nextMd);
@@ -175,7 +185,12 @@ export function RichWysiwygPane({
 
   useEffect(() => {
     if (!editor) return;
-    editor.setEditable(!effectiveReadOnly);
+    syncingRef.current = true;
+    try {
+      editor.setEditable(!effectiveReadOnly, false);
+    } finally {
+      syncingRef.current = false;
+    }
   }, [editor, effectiveReadOnly]);
 
   useEffect(() => {
@@ -185,16 +200,19 @@ export function RichWysiwygPane({
 
     const sync = async () => {
       const rawHtml = marked.parse(markdown, { async: false }) as string;
-      const cleanHtml = sanitizeMarkdownHtml(rawHtml);
+      const cleanHtml = sanitizeRichEditorHtml(rawHtml);
       const parser = new DOMParser();
       const parsed = parser.parseFromString(cleanHtml, "text/html");
       const imgs = Array.from(parsed.querySelectorAll("img"));
       await Promise.all(
         imgs.map(async (img) => {
-          const src = img.getAttribute("src");
-          if (!src) return;
+          const src = img.getAttribute("src")?.trim();
+          if (!src || isStrictHttpUrl(src)) return;
           const cloudPath = resolveRelativeCloudPath(docParentDir, src);
-          if (!cloudPath) return;
+          if (!cloudPath) {
+            img.removeAttribute("src");
+            return;
+          }
           const proxyUrl = await getMediaProxyUrl(cloudPath).catch(() => null);
           if (proxyUrl) img.setAttribute("src", proxyUrl);
         }),
@@ -206,6 +224,7 @@ export function RichWysiwygPane({
           emitUpdate: false,
         });
         lastEmittedRef.current = markdown;
+        hydratedRef.current = true;
       } finally {
         syncingRef.current = false;
       }

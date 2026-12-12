@@ -1,7 +1,9 @@
+import { isTauri } from "@tauri-apps/api/core";
 import MarkdownIt from "markdown-it";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getMediaProxyUrl } from "../../lib/filesClient";
 import {
+  isStrictHttpUrl,
   resolveRelativeCloudPath,
   sanitizeMarkdownHtml,
 } from "../../lib/markdownHelpers";
@@ -48,15 +50,21 @@ export function MarkdownPreviewPane({
         if (imgs.length > 0) {
           await Promise.all(
             imgs.map(async (img) => {
-              const src = img.getAttribute("src");
+              const src = img.getAttribute("src")?.trim();
               if (!src) return;
+              if (isStrictHttpUrl(src)) return;
               const cloudPath = resolveRelativeCloudPath(docParentDir, src);
-              if (!cloudPath) return;
+              if (!cloudPath) {
+                img.removeAttribute("src");
+                return;
+              }
               const proxyUrl = await getMediaProxyUrl(cloudPath).catch(
                 () => null,
               );
               if (proxyUrl) {
                 img.setAttribute("src", proxyUrl);
+              } else if (isTauri()) {
+                img.removeAttribute("src");
               }
             }),
           );

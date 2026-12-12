@@ -185,6 +185,106 @@ impl DocsStore {
         .map_err(sqlite_err)?;
         Ok(())
     }
+
+    /// Reconciles persisted open tabs, active tab, and recent files when a file or folder
+    /// is renamed or moved (e.g. from the Files module while Docs is unmounted).
+    pub fn reconcile_rename(
+        &self,
+        account_scope: &str,
+        from: &CloudPath,
+        to: &CloudPath,
+    ) -> Result<()> {
+        let mut session = self.get_session(account_scope)?;
+        let mut changed = false;
+
+        for tab in &mut session.open_tabs {
+            if let Some(remapped) = remap_cloud_path(tab, from, to) {
+                *tab = remapped;
+                changed = true;
+            }
+        }
+        if let Some(ref mut active) = session.active_tab
+            && let Some(remapped) = remap_cloud_path(active, from, to)
+        {
+            *active = remapped;
+            changed = true;
+        }
+        for recent in &mut session.recent_files {
+            if let Some(remapped) = remap_cloud_path(&recent.path, from, to) {
+                recent.name = remapped.file_name().unwrap_or(&recent.name).to_owned();
+                recent.path = remapped;
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.save_session(account_scope, &session)?;
+        }
+        Ok(())
+    }
+
+    /// Reconciles persisted open tabs, active tab, and recent files when a file or folder
+    /// is deleted elsewhere in the workspace.
+    pub fn reconcile_delete(&self, account_scope: &str, deleted: &CloudPath) -> Result<()> {
+        let mut session = self.get_session(account_scope)?;
+        let orig_tabs = session.open_tabs.len();
+        let orig_recents = session.recent_files.len();
+        let orig_active = session.active_tab.clone();
+
+        session
+            .open_tabs
+            .retain(|p| !matches_cloud_path_or_subtree(p, deleted));
+        session
+            .recent_files
+            .retain(|r| !matches_cloud_path_or_subtree(&r.path, deleted));
+        if session
+            .active_tab
+            .as_ref()
+            .is_some_and(|p| matches_cloud_path_or_subtree(p, deleted))
+        {
+            session.active_tab = session.open_tabs.first().cloned();
+        }
+
+        if session.open_tabs.len() != orig_tabs
+            || session.recent_files.len() != orig_recents
+            || session.active_tab != orig_active
+        {
+            self.save_session(account_scope, &session)?;
+        }
+        Ok(())
+    }
+}
+
+fn matches_cloud_path_or_subtree(path: &CloudPath, target: &CloudPath) -> bool {
+    let p = path.as_str();
+    let t = target.as_str();
+    if p == t {
+        return true;
+    }
+    if t == "/" {
+        return true;
+    }
+    p.strip_prefix(t).is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn remap_cloud_path(path: &CloudPath, from: &CloudPath, to: &CloudPath) -> Option<CloudPath> {
+    let p = path.as_str();
+    let f = from.as_str();
+    let t = to.as_str();
+    if p == f {
+        return Some(to.clone());
+    }
+    let suffix = if f == "/" {
+        p.strip_prefix('/')
+    } else {
+        p.strip_prefix(f).and_then(|rest| rest.strip_prefix('/'))
+    }?;
+    let next = if t == "/" {
+        format!("/{suffix}")
+    } else {
+        format!("{t}/{suffix}")
+    };
+    CloudPath::parse(&next).ok()
 }
 
 fn normalize_session(session: DocsSessionState) -> DocsSessionState {
@@ -488,5 +588,61 @@ mod tests {
             .expect("save in-memory session");
         let loaded = store.get_session(scope).expect("load in-memory session");
         assert_eq!(loaded.open_tabs, vec![path]);
+    }
+
+    #[test]
+    fn docs_store_reconciles_folder_rename_and_delete() {
+        let store = DocsStore::open_in_memory().expect("open store");
+        let scope = "https://cloud.test|alice";
+        let aero_doc = CloudPath::parse("/Docs/Aero/wing.md").unwrap();
+        let sibling_doc = CloudPath::parse("/Docs/AeroNotes/keep.md").unwrap();
+
+        store
+            .save_session(
+                scope,
+                &DocsSessionState {
+                    open_tabs: vec![aero_doc.clone(), sibling_doc.clone()],
+                    active_tab: Some(aero_doc.clone()),
+                    recent_files: vec![
+                        RecentDoc {
+                            path: aero_doc.clone(),
+                            name: "wing.md".into(),
+                            last_opened_at: Utc::now(),
+                        },
+                        RecentDoc {
+                            path: sibling_doc.clone(),
+                            name: "keep.md".into(),
+                            last_opened_at: Utc::now(),
+                        },
+                    ],
+                },
+            )
+            .unwrap();
+
+        store
+            .reconcile_rename(
+                scope,
+                &CloudPath::parse("/Docs/Aero").unwrap(),
+                &CloudPath::parse("/Docs/Aerodynamics").unwrap(),
+            )
+            .unwrap();
+        let renamed_doc = CloudPath::parse("/Docs/Aerodynamics/wing.md").unwrap();
+        let after_rename = store.get_session(scope).unwrap();
+        assert_eq!(
+            after_rename.open_tabs,
+            vec![renamed_doc.clone(), sibling_doc.clone()]
+        );
+        assert_eq!(after_rename.active_tab, Some(renamed_doc.clone()));
+        assert_eq!(after_rename.recent_files[0].path, renamed_doc);
+        assert_eq!(after_rename.recent_files[1].path, sibling_doc);
+
+        store
+            .reconcile_delete(scope, &CloudPath::parse("/Docs/Aerodynamics").unwrap())
+            .unwrap();
+        let after_delete = store.get_session(scope).unwrap();
+        assert_eq!(after_delete.open_tabs, vec![sibling_doc.clone()]);
+        assert_eq!(after_delete.active_tab, Some(sibling_doc.clone()));
+        assert_eq!(after_delete.recent_files.len(), 1);
+        assert_eq!(after_delete.recent_files[0].path, sibling_doc);
     }
 }
