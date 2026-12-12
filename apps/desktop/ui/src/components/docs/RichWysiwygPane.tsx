@@ -62,7 +62,7 @@ function encodeMarkdownPathSegments(rawPath: string): string {
 function formatMarkdownImageDestination(rawSrc: string): string {
   return rawSrc
     .replace(/\r|\n/g, "")
-    .replace(/\s/g, "%20")
+    .replace(/\s/g, (ch) => encodeURIComponent(ch))
     .replace(/\(/g, "%28")
     .replace(/\)/g, "%29")
     .replace(/</g, "%3C")
