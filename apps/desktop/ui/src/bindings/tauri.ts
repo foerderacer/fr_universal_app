@@ -102,6 +102,14 @@ export const commands = {
 	setDocsNotebooks: (folders: string[], options?: InvokeOptions) => __TAURI_INVOKE<WorkspaceOverview_Serialize>("set_docs_notebooks", { folders }, options),
 	getDocsSession: (options?: InvokeOptions) => __TAURI_INVOKE<DocsSessionState_Serialize>("get_docs_session", undefined, options),
 	saveDocsSession: (session: DocsSessionState_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<null>("save_docs_session", { session }, options),
+	setDocsTemplatesFolder: (folderPath: string | null, options?: InvokeOptions) => __TAURI_INVOKE<WorkspaceOverview_Serialize>("set_docs_templates_folder", { folderPath }, options),
+	listDocsTemplates: (options?: InvokeOptions) => __TAURI_INVOKE<DocTemplateItem_Serialize[]>("list_docs_templates", undefined, options),
+	createDocFromTemplate: (targetPath: string, templateContent: string, title: string, options?: InvokeOptions) => __TAURI_INVOKE<CloudPath>("create_doc_from_template", { targetPath, templateContent, title }, options),
+	uploadDocAssetBase64: (docPath: string, fileName: string, dataBase64: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("upload_doc_asset_base64", { docPath, fileName, dataBase64 }, options),
+	listFormulaLibrary: (category: string | null, query: string | null, options?: InvokeOptions) => __TAURI_INVOKE<FormulaEntry[]>("list_formula_library", { category, query }, options),
+	upsertFormulaEntry: (request: UpsertFormulaRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<FormulaEntry>("upsert_formula_entry", { request }, options),
+	deleteFormulaEntry: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("delete_formula_entry", { id }, options),
+	importFormulaLibraryJson: (jsonText: string, options?: InvokeOptions) => __TAURI_INVOKE<ImportFormulasResult>("import_formula_library_json", { jsonText }, options),
 };
 
 /* Types */
@@ -251,6 +259,31 @@ export type CreateTalkRoomRequest_Serialize = {
 	roomType: TalkRoomType,
 	roomName: string | null,
 	invite: string | null,
+};
+
+/**  Built-in or Nextcloud-hosted Markdown document template. */
+export type DocTemplateItem = DocTemplateItem_Serialize | DocTemplateItem_Deserialize;
+
+/**  Built-in or Nextcloud-hosted Markdown document template. */
+export type DocTemplateItem_Deserialize = {
+	id: string,
+	name: string,
+	description: string,
+	category: string,
+	source: string,
+	cloudPath?: CloudPath | null,
+	content: string,
+};
+
+/**  Built-in or Nextcloud-hosted Markdown document template. */
+export type DocTemplateItem_Serialize = {
+	id: string,
+	name: string,
+	description: string,
+	category: string,
+	source: string,
+	cloudPath: CloudPath | null,
+	content: string,
 };
 
 /**  Account-scoped workspace session for the Docs module. */
@@ -438,9 +471,27 @@ export type FinanceEntry_Serialize = {
 	updatedAt: string,
 };
 
+/**  Reusable LaTeX formula stored in the account-scoped Docs Formula Library. */
+export type FormulaEntry = {
+	id: string,
+	name: string,
+	category: string,
+	latex: string,
+	description: string,
+	isBuiltin: boolean,
+	updatedAt: string,
+};
+
 export type ImageDimensions = {
 	width: number,
 	height: number,
+};
+
+/**  Summary returned after merging imported JSON formulas into the Formula Library. */
+export type ImportFormulasResult = {
+	importedCount: number,
+	skippedCount: number,
+	formulas: FormulaEntry[],
 };
 
 /**  Returned on each Login Flow v2 poll tick. */
@@ -1150,6 +1201,27 @@ export type UpsertFinanceEntryRequest_Serialize = {
 	entryDate: string,
 	status: FinanceEntryStatus,
 	cloudFilePath: string | null,
+};
+
+/**  Payload for creating or updating a formula entry in the Docs Formula Library. */
+export type UpsertFormulaRequest = UpsertFormulaRequest_Serialize | UpsertFormulaRequest_Deserialize;
+
+/**  Payload for creating or updating a formula entry in the Docs Formula Library. */
+export type UpsertFormulaRequest_Deserialize = {
+	id?: string | null,
+	name: string,
+	category: string,
+	latex: string,
+	description: string,
+};
+
+/**  Payload for creating or updating a formula entry in the Docs Formula Library. */
+export type UpsertFormulaRequest_Serialize = {
+	id: string | null,
+	name: string,
+	category: string,
+	latex: string,
+	description: string,
 };
 
 /**  Account profile and storage quota fetched from Nextcloud OCS `/ocs/v2.php/cloud/user`. */

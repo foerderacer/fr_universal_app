@@ -48,6 +48,7 @@ interface MarkdownPreviewPaneProps {
   zoomPercent?: number;
   onToggleCheckbox?: (payload: PreviewCheckboxTogglePayload) => void;
   onVisibleLineChange?: (lineNumber: number) => void;
+  onContextMenu?: (event: React.MouseEvent<HTMLDivElement>) => void;
 }
 
 // Module-level SVG cache keyed by `${theme}:${occ}:${source}` so typing elsewhere never flickers diagrams
@@ -71,6 +72,7 @@ export const MarkdownPreviewPane = forwardRef<
     zoomPercent = 100,
     onToggleCheckbox,
     onVisibleLineChange,
+    onContextMenu,
   },
   ref,
 ) {
@@ -358,6 +360,7 @@ export const MarkdownPreviewPane = forwardRef<
     <div
       ref={containerRef}
       onScroll={handleScroll}
+      onContextMenu={onContextMenu}
       className="h-full min-h-0 w-full min-w-0 overflow-y-auto bg-[var(--bg-surface)] px-6 py-5"
       onClick={(e) => {
         const target = e.target as HTMLElement | null;

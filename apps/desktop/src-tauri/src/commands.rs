@@ -12,7 +12,10 @@ use fr_mcp::{
     ExternalMcpServer, ExternalMcpServerView, ExternalMcpTool, McpAuditEntry, McpServerConfig,
     McpServerStatus, McpToolCallOutput, PendingWriteApproval, build_client_config_snippet,
 };
-use fr_mod_docs::{DocsService, DocsSessionState, NotebookNode};
+use fr_mod_docs::{
+    DocTemplateItem, DocsService, DocsSessionState, FormulaEntry, ImportFormulasResult,
+    NotebookNode, UpsertFormulaRequest,
+};
 use fr_mod_files::{FileItemView, FilePreviewPayload, FilesService, MarkdownDocument};
 use fr_mod_finance::{FinanceCurrencySummary, FinanceEntry, UpsertFinanceEntryRequest};
 use fr_nextcloud::{
@@ -3311,6 +3314,188 @@ pub async fn save_docs_session(
         return Ok(());
     };
     tokio::task::spawn_blocking(move || store.save_session(&scope, &session))
+        .await
+        .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
+        .map_err(UserFacingError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn set_docs_templates_folder(
+    state: State<'_, AppState>,
+    folder_path: Option<String>,
+) -> Result<WorkspaceOverview, UserFacingError> {
+    let normalized = match folder_path.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => {
+            let parsed = CloudPath::parse(raw).map_err(UserFacingError::from)?;
+            Some(parsed.as_str().to_owned())
+        }
+        _ => None,
+    };
+
+    {
+        let mut guard = state
+            .config
+            .lock()
+            .map_err(|_| lock_error("Mutex poisoned while saving Docs templates folder"))?;
+        let mut candidate = guard.clone();
+        candidate.docs_templates_folder = normalized;
+        state
+            .config_store
+            .save(&candidate)
+            .map_err(UserFacingError::from)?;
+        *guard = candidate;
+    }
+
+    state.events.publish(AppEvent::ConfigUpdated {
+        timestamp: Utc::now(),
+    });
+    Ok(build_overview(&state))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_docs_templates(
+    state: State<'_, AppState>,
+) -> Result<Vec<DocTemplateItem>, UserFacingError> {
+    let service = require_docs_service(&state)?;
+    let templates_folder = state.current_config().docs_templates_folder;
+    service
+        .list_templates(templates_folder.as_deref())
+        .await
+        .map_err(UserFacingError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn create_doc_from_template(
+    state: State<'_, AppState>,
+    target_path: String,
+    template_content: String,
+    title: String,
+) -> Result<CloudPath, UserFacingError> {
+    let service = require_docs_service(&state)?;
+    let created = service
+        .create_from_template(&target_path, &template_content, &title)
+        .await
+        .map_err(UserFacingError::from)?;
+    state.events.publish(AppEvent::FileCreated {
+        path: created.as_str().to_owned(),
+        timestamp: Utc::now(),
+    });
+    Ok(created)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn upload_doc_asset_base64(
+    state: State<'_, AppState>,
+    doc_path: String,
+    file_name: String,
+    data_base64: String,
+) -> Result<String, UserFacingError> {
+    // 15 MiB binary -> ~20 MiB base64; guard before decoding to prevent OOM
+    const MAX_DOC_ASSET_BASE64_BYTES: usize = 21 * 1024 * 1024;
+    if data_base64.len() > MAX_DOC_ASSET_BASE64_BYTES {
+        return Err(UserFacingError::from(FrError::InvalidInput(
+            "Image asset exceeds the 15 MiB maximum size.".into(),
+        )));
+    }
+    let service = require_docs_service(&state)?;
+    let raw = BASE64.decode(data_base64.as_bytes()).map_err(|err| {
+        UserFacingError::from(FrError::InvalidInput(format!(
+            "Invalid image upload payload: {err}"
+        )))
+    })?;
+    let (uploaded_path, rel_path) = service
+        .upload_doc_asset_with_path(&doc_path, &file_name, Bytes::from(raw))
+        .await
+        .map_err(UserFacingError::from)?;
+    state.events.publish(AppEvent::FileCreated {
+        path: uploaded_path.as_str().to_owned(),
+        timestamp: Utc::now(),
+    });
+    Ok(rel_path)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_formula_library(
+    state: State<'_, AppState>,
+    category: Option<String>,
+    query: Option<String>,
+) -> Result<Vec<FormulaEntry>, UserFacingError> {
+    let scope = state
+        .require_active_account_scope()
+        .map_err(UserFacingError::from)?;
+    let store = state.docs_store.clone().ok_or_else(|| {
+        UserFacingError::from(FrError::Other(
+            "Local Docs formula storage is currently unavailable.".into(),
+        ))
+    })?;
+    tokio::task::spawn_blocking(move || {
+        store.list_formulas(&scope, category.as_deref(), query.as_deref())
+    })
+    .await
+    .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
+    .map_err(UserFacingError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn upsert_formula_entry(
+    state: State<'_, AppState>,
+    request: UpsertFormulaRequest,
+) -> Result<FormulaEntry, UserFacingError> {
+    let scope = state
+        .require_active_account_scope()
+        .map_err(UserFacingError::from)?;
+    let store = state.docs_store.clone().ok_or_else(|| {
+        UserFacingError::from(FrError::Other(
+            "Local Docs formula storage is currently unavailable.".into(),
+        ))
+    })?;
+    tokio::task::spawn_blocking(move || store.upsert_formula(&scope, request))
+        .await
+        .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
+        .map_err(UserFacingError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_formula_entry(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<bool, UserFacingError> {
+    let scope = state
+        .require_active_account_scope()
+        .map_err(UserFacingError::from)?;
+    let store = state.docs_store.clone().ok_or_else(|| {
+        UserFacingError::from(FrError::Other(
+            "Local Docs formula storage is currently unavailable.".into(),
+        ))
+    })?;
+    tokio::task::spawn_blocking(move || store.delete_formula(&scope, &id))
+        .await
+        .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
+        .map_err(UserFacingError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn import_formula_library_json(
+    state: State<'_, AppState>,
+    json_text: String,
+) -> Result<ImportFormulasResult, UserFacingError> {
+    let scope = state
+        .require_active_account_scope()
+        .map_err(UserFacingError::from)?;
+    let store = state.docs_store.clone().ok_or_else(|| {
+        UserFacingError::from(FrError::Other(
+            "Local Docs formula storage is currently unavailable.".into(),
+        ))
+    })?;
+    tokio::task::spawn_blocking(move || store.import_formulas_json(&scope, &json_text))
         .await
         .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
         .map_err(UserFacingError::from)

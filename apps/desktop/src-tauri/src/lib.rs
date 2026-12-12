@@ -106,6 +106,14 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::set_docs_notebooks,
         commands::get_docs_session,
         commands::save_docs_session,
+        commands::set_docs_templates_folder,
+        commands::list_docs_templates,
+        commands::create_doc_from_template,
+        commands::upload_doc_asset_base64,
+        commands::list_formula_library,
+        commands::upsert_formula_entry,
+        commands::delete_formula_entry,
+        commands::import_formula_library_json,
     ])
 }
 
