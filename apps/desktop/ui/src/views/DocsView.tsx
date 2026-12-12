@@ -42,6 +42,7 @@ import { DocsOutlineInspector } from "../components/docs/DocsOutlineInspector";
 import {
   MarkdownPreviewPane,
   type MarkdownPreviewPaneHandle,
+  type PreviewCheckboxTogglePayload,
 } from "../components/docs/MarkdownPreviewPane";
 import { NotebooksSidebar } from "../components/docs/NotebooksSidebar";
 import { RichWysiwygPane } from "../components/docs/RichWysiwygPane";
@@ -72,7 +73,7 @@ import {
   computeDocStats,
   extractFootnotes,
   extractHeadings,
-  toggleCheckboxAtLine,
+  toggleCheckboxAtOffset,
   type OutlineMode,
 } from "../lib/markdownPipeline";
 import { MOD_KEY } from "../lib/platform";
@@ -265,7 +266,6 @@ export function DocsView({
     col: 1,
   });
   const [splitRatio, setSplitRatio] = useState<number>(() => readSplitRatio());
-  const [isSplitting, setIsSplitting] = useState(false);
   const [syncScroll, setSyncScroll] = useState<boolean>(() => readSyncScroll());
   const [wordWrap, setWordWrap] = useState(true);
   const [showLineNumbers, setShowLineNumbers] = useState(true);
@@ -1031,31 +1031,26 @@ export function DocsView({
     [tabs, openDocument],
   );
 
-  // Draggable split pane divider mouse listeners
-  useEffect(() => {
-    if (!isSplitting) return;
-    const onMove = (e: MouseEvent) => {
-      const box = splitContainerRef.current?.getBoundingClientRect();
-      if (!box || box.width <= 0) return;
-      const pct = ((e.clientX - box.left) / box.width) * 100;
-      const clamped = Math.max(20, Math.min(80, pct));
-      setSplitRatio(clamped);
-    };
-    const onUp = () => {
-      setIsSplitting(false);
-      document.body.style.cursor = "";
-      document.body.style.userSelect = "";
+  const splitPointerIdRef = useRef<number | null>(null);
+
+  const finishSplitDrag = useCallback((persist: boolean) => {
+    if (splitPointerIdRef.current === null) return;
+    splitPointerIdRef.current = null;
+    document.body.style.cursor = "";
+    document.body.style.userSelect = "";
+    if (persist) {
       writeSplitRatio(splitRatioRef.current);
-    };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    }
+  }, []);
+
+  // Ensure cursor/userSelect are always cleaned up on unmount even if drag is active
+  useEffect(() => {
     return () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      splitPointerIdRef.current = null;
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
     };
-  }, [isSplitting]);
+  }, []);
 
   const activeStats = useMemo(
     () =>
@@ -1338,12 +1333,17 @@ export function DocsView({
   );
 
   const handleTogglePreviewCheckbox = useCallback(
-    (oneBasedLine: number) => {
-      const current = tabsRef.current.find(
-        (t) => t.path === activePathRef.current,
-      );
+    ({
+      docPath,
+      expectedMarkdown,
+      markerOffset,
+    }: PreviewCheckboxTogglePayload) => {
+      if (activePathRef.current !== docPath) return;
+      const current = tabsRef.current.find((t) => t.path === docPath);
       if (!current || !current.loaded || current.loading) return;
-      const updated = toggleCheckboxAtLine(current.content, oneBasedLine);
+      // Reject stale clicks if the buffer changed after the preview rendered
+      if (current.content !== expectedMarkdown) return;
+      const updated = toggleCheckboxAtOffset(current.content, markerOffset);
       if (updated !== current.content) {
         handleEditorContentChange(current.path, updated);
       }
@@ -1851,10 +1851,42 @@ export function DocsView({
                             writeSplitRatio(80);
                           }
                         }}
-                        onMouseDown={() => {
-                          setIsSplitting(true);
+                        onPointerDown={(e) => {
+                          if (e.button !== 0) return;
+                          e.preventDefault();
+                          splitPointerIdRef.current = e.pointerId;
+                          try {
+                            e.currentTarget.setPointerCapture(e.pointerId);
+                          } catch {
+                            // Ignore environments without pointer capture support
+                          }
                           document.body.style.cursor = "col-resize";
                           document.body.style.userSelect = "none";
+                        }}
+                        onPointerMove={(e) => {
+                          if (splitPointerIdRef.current !== e.pointerId) return;
+                          const box =
+                            splitContainerRef.current?.getBoundingClientRect();
+                          if (!box || box.width <= 0) return;
+                          const pct = ((e.clientX - box.left) / box.width) * 100;
+                          const clamped = Math.max(20, Math.min(80, pct));
+                          setSplitRatio(clamped);
+                        }}
+                        onPointerUp={(e) => {
+                          if (splitPointerIdRef.current !== e.pointerId) return;
+                          try {
+                            e.currentTarget.releasePointerCapture(e.pointerId);
+                          } catch {
+                            // Ignore
+                          }
+                          finishSplitDrag(true);
+                        }}
+                        onPointerCancel={(e) => {
+                          if (splitPointerIdRef.current !== e.pointerId) return;
+                          finishSplitDrag(false);
+                        }}
+                        onLostPointerCapture={() => {
+                          finishSplitDrag(true);
                         }}
                         className="group/sep relative z-10 flex w-1.5 shrink-0 cursor-col-resize items-center justify-center border-x border-[var(--border-hairline)] bg-[var(--bg-sidebar)] transition-colors hover:bg-[var(--border-strong)]/25 focus-visible:bg-[var(--border-strong)]/25"
                       >

@@ -47,6 +47,7 @@ export interface TaskCheckboxSpec {
   id: string;
   checked: boolean;
   line: number;
+  markerOffset: number;
 }
 
 export interface RenderPipelineResult {
@@ -123,7 +124,6 @@ const PREVIEW_ALLOWED_ATTR = [
   "align",
   "class",
   "colspan",
-  "data-source-line",
   "height",
   "href",
   "id",
@@ -135,6 +135,253 @@ const PREVIEW_ALLOWED_ATTR = [
   "title",
   "width",
 ];
+
+const ALLOWED_FOOTNOTE_CLASSES = new Set([
+  "footnotes",
+  "footnotes-sep",
+  "footnotes-list",
+  "footnote-item",
+  "footnote-ref",
+  "footnote-backref",
+]);
+
+const LOCAL_FRAGMENT_REF_RE = /^#[A-Za-z_][A-Za-z0-9_.:-]*$/;
+const SAFE_CSS_LOCAL_URL_RE = /^url\(\s*['"]?#[A-Za-z_][A-Za-z0-9_.:-]*['"]?\s*\)$/i;
+
+function isLoopbackUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === "localhost" ||
+      host === "0.0.0.0" ||
+      host === "::1" ||
+      host === "[::1]" ||
+      host.startsWith("127.")
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validates Mermaid diagram source BEFORE passing it to `mermaid.render()` so
+ * Mermaid's internal image/icon loaders or config directives cannot make
+ * loopback/external requests or inject unscoped CSS.
+ * Returns a user-friendly error message when blocked, or `null` when safe.
+ */
+export function validateMermaidSource(source: string): string | null {
+  if (/^\s*---(?:\r?\n|$)/.test(source)) {
+    return "Mermaid frontmatter configuration is disabled for security.";
+  }
+  if (/%%[\t ]*\{/.test(source)) {
+    return "Mermaid directives are disabled for security.";
+  }
+  if (
+    /@\{[\s\S]*?(?:^|[\s,{])["']?(?:img|icon)["']?\s*:/im.test(source) ||
+    /\bshape\s*:\s*["']?image["']?/i.test(source)
+  ) {
+    return "External images and icons in Mermaid diagrams are disabled for security.";
+  }
+  if (/<(?:img|image|iframe|script|object|embed|foreignobject|style)\b/i.test(source)) {
+    return "Embedded HTML media or style tags in Mermaid diagrams are disabled for security.";
+  }
+  if (/\burl\s*\(|@import\b/i.test(source)) {
+    return "External CSS URLs in Mermaid diagrams are disabled for security.";
+  }
+  // Reject unsafe click link destinations (quoted or unquoted)
+  const clickMatches = source.matchAll(
+    /^\s*click\s+\S+\s+(?:href\s+)?(?:"([^"]+)"|'([^']+)'|(\S+))/gim,
+  );
+  for (const m of clickMatches) {
+    const dest = (m[1] ?? m[2] ?? m[3] ?? "").trim();
+    if (!dest || dest.toLowerCase() === "call") continue;
+    if (!isStrictHttpUrl(dest) || isLoopbackUrl(dest)) {
+      return "Unsafe click link URL in Mermaid diagram.";
+    }
+  }
+  return null;
+}
+
+function hasUnsafeCssUrl(value: string): boolean {
+  const matches = value.matchAll(/url\s*\([^)]*\)/gi);
+  for (const m of matches) {
+    if (!SAFE_CSS_LOCAL_URL_RE.test(m[0])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function sanitizeSvgCssDeclarations(rawDeclarations: string): string {
+  const safeParts: string[] = [];
+  for (const part of rawDeclarations.split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const colonIdx = trimmed.indexOf(":");
+    if (colonIdx <= 0) continue;
+    const prop = trimmed.slice(0, colonIdx).trim().toLowerCase();
+    const val = trimmed.slice(colonIdx + 1).trim();
+    if (!prop || !val) continue;
+    if (
+      prop === "position" ||
+      prop === "z-index" ||
+      prop === "behavior" ||
+      prop === "-moz-binding" ||
+      prop === "content" ||
+      prop === "background-image" ||
+      prop === "list-style-image"
+    ) {
+      continue;
+    }
+    if (
+      prop.includes("\\") ||
+      val.includes("\\") ||
+      /@import\b|expression\s*\(/i.test(val) ||
+      hasUnsafeCssUrl(val)
+    ) {
+      continue;
+    }
+    safeParts.push(`${prop}:${val}`);
+  }
+  return safeParts.join(";");
+}
+
+function sanitizeScopedSvgStylesheet(css: string, svgId: string): string {
+  if (!svgId || !/^[A-Za-z_][A-Za-z0-9_-]*$/.test(svgId)) {
+    return "";
+  }
+  const stripped = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  const scopePrefix = `#${svgId}`;
+  const safeRules: string[] = [];
+  const ruleRe = /([^{}@]+)\{([^{}]*)\}/g;
+  let match: RegExpExecArray | null;
+  while ((match = ruleRe.exec(stripped)) !== null) {
+    const rawSelectors = (match[1] ?? "").trim();
+    const rawBody = (match[2] ?? "").trim();
+    if (!rawSelectors || !rawBody) continue;
+    const scopedSelectors = rawSelectors
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => {
+        if (!s.startsWith(scopePrefix)) return false;
+        const nextCh = s.charAt(scopePrefix.length);
+        return (
+          nextCh === "" ||
+          nextCh === " " ||
+          nextCh === "\t" ||
+          nextCh === "\n" ||
+          nextCh === "." ||
+          nextCh === ":" ||
+          nextCh === "[" ||
+          nextCh === ">" ||
+          nextCh === "+" ||
+          nextCh === "~"
+        );
+      });
+    if (scopedSelectors.length === 0) continue;
+    const cleanBody = sanitizeSvgCssDeclarations(rawBody);
+    if (!cleanBody) continue;
+    safeRules.push(`${scopedSelectors.join(",")}{${cleanBody}}`);
+  }
+  return safeRules.join("\n");
+}
+
+/**
+ * Strictly sanitizes Mermaid-generated SVG output: removes image/foreignObject/script
+ * elements, enforces URL policy on `href` and presentation `url(...)` attributes,
+ * and scopes all CSS rules strictly to the diagram's own root `#id`.
+ */
+export function sanitizeMermaidSvg(rawSvg: string, expectedRootId?: string): string {
+  const clean = DOMPurify.sanitize(rawSvg, {
+    USE_PROFILES: { svg: true, svgFilters: true },
+    FORBID_TAGS: [
+      "script",
+      "foreignObject",
+      "iframe",
+      "object",
+      "embed",
+      "image",
+      "img",
+      "feImage",
+      "use",
+      "animate",
+      "set",
+    ],
+    FORBID_ATTR: ["xlink:href", "srcset", "ping", "formaction"],
+    ALLOW_UNKNOWN_PROTOCOLS: false,
+  });
+
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(clean, "text/html");
+  const svg = doc.querySelector("svg");
+  if (!svg) return "";
+
+  const svgId = expectedRootId || svg.getAttribute("id") || "";
+  if (svgId) {
+    svg.setAttribute("id", svgId);
+  }
+
+  for (const styleEl of Array.from(svg.querySelectorAll("style"))) {
+    const safeCss = sanitizeScopedSvgStylesheet(styleEl.textContent ?? "", svgId);
+    if (safeCss) {
+      styleEl.textContent = safeCss;
+    } else {
+      styleEl.remove();
+    }
+  }
+
+  const urlBearingAttrs = [
+    "fill",
+    "stroke",
+    "filter",
+    "clip-path",
+    "mask",
+    "marker-start",
+    "marker-mid",
+    "marker-end",
+  ];
+
+  for (const el of Array.from(svg.querySelectorAll("*"))) {
+    el.removeAttribute("xlink:href");
+
+    if (el.hasAttribute("href")) {
+      const href = (el.getAttribute("href") ?? "").trim();
+      if (el.tagName.toLowerCase() === "a") {
+        if (
+          LOCAL_FRAGMENT_REF_RE.test(href) ||
+          (isStrictHttpUrl(href) && !isLoopbackUrl(href))
+        ) {
+          if (isStrictHttpUrl(href)) {
+            el.setAttribute("rel", "noopener noreferrer");
+          }
+        } else {
+          el.removeAttribute("href");
+        }
+      } else if (!LOCAL_FRAGMENT_REF_RE.test(href)) {
+        el.removeAttribute("href");
+      }
+    }
+
+    if (el.hasAttribute("style")) {
+      const cleanStyle = sanitizeSvgCssDeclarations(el.getAttribute("style") ?? "");
+      if (cleanStyle) {
+        el.setAttribute("style", cleanStyle);
+      } else {
+        el.removeAttribute("style");
+      }
+    }
+
+    for (const attr of urlBearingAttrs) {
+      const val = el.getAttribute(attr);
+      if (val && hasUnsafeCssUrl(val)) {
+        el.removeAttribute(attr);
+      }
+    }
+  }
+
+  return svg.outerHTML;
+}
 
 function escapeHtml(text: string): string {
   return text
@@ -157,53 +404,112 @@ export function slugifyHeading(text: string): string {
   return base || "section";
 }
 
-function makeUniqueSlug(rawText: string, counts: Map<string, number>): string {
+function allocateUniqueSlug(rawText: string, usedIds: Set<string>): string {
   const base = slugifyHeading(rawText);
-  const seen = counts.get(base) ?? 0;
-  counts.set(base, seen + 1);
-  return seen === 0 ? base : `${base}-${seen}`;
+  let candidate = base;
+  let suffix = 1;
+  while (usedIds.has(candidate)) {
+    candidate = `${base}-${suffix}`;
+    suffix += 1;
+  }
+  usedIds.add(candidate);
+  return candidate;
+}
+
+function createConfiguredMarkdownIt(): MarkdownItInstance {
+  const md = new MarkdownIt({
+    html: true,
+    linkify: true,
+    typographer: false,
+    breaks: false,
+  });
+  md.use(markdownItFootnote);
+  md.inline.ruler.before("escape", "math_inline", mathInlineRule);
+  md.block.ruler.before("fence", "math_block", mathBlockRule, {
+    alt: ["paragraph", "reference", "blockquote", "list"],
+  });
+  return md;
+}
+
+function reserveFootnoteIds(
+  tokens: ReturnType<MarkdownItInstance["parse"]>,
+  usedIds: Set<string>,
+): void {
+  for (const tok of tokens) {
+    if (tok.type === "footnote_open") {
+      const idNum =
+        typeof tok.meta?.id === "number" ? tok.meta.id + 1 : null;
+      if (idNum !== null) {
+        usedIds.add(`fn${idNum}`);
+      }
+    }
+    if (tok.children) {
+      for (const child of tok.children) {
+        if (child.type === "footnote_ref") {
+          const idNum =
+            typeof child.meta?.id === "number" ? child.meta.id + 1 : null;
+          if (idNum !== null) {
+            usedIds.add(`fn${idNum}`);
+            const subId =
+              typeof child.meta?.subId === "number" && child.meta.subId > 0
+                ? `:${child.meta.subId}`
+                : "";
+            usedIds.add(`fnref${idNum}${subId}`);
+          }
+        }
+      }
+    }
+  }
+}
+
+function extractInlineHeadingText(
+  inlineTok: ReturnType<MarkdownItInstance["parse"]>[number] | undefined,
+): string {
+  if (!inlineTok) return "";
+  if (!inlineTok.children || inlineTok.children.length === 0) {
+    return inlineTok.content.trim();
+  }
+  let text = "";
+  for (const child of inlineTok.children) {
+    if (
+      child.type === "text" ||
+      child.type === "code_inline" ||
+      child.type === "math_inline"
+    ) {
+      text += child.content;
+    } else if (child.type === "softbreak" || child.type === "hardbreak") {
+      text += " ";
+    } else if (child.type === "image") {
+      text += child.content;
+    }
+  }
+  return text.trim() || inlineTok.content.trim();
 }
 
 /**
- * Extracts Markdown headings (skipping fenced code blocks) with 1-based line numbers
- * and deduplicated slugs matching the rendered preview IDs.
+ * Extracts Markdown headings using the exact same `markdown-it` parser and
+ * collision-free ID allocator as `renderMarkdownPipeline`, so Setext headings,
+ * blockquoted headings, raw HTML blocks, and footnote IDs always match 1:1.
  */
 export function extractHeadings(markdown: string): HeadingItem[] {
-  const lines = markdown.split(/\r?\n/);
+  const md = createConfiguredMarkdownIt();
+  const tokens = md.parse(markdown, {});
+  const usedIds = new Set<string>();
+  reserveFootnoteIds(tokens, usedIds);
+
   const headings: HeadingItem[] = [];
-  const slugCounts = new Map<string, number>();
-  let fenceChar: string | null = null;
-  let fenceLen = 0;
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i] ?? "";
-    const fenceMatch = line.match(/^\s{0,3}(`{3,}|~{3,})/);
-    if (fenceMatch) {
-      const marker = fenceMatch[1] ?? "";
-      if (!fenceChar) {
-        fenceChar = marker[0] ?? "`";
-        fenceLen = marker.length;
-      } else if (marker[0] === fenceChar && marker.length >= fenceLen) {
-        fenceChar = null;
-        fenceLen = 0;
-      }
-      continue;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token?.type !== "heading_open") continue;
+    const inlineTok = tokens[i + 1];
+    const headingText = extractInlineHeadingText(inlineTok);
+    const level = Number.parseInt(token.tag.slice(1), 10) || 1;
+    const line = token.map ? token.map[0] + 1 : 1;
+    const slug = allocateUniqueSlug(headingText, usedIds);
+    if (headingText) {
+      headings.push({ level, text: headingText, slug, line });
     }
-    if (fenceChar) continue;
-
-    const headingMatch = line.match(/^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/);
-    if (!headingMatch) continue;
-    const hashes = headingMatch[1] ?? "#";
-    const text = (headingMatch[2] ?? "").trim();
-    if (!text) continue;
-    headings.push({
-      level: hashes.length,
-      text,
-      slug: makeUniqueSlug(text, slugCounts),
-      line: i + 1,
-    });
   }
-
   return headings;
 }
 
@@ -255,6 +561,78 @@ export function computeDocStats(markdown: string): DocStats {
   return { lines, words, chars, readingMinutes };
 }
 
+const TASK_LINE_PREFIX_RE =
+  /^((?:\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+)*\s*(?:>\s*)*)\[([ xX])\](?=\s|$)/;
+
+function computeLineStarts(markdown: string): number[] {
+  const starts: number[] = [0];
+  for (let i = 0; i < markdown.length; i += 1) {
+    if (markdown.charCodeAt(i) === 0x0a /* \n */) {
+      starts.push(i + 1);
+    }
+  }
+  return starts;
+}
+
+function findTaskMarkerOffsetOnLine(
+  markdown: string,
+  lineStarts: number[],
+  zeroBasedLine: number,
+): number | null {
+  if (zeroBasedLine < 0 || zeroBasedLine >= lineStarts.length) return null;
+  const lineStart = lineStarts[zeroBasedLine] ?? 0;
+  const nextLineStart =
+    zeroBasedLine + 1 < lineStarts.length
+      ? (lineStarts[zeroBasedLine + 1] ?? markdown.length)
+      : markdown.length;
+  let lineEnd = nextLineStart;
+  if (lineEnd > lineStart && markdown.charCodeAt(lineEnd - 1) === 0x0a) {
+    lineEnd -= 1;
+  }
+  if (lineEnd > lineStart && markdown.charCodeAt(lineEnd - 1) === 0x0d) {
+    lineEnd -= 1;
+  }
+  const lineText = markdown.slice(lineStart, lineEnd);
+  const match = lineText.match(TASK_LINE_PREFIX_RE);
+  if (!match) return null;
+  const prefix = match[1] ?? "";
+  const stateOffset = lineStart + prefix.length + 1;
+  if (
+    markdown.charAt(stateOffset - 1) !== "[" ||
+    markdown.charAt(stateOffset + 1) !== "]"
+  ) {
+    return null;
+  }
+  return stateOffset;
+}
+
+/**
+ * Toggles a Markdown task checkbox state character at the exact UTF-16 offset
+ * of the character inside `[ ]` / `[x]` / `[X]`. Preserves all surrounding text
+ * and line endings.
+ */
+export function toggleCheckboxAtOffset(
+  markdown: string,
+  markerOffset: number,
+): string {
+  if (
+    markerOffset < 1 ||
+    markerOffset >= markdown.length - 1 ||
+    markdown.charAt(markerOffset - 1) !== "[" ||
+    markdown.charAt(markerOffset + 1) !== "]"
+  ) {
+    return markdown;
+  }
+  const ch = markdown.charAt(markerOffset);
+  if (ch !== " " && ch !== "x" && ch !== "X") return markdown;
+  const replacement = ch === " " ? "x" : " ";
+  return (
+    markdown.slice(0, markerOffset) +
+    replacement +
+    markdown.slice(markerOffset + 1)
+  );
+}
+
 /**
  * Toggles a Markdown task checkbox (`[ ]` <-> `[x]`) on the given 1-based line number
  * without modifying any surrounding lines or altering line endings.
@@ -264,20 +642,14 @@ export function toggleCheckboxAtLine(
   oneBasedLine: number,
 ): string {
   if (oneBasedLine < 1) return markdown;
-  const lineParts = markdown.split(/(\r?\n)/);
-  const targetIdx = (oneBasedLine - 1) * 2;
-  if (targetIdx < 0 || targetIdx >= lineParts.length) return markdown;
-
-  const line = lineParts[targetIdx] ?? "";
-  const updated = line.replace(
-    /^(\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+\[)([ xX])(\])/,
-    (_m, pre: string, state: string, post: string) =>
-      `${pre}${state === " " ? "x" : " "}${post}`,
+  const lineStarts = computeLineStarts(markdown);
+  const offset = findTaskMarkerOffsetOnLine(
+    markdown,
+    lineStarts,
+    oneBasedLine - 1,
   );
-  if (updated === line) return markdown;
-
-  lineParts[targetIdx] = updated;
-  return lineParts.join("");
+  if (offset === null) return markdown;
+  return toggleCheckboxAtOffset(markdown, offset);
 }
 
 // ---------------------------------------------------------------------------
@@ -432,24 +804,18 @@ export function renderMarkdownPipeline(markdown: string): RenderPipelineResult {
   const codeBlocks: CodeBlockSpec[] = [];
   const taskCheckboxes: TaskCheckboxSpec[] = [];
   const headings: HeadingItem[] = [];
-  const slugCounts = new Map<string, number>();
+  const usedIds = new Set<string>();
+  const lineStarts = computeLineStarts(markdown);
+  const noncedLineAttr = `data-fr-line-${nonce}`;
+  const noncedHeadingIdAttr = `data-fr-hid-${nonce}`;
 
-  const md = new MarkdownIt({
-    html: true,
-    linkify: true,
-    typographer: false,
-    breaks: false,
-  });
+  const md = createConfiguredMarkdownIt();
 
-  md.use(markdownItFootnote);
-  md.inline.ruler.before("escape", "math_inline", mathInlineRule);
-  md.block.ruler.before("fence", "math_block", mathBlockRule, {
-    alt: ["paragraph", "reference", "blockquote", "list"],
-  });
-
-  // Annotate block tokens with 1-based data-source-line and detect task list checkboxes
-  md.core.ruler.after("inline", "fr_source_lines_and_tasks", (state) => {
+  // Annotate block tokens with nonced source lines, headings, and exact-offset task checkboxes
+  md.core.ruler.after("footnote_tail", "fr_source_lines_and_tasks", (state) => {
     const tokens = state.tokens;
+    reserveFootnoteIds(tokens, usedIds);
+
     for (let i = 0; i < tokens.length; i += 1) {
       const token = tokens[i];
       if (!token) continue;
@@ -463,17 +829,17 @@ export function renderMarkdownPipeline(markdown: string): RenderPipelineResult {
           token.type === "code_block" ||
           token.type === "math_block")
       ) {
-        token.attrSet("data-source-line", String(token.map[0] + 1));
+        token.attrSet(noncedLineAttr, String(token.map[0] + 1));
       }
 
-      // Heading slug & TOC capture
+      // Heading slug & TOC capture (shares collision-free usedIds with footnotes)
       if (token.type === "heading_open") {
         const inlineTok = tokens[i + 1];
-        const headingText = inlineTok?.content?.trim() ?? "";
+        const headingText = extractInlineHeadingText(inlineTok);
         const level = Number.parseInt(token.tag.slice(1), 10) || 1;
         const line = token.map ? token.map[0] + 1 : 1;
-        const slug = makeUniqueSlug(headingText, slugCounts);
-        token.attrSet("id", slug);
+        const slug = allocateUniqueSlug(headingText, usedIds);
+        token.attrSet(noncedHeadingIdAttr, slug);
         if (headingText) {
           headings.push({ level, text: headingText, slug, line });
         }
@@ -481,7 +847,6 @@ export function renderMarkdownPipeline(markdown: string): RenderPipelineResult {
 
       // Clickable task checkboxes inside list items (`[ ] ` / `[x] `)
       if (token.type === "list_item_open") {
-        // Find the first inline token inside this list item's first paragraph
         const pOpen = tokens[i + 1];
         const inlineTok = tokens[i + 2];
         if (
@@ -492,18 +857,25 @@ export function renderMarkdownPipeline(markdown: string): RenderPipelineResult {
         ) {
           const firstChild = inlineTok.children[0];
           if (firstChild?.type === "text") {
-            const m = firstChild.content.match(/^\[([ xX])\]\s+/);
+            const m = firstChild.content.match(/^\[([ xX])\](?:\s+|$)/);
             if (m) {
-              const checked = m[1] !== " ";
-              const line = token.map ? token.map[0] + 1 : 1;
-              const id = `fr-task-${nonce}-${taskCheckboxes.length}`;
-              taskCheckboxes.push({ id, checked, line });
-              firstChild.content = firstChild.content.slice(m[0].length);
-              token.attrJoin("class", "fr-task-item");
+              const pStartLine = pOpen.map?.[0] ?? token.map?.[0] ?? 0;
+              const markerOffset = findTaskMarkerOffsetOnLine(
+                markdown,
+                lineStarts,
+                pStartLine,
+              );
+              if (markerOffset !== null) {
+                const checked = m[1] !== " ";
+                const line = pStartLine + 1;
+                const id = `fr-task-${nonce}-${taskCheckboxes.length}`;
+                taskCheckboxes.push({ id, checked, line, markerOffset });
+                firstChild.content = firstChild.content.slice(m[0].length);
 
-              const placeholderTok = new state.Token("html_inline", "", 0);
-              placeholderTok.content = `<span id="${id}"></span>`;
-              inlineTok.children.unshift(placeholderTok);
+                const placeholderTok = new state.Token("html_inline", "", 0);
+                placeholderTok.content = `<span id="${id}"></span>`;
+                inlineTok.children.unshift(placeholderTok);
+              }
             }
           }
         }
@@ -524,7 +896,7 @@ export function renderMarkdownPipeline(markdown: string): RenderPipelineResult {
     const line = tok?.map ? tok.map[0] + 1 : 1;
     const id = `fr-katex-${nonce}-${katexSlots.size}`;
     katexSlots.set(id, renderKatexSafe(expr, true, line));
-    return `<div id="${id}" data-source-line="${line}"></div>`;
+    return `<div id="${id}" ${noncedLineAttr}="${line}"></div>`;
   };
 
   md.renderer.rules.fence = (tokens, idx) => {
@@ -537,7 +909,7 @@ export function renderMarkdownPipeline(markdown: string): RenderPipelineResult {
     if (lang === "mermaid") {
       const id = `fr-mermaid-${nonce}-${mermaidBlocks.length}`;
       mermaidBlocks.push({ id, source: code.trim(), line });
-      return `<div id="${id}" class="fr-mermaid-block" data-source-line="${line}"></div>`;
+      return `<div id="${id}" ${noncedLineAttr}="${line}"></div>`;
     }
 
     let highlightedHtml: string;
@@ -562,7 +934,7 @@ export function renderMarkdownPipeline(markdown: string): RenderPipelineResult {
       highlightedHtml,
       line,
     });
-    return `<div id="${id}" data-source-line="${line}"></div>`;
+    return `<div id="${id}" ${noncedLineAttr}="${line}"></div>`;
   };
 
   const rawHtml = md.render(markdown);
@@ -570,7 +942,7 @@ export function renderMarkdownPipeline(markdown: string): RenderPipelineResult {
   // Strict DOMPurify pass on ALL untrusted Markdown & raw HTML
   const cleanHtml = DOMPurify.sanitize(rawHtml, {
     ALLOWED_TAGS: PREVIEW_ALLOWED_TAGS,
-    ALLOWED_ATTR: PREVIEW_ALLOWED_ATTR,
+    ALLOWED_ATTR: [...PREVIEW_ALLOWED_ATTR, noncedLineAttr, noncedHeadingIdAttr],
     FORBID_TAGS: [
       "script",
       "style",
@@ -586,7 +958,14 @@ export function renderMarkdownPipeline(markdown: string): RenderPipelineResult {
       "link",
       "base",
     ],
-    FORBID_ATTR: ["style", "srcset", "ping", "formaction", "xlink:href"],
+    FORBID_ATTR: [
+      "style",
+      "srcset",
+      "ping",
+      "formaction",
+      "xlink:href",
+      "data-source-line",
+    ],
     ALLOW_DATA_ATTR: false,
     ALLOW_UNKNOWN_PROTOCOLS: false,
   });
@@ -594,11 +973,60 @@ export function renderMarkdownPipeline(markdown: string): RenderPipelineResult {
   const parser = new DOMParser();
   const parsed = parser.parseFromString(cleanHtml, "text/html");
 
-  // Enforce strict URL allowlist and numeric data-source-line on all untrusted elements
-  for (const el of Array.from(parsed.querySelectorAll("[data-source-line]"))) {
-    const val = el.getAttribute("data-source-line") ?? "";
-    if (!/^\d+$/.test(val)) {
-      el.removeAttribute("data-source-line");
+  // 1. Strip untrusted CSS classes (blocks Tailwind/app utility injection from raw HTML)
+  for (const el of Array.from(parsed.querySelectorAll("[class]"))) {
+    const safeClasses = (el.getAttribute("class") ?? "")
+      .split(/\s+/)
+      .filter((cls) => ALLOWED_FOOTNOTE_CLASSES.has(cls));
+    if (safeClasses.length > 0) {
+      el.setAttribute("class", safeClasses.join(" "));
+    } else {
+      el.removeAttribute("class");
+    }
+  }
+
+  // 2. Prevent raw HTML from forging heading/footnote/slot IDs
+  const slotIdPrefix = `fr-`;
+  const reservedFootnoteIdRe = /^fn(?:ref)?\d+(?::\d+)?$/;
+  for (const el of Array.from(parsed.querySelectorAll("[id]"))) {
+    const id = el.getAttribute("id") ?? "";
+    const isOwnSlot =
+      id.startsWith(`${slotIdPrefix}katex-${nonce}-`) ||
+      id.startsWith(`${slotIdPrefix}code-${nonce}-`) ||
+      id.startsWith(`${slotIdPrefix}mermaid-${nonce}-`) ||
+      id.startsWith(`${slotIdPrefix}task-${nonce}-`);
+    if (isOwnSlot) continue;
+    const isLegitFootnote =
+      reservedFootnoteIdRe.test(id) &&
+      (el.classList.contains("footnote-item") ||
+        el.closest(".footnote-ref") !== null);
+    if (isLegitFootnote) continue;
+    // Strip any raw HTML id that collides with headings/footnotes or internal prefixes
+    if (
+      usedIds.has(id) ||
+      id.startsWith(slotIdPrefix) ||
+      reservedFootnoteIdRe.test(id)
+    ) {
+      el.removeAttribute("id");
+    }
+  }
+
+  // 3. Transfer parser-generated heading IDs and source-line markers from nonced attrs
+  for (const el of Array.from(
+    parsed.querySelectorAll(`[${noncedHeadingIdAttr}]`),
+  )) {
+    const slug = el.getAttribute(noncedHeadingIdAttr) ?? "";
+    el.removeAttribute(noncedHeadingIdAttr);
+    if (slug) {
+      el.setAttribute("id", slug);
+    }
+  }
+
+  for (const el of Array.from(parsed.querySelectorAll(`[${noncedLineAttr}]`))) {
+    const val = el.getAttribute(noncedLineAttr) ?? "";
+    el.removeAttribute(noncedLineAttr);
+    if (/^\d+$/.test(val)) {
+      el.setAttribute("data-source-line", val);
     }
   }
 
@@ -619,6 +1047,12 @@ export function renderMarkdownPipeline(markdown: string): RenderPipelineResult {
   }
 
   // Hydrate trusted nonced placeholders AFTER untrusted Markdown is sanitized
+  for (const block of mermaidBlocks) {
+    const slot = parsed.getElementById(block.id);
+    if (!slot) continue;
+    slot.className = "fr-mermaid-block";
+  }
+
   for (const [id, katexHtml] of katexSlots.entries()) {
     const slot = parsed.getElementById(id);
     if (!slot) continue;
@@ -666,10 +1100,13 @@ export function renderMarkdownPipeline(markdown: string): RenderPipelineResult {
   for (const task of taskCheckboxes) {
     const slot = parsed.getElementById(task.id);
     if (!slot) continue;
+    const li = slot.closest("li");
+    li?.classList.add("fr-task-item");
     const input = parsed.createElement("input");
     input.type = "checkbox";
     input.className = "fr-task-checkbox";
     input.setAttribute("data-task-line", String(task.line));
+    input.setAttribute("data-task-offset", String(task.markerOffset));
     input.setAttribute(
       "aria-label",
       `Toggle task on line ${task.line}`,
@@ -751,6 +1188,10 @@ interface ParsedOutlineLine {
   kind: "numeric" | "alphaLower" | "alphaUpper" | "roman";
 }
 
+function indentDepth(indent: string): number {
+  return Math.floor(indent.replace(/\t/g, "  ").length / 2);
+}
+
 function parseOutlineLine(
   lineText: string,
   mode: OutlineMode,
@@ -768,8 +1209,41 @@ function parseOutlineLine(
     };
   }
 
+  const indentMatch = lineText.match(/^(\s*)/);
+  const depth = indentDepth(indentMatch?.[1] ?? "");
+
   if (mode === "mixed") {
+    const levelKind = depth % 3;
     const numMatch = lineText.match(/^(\s*)(\d+)\.\s+(.*)$/);
+    const alphaMatch = lineText.match(/^(\s*)([a-z])\.\s+(.*)$/);
+    const romanMatch = lineText.match(/^(\s*)([IVXLCDM]+)\.\s+(.*)$/);
+    const validRoman = romanMatch && fromRoman(romanMatch[2] ?? "") !== null;
+
+    if (levelKind === 0 && numMatch) {
+      return {
+        indent: numMatch[1] ?? "",
+        marker: numMatch[2] ?? "1",
+        rest: numMatch[3] ?? "",
+        kind: "numeric",
+      };
+    }
+    if (levelKind === 1 && alphaMatch) {
+      return {
+        indent: alphaMatch[1] ?? "",
+        marker: alphaMatch[2] ?? "a",
+        rest: alphaMatch[3] ?? "",
+        kind: "alphaLower",
+      };
+    }
+    if (levelKind === 2 && validRoman) {
+      return {
+        indent: romanMatch[1] ?? "",
+        marker: romanMatch[2] ?? "I",
+        rest: romanMatch[3] ?? "",
+        kind: "roman",
+      };
+    }
+    // Unambiguous fallbacks when user typed an explicit marker at another depth
     if (numMatch) {
       return {
         indent: numMatch[1] ?? "",
@@ -778,7 +1252,6 @@ function parseOutlineLine(
         kind: "numeric",
       };
     }
-    const alphaMatch = lineText.match(/^(\s*)([a-z])\.\s+(.*)$/);
     if (alphaMatch) {
       return {
         indent: alphaMatch[1] ?? "",
@@ -787,8 +1260,7 @@ function parseOutlineLine(
         kind: "alphaLower",
       };
     }
-    const romanMatch = lineText.match(/^(\s*)([IVXLCDM]+)\.\s+(.*)$/);
-    if (romanMatch && fromRoman(romanMatch[2] ?? "") !== null) {
+    if (validRoman) {
       return {
         indent: romanMatch[1] ?? "",
         marker: romanMatch[2] ?? "I",
@@ -799,18 +1271,14 @@ function parseOutlineLine(
     return null;
   }
 
-  // Roman mode: I. -> A. -> 1.
+  // Roman mode: level 0 -> I. (roman), level 1 -> A. (alphaUpper), level 2 -> 1. (numeric)
+  const levelKind = depth % 3;
   const romanMatch = lineText.match(/^(\s*)([IVXLCDM]+)\.\s+(.*)$/);
-  if (romanMatch && fromRoman(romanMatch[2] ?? "") !== null) {
-    return {
-      indent: romanMatch[1] ?? "",
-      marker: romanMatch[2] ?? "I",
-      rest: romanMatch[3] ?? "",
-      kind: "roman",
-    };
-  }
+  const validRoman = romanMatch && fromRoman(romanMatch[2] ?? "") !== null;
   const upperMatch = lineText.match(/^(\s*)([A-Z])\.\s+(.*)$/);
-  if (upperMatch) {
+  const numMatch = lineText.match(/^(\s*)(\d+)\.\s+(.*)$/);
+
+  if (levelKind === 1 && upperMatch) {
     return {
       indent: upperMatch[1] ?? "",
       marker: upperMatch[2] ?? "A",
@@ -818,13 +1286,44 @@ function parseOutlineLine(
       kind: "alphaUpper",
     };
   }
-  const numMatch = lineText.match(/^(\s*)(\d+)\.\s+(.*)$/);
+  if (levelKind === 0 && validRoman) {
+    return {
+      indent: romanMatch[1] ?? "",
+      marker: romanMatch[2] ?? "I",
+      rest: romanMatch[3] ?? "",
+      kind: "roman",
+    };
+  }
+  if (levelKind === 2 && numMatch) {
+    return {
+      indent: numMatch[1] ?? "",
+      marker: numMatch[2] ?? "1",
+      rest: numMatch[3] ?? "",
+      kind: "numeric",
+    };
+  }
   if (numMatch) {
     return {
       indent: numMatch[1] ?? "",
       marker: numMatch[2] ?? "1",
       rest: numMatch[3] ?? "",
       kind: "numeric",
+    };
+  }
+  if (validRoman) {
+    return {
+      indent: romanMatch[1] ?? "",
+      marker: romanMatch[2] ?? "I",
+      rest: romanMatch[3] ?? "",
+      kind: "roman",
+    };
+  }
+  if (upperMatch) {
+    return {
+      indent: upperMatch[1] ?? "",
+      marker: upperMatch[2] ?? "A",
+      rest: upperMatch[3] ?? "",
+      kind: "alphaUpper",
     };
   }
   return null;

@@ -8,8 +8,11 @@ import {
   extractHeadings,
   fromRoman,
   renderMarkdownPipeline,
+  sanitizeMermaidSvg,
   toggleCheckboxAtLine,
+  toggleCheckboxAtOffset,
   toRoman,
+  validateMermaidSource,
 } from "./markdownPipeline";
 
 describe("markdownPipeline sanitization & rendering", () => {
@@ -36,6 +39,78 @@ describe("markdownPipeline sanitization & rendering", () => {
     expect(res.html).not.toContain("evil.example");
     expect(res.html).not.toContain("<button");
     expect(res.html).not.toContain("<input");
+  });
+
+  it("strips raw HTML Tailwind/app classes, forged data-source-line, and colliding IDs", () => {
+    const crafted = [
+      '<div class="fixed inset-0 z-50 bg-black" data-source-line="999" id="fn1">Spoof</div>',
+      "",
+      "Footnote ref[^1].",
+      "",
+      "[^1]: Real footnote.",
+    ].join("\n");
+
+    const res = renderMarkdownPipeline(crafted);
+    const doc = new DOMParser().parseFromString(res.html, "text/html");
+    const spoofDiv = Array.from(doc.querySelectorAll("div")).find(
+      (d) => d.textContent === "Spoof",
+    );
+    expect(spoofDiv).toBeTruthy();
+    expect(spoofDiv?.getAttribute("class")).toBeNull();
+    expect(spoofDiv?.getAttribute("data-source-line")).toBeNull();
+    expect(spoofDiv?.getAttribute("id")).toBeNull();
+    // Real footnote anchor remains intact and unique
+    const fnTargets = doc.querySelectorAll('[id="fn1"]');
+    expect(fnTargets).toHaveLength(1);
+    expect(fnTargets[0]?.classList.contains("footnote-item")).toBe(true);
+  });
+
+  it("validates Mermaid source before render and sanitizes SVG URLs and unscoped CSS", () => {
+    expect(validateMermaidSource("flowchart LR\n  A --> B")).toBeNull();
+    expect(
+      validateMermaidSource('flowchart LR\n  A@{ img: "http://127.0.0.1:9000/hit.png" }'),
+    ).not.toBeNull();
+    expect(
+      validateMermaidSource('flowchart LR\n  A@{ shape: image, label: "x" }'),
+    ).not.toBeNull();
+    expect(
+      validateMermaidSource("%%{init: {'themeCSS': 'body{display:none}'}}%%\nflowchart LR\n  A-->B"),
+    ).not.toBeNull();
+    expect(
+      validateMermaidSource("---\nconfig:\n  themeCSS: body{display:none}\n---\nflowchart LR\n  A-->B"),
+    ).not.toBeNull();
+    expect(
+      validateMermaidSource('flowchart LR\n  A-->B\n  click A "http://127.0.0.1:8080/leak"'),
+    ).not.toBeNull();
+    expect(
+      validateMermaidSource("flowchart LR\n  A-->B\n  style A fill:url(http://127.0.0.1/x)"),
+    ).not.toBeNull();
+
+    const unsafeSvg = [
+      '<svg id="fr-mmd-7" xmlns="http://www.w3.org/2000/svg">',
+      "<style>",
+      "  body { display: none; }",
+      "  #fr-mmd-7 .node rect { fill: #5562cc; background-image: url(http://127.0.0.1/a); position: fixed; }",
+      "  #fr-mmd-7 .edge { marker-end: url(#fr-mmd-7_arrow); }",
+      "</style>",
+      '<image href="http://127.0.0.1:9999/secret.png" width="10" height="10"/>',
+      '<foreignObject><div>XSS</div></foreignObject>',
+      '<a href="http://127.0.0.1:8080/local"><rect width="10" height="10" fill="url(http://127.0.0.1/f)"/></a>',
+      '<a href="https://example.com/docs"><path d="M0 0" marker-end="url(#fr-mmd-7_arrow)"/></a>',
+      "</svg>",
+    ].join("");
+
+    const safeSvg = sanitizeMermaidSvg(unsafeSvg, "fr-mmd-7");
+    expect(safeSvg).not.toContain("<image");
+    expect(safeSvg).not.toContain("<foreignObject");
+    expect(safeSvg).not.toContain("127.0.0.1");
+    expect(safeSvg).not.toContain("body");
+    expect(safeSvg).not.toContain("position:fixed");
+    expect(safeSvg).not.toContain("background-image");
+    // Scoped node styles, local marker fragment, and safe external link survive
+    expect(safeSvg).toContain("#fr-mmd-7 .node rect");
+    expect(safeSvg).toContain("url(#fr-mmd-7_arrow)");
+    expect(safeSvg).toContain('href="https://example.com/docs"');
   });
 
   it("renders KaTeX inline and block math while blocking LaTeX trust/XSS macros", () => {
@@ -126,37 +201,85 @@ describe("toggleCheckboxAtLine", () => {
     // Non-task line stays untouched
     expect(toggleCheckboxAtLine(t4, 6)).toBe(t4);
   });
+
+  it("toggles continuation-line and same-line nested task checkboxes via exact offsets", () => {
+    const md = [
+      "-",
+      "  [ ] Continuation task",
+      "- - [ ] Same-line nested task",
+      "> -",
+      ">   [x] Quoted continuation",
+    ].join("\r\n");
+
+    const rendered = renderMarkdownPipeline(md);
+    expect(rendered.taskCheckboxes).toHaveLength(3);
+
+    const first = rendered.taskCheckboxes[0]!;
+    const second = rendered.taskCheckboxes[1]!;
+    const third = rendered.taskCheckboxes[2]!;
+
+    const after1 = toggleCheckboxAtOffset(md, first.markerOffset);
+    expect(after1.split("\r\n")[1]).toBe("  [x] Continuation task");
+
+    const after2 = toggleCheckboxAtOffset(after1, second.markerOffset);
+    expect(after2.split("\r\n")[2]).toBe("- - [x] Same-line nested task");
+
+    const after3 = toggleCheckboxAtOffset(after2, third.markerOffset);
+    expect(after3.split("\r\n")[4]).toBe(">   [ ] Quoted continuation");
+  });
 });
 
 describe("extractHeadings & computeDocStats", () => {
-  it("skips fenced code blocks and deduplicates slugs matching rendered IDs", () => {
+  it("matches parser headings (Setext, quoted, skips raw HTML) and avoids slug & footnote collisions", () => {
     const md = [
-      "# Overview",
+      "Setext Title",
+      "============",
+      "",
+      "> # Quoted Heading",
+      "",
+      "<div>",
+      "# Not A Heading In Raw HTML",
+      "</div>",
       "",
       "```md",
       "# Fake Heading Inside Code",
       "```",
       "",
-      "## Details",
-      "## Details",
+      "## A",
+      "## A",
+      "## A-1",
+      "## fn1",
+      "",
+      "See note[^1].",
+      "",
+      "[^1]: Footnote body",
     ].join("\n");
 
     const headings = extractHeadings(md);
-    expect(headings).toEqual([
-      { level: 1, text: "Overview", slug: "overview", line: 1 },
-      { level: 2, text: "Details", slug: "details", line: 7 },
-      { level: 2, text: "Details", slug: "details-1", line: 8 },
-    ]);
-
     const rendered = renderMarkdownPipeline(md);
     expect(rendered.headings).toEqual(headings);
-    expect(rendered.html).toContain('id="overview"');
-    expect(rendered.html).toContain('id="details"');
-    expect(rendered.html).toContain('id="details-1"');
+    expect(headings.map((h) => ({ level: h.level, text: h.text, slug: h.slug }))).toEqual([
+      { level: 1, text: "Setext Title", slug: "setext-title" },
+      { level: 1, text: "Quoted Heading", slug: "quoted-heading" },
+      { level: 2, text: "A", slug: "a" },
+      { level: 2, text: "A", slug: "a-1" },
+      { level: 2, text: "A-1", slug: "a-1-1" },
+      { level: 2, text: "fn1", slug: "fn1-1" },
+    ]);
+
+    const doc = new DOMParser().parseFromString(rendered.html, "text/html");
+    // Every ID in the rendered document must be strictly unique
+    const allIds = Array.from(doc.querySelectorAll("[id]")).map((el) =>
+      el.getAttribute("id"),
+    );
+    expect(new Set(allIds).size).toBe(allIds.length);
+    // #fn1 must resolve to the footnote <li>, NOT the heading
+    expect(doc.getElementById("fn1")?.tagName.toLowerCase()).toBe("li");
+    expect(doc.getElementById("fn1-1")?.tagName.toLowerCase()).toBe("h2");
 
     const stats = computeDocStats(md);
-    expect(stats.lines).toBe(8);
-    expect(stats.words).toBeGreaterThan(5);
+    expect(stats.lines).toBe(21);
+    expect(stats.words).toBeGreaterThan(10);
     expect(stats.readingMinutes).toBe(1);
   });
 });
@@ -203,5 +326,12 @@ describe("outline numbering", () => {
       "\nIV. ",
     );
     expect(computeOutlineTab("I. Top", "roman", false)?.insert).toBe("  A. ");
+    // Level 1 `  I.` in Roman mode is alphabetic (after H.), NOT Roman numeral I
+    expect(computeOutlineEnter("  I. Ninth letter", 17, "roman")?.insert).toBe(
+      "\n  J. ",
+    );
+    expect(computeOutlineTab("  I. Ninth letter", "roman", false)?.insert).toBe(
+      "    1. ",
+    );
   });
 });

@@ -230,6 +230,7 @@ export const CodeMirrorPane = forwardRef<
   const wrapCompartmentRef = useRef(new Compartment());
   const lineNumCompartmentRef = useRef(new Compartment());
   const readOnlyCompartmentRef = useRef(new Compartment());
+  const scrollRafRef = useRef<number | null>(null);
   const initialWordWrapRef = useRef(wordWrap);
   const initialShowLineNumbersRef = useRef(showLineNumbers);
   const initialReadOnlyRef = useRef(readOnly);
@@ -240,7 +241,7 @@ export const CodeMirrorPane = forwardRef<
     },
     insertText: (text: string) => {
       const view = viewRef.current;
-      if (!view) return;
+      if (!view || view.state.readOnly) return;
       const { from, to } = view.state.selection.main;
       view.dispatch({
         changes: { from, to, insert: text },
@@ -250,7 +251,7 @@ export const CodeMirrorPane = forwardRef<
     },
     wrapSelection: (before: string, after = before, fallback = "") => {
       const view = viewRef.current;
-      if (!view) return;
+      if (!view || view.state.readOnly) return;
       const { from, to } = view.state.selection.main;
       const selected = view.state.sliceDoc(from, to) || fallback;
       const inserted = `${before}${selected}${after}`;
@@ -266,6 +267,10 @@ export const CodeMirrorPane = forwardRef<
     scrollToLine: (lineNumber: number, focusEditor = true) => {
       const view = viewRef.current;
       if (!view) return;
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
       const clamped = Math.max(1, Math.min(view.state.doc.lines, lineNumber));
       const line = view.state.doc.line(clamped);
       programmaticScrollUntilRef.current = Date.now() + 260;
@@ -281,6 +286,10 @@ export const CodeMirrorPane = forwardRef<
     scrollToTopLine: (lineNumber: number) => {
       const view = viewRef.current;
       if (!view) return;
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
       const clamped = Math.max(1, Math.min(view.state.doc.lines, lineNumber));
       const line = view.state.doc.line(clamped);
       programmaticScrollUntilRef.current = Date.now() + 260;
@@ -310,6 +319,7 @@ export const CodeMirrorPane = forwardRef<
         {
           key: "Enter",
           run: (view) => {
+            if (view.state.readOnly) return false;
             const mode = outlineModeRef.current;
             if (mode === "off") return false;
             const sel = view.state.selection.main;
@@ -335,6 +345,7 @@ export const CodeMirrorPane = forwardRef<
         {
           key: "Tab",
           run: (view) => {
+            if (view.state.readOnly) return false;
             const mode = outlineModeRef.current;
             if (mode === "off") return false;
             const sel = view.state.selection.main;
@@ -356,6 +367,7 @@ export const CodeMirrorPane = forwardRef<
         {
           key: "Shift-Tab",
           run: (view) => {
+            if (view.state.readOnly) return false;
             const mode = outlineModeRef.current;
             if (mode === "off") return false;
             const sel = view.state.selection.main;
@@ -377,6 +389,7 @@ export const CodeMirrorPane = forwardRef<
         {
           key: "Backspace",
           run: (view) => {
+            if (view.state.readOnly) return false;
             const mode = outlineModeRef.current;
             if (mode === "off") return false;
             const sel = view.state.selection.main;
@@ -423,8 +436,14 @@ export const CodeMirrorPane = forwardRef<
       ),
       outlineKeymap,
       keymap.of([
-        { key: "Alt-Shift-ArrowUp", run: moveLineUp },
-        { key: "Alt-Shift-ArrowDown", run: moveLineDown },
+        {
+          key: "Alt-Shift-ArrowUp",
+          run: (view) => (view.state.readOnly ? false : moveLineUp(view)),
+        },
+        {
+          key: "Alt-Shift-ArrowDown",
+          run: (view) => (view.state.readOnly ? false : moveLineDown(view)),
+        },
         ...defaultKeymap,
         ...historyKeymap,
         ...searchKeymap,
@@ -457,13 +476,13 @@ export const CodeMirrorPane = forwardRef<
     const line = view.state.doc.lineAt(head);
     onCursorChangeRef.current?.(line.number, head - line.from + 1);
 
-    let rafId: number | null = null;
     const onScroll = () => {
       if (Date.now() < programmaticScrollUntilRef.current) return;
       if (!onTopLineChangeRef.current) return;
-      if (rafId !== null) return;
-      rafId = window.requestAnimationFrame(() => {
-        rafId = null;
+      if (scrollRafRef.current !== null) return;
+      scrollRafRef.current = window.requestAnimationFrame(() => {
+        scrollRafRef.current = null;
+        if (Date.now() < programmaticScrollUntilRef.current) return;
         if (!viewRef.current) return;
         const block = viewRef.current.lineBlockAtHeight(
           viewRef.current.scrollDOM.scrollTop + 12,
@@ -476,7 +495,10 @@ export const CodeMirrorPane = forwardRef<
 
     return () => {
       view.scrollDOM.removeEventListener("scroll", onScroll);
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
       view.destroy();
       viewRef.current = null;
     };

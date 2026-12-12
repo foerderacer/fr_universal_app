@@ -32,6 +32,7 @@
   --vp-mesh-oob: #cf222e;
 
   --accent: #5562cc;
+  --accent-fg: #ffffff;
   --accent-text: #4754bc;
   --focus-ring: #4754bc;
   --accent-hover: #4754bc;
@@ -98,6 +99,7 @@
   --vp-mesh-oob: #e5534b;
 
   --accent: #5e6ad2;
+  --accent-fg: #ffffff;
   --accent-text: #8b96f0;
   --focus-ring: #8b96f0;
   --accent-hover: #525ec7;
@@ -546,10 +548,15 @@ input[type="number"] {
 /* Task list checkboxes in Docs preview (matches .fr-prose checkbox style) */
 .fr-md-preview li.fr-task-item {
   list-style: none;
-  display: flex;
-  align-items: flex-start;
-  gap: 0.5rem;
-  margin-left: -1.45rem;
+  position: relative;
+}
+
+.fr-md-preview li.fr-task-item > p:first-child > input.fr-task-checkbox,
+.fr-md-preview li.fr-task-item > input.fr-task-checkbox {
+  position: absolute;
+  left: -1.45rem;
+  top: 0.25rem;
+  margin: 0;
 }
 
 .fr-md-preview input.fr-task-checkbox {
@@ -557,7 +564,6 @@ input[type="number"] {
   -webkit-appearance: none;
   width: 14px;
   height: 14px;
-  margin-top: 0.25rem;
   border-radius: 3px;
   border: 1px solid var(--border-strong);
   background: var(--bg-surface);
@@ -578,7 +584,7 @@ input[type="number"] {
   top: 1px;
   width: 4px;
   height: 8px;
-  border: solid #ffffff;
+  border: solid var(--accent-fg);
   border-width: 0 1.5px 1.5px 0;
   transform: rotate(45deg);
 }

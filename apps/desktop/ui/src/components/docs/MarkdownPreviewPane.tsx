@@ -1,5 +1,4 @@
 import { isTauri } from "@tauri-apps/api/core";
-import DOMPurify from "dompurify";
 import {
   forwardRef,
   useEffect,
@@ -15,10 +14,19 @@ import {
 } from "../../lib/markdownHelpers";
 import {
   renderMarkdownPipeline,
+  sanitizeMermaidSvg,
+  validateMermaidSource,
   type CodeBlockSpec,
   type MermaidBlockSpec,
 } from "../../lib/markdownPipeline";
 import { openExternalUrl } from "../../lib/workspaceClient";
+
+export interface PreviewCheckboxTogglePayload {
+  docPath: string;
+  expectedMarkdown: string;
+  markerOffset: number;
+  line: number;
+}
 
 export interface MarkdownPreviewPaneHandle {
   scrollToLine: (lineNumber: number) => void;
@@ -30,21 +38,13 @@ interface MarkdownPreviewPaneProps {
   markdown: string;
   docPath: string;
   zoomPercent?: number;
-  onToggleCheckbox?: (oneBasedLine: number) => void;
+  onToggleCheckbox?: (payload: PreviewCheckboxTogglePayload) => void;
   onVisibleLineChange?: (lineNumber: number) => void;
 }
 
-// Module-level SVG cache keyed by `${theme}:${source}` so typing elsewhere never flickers diagrams
+// Module-level SVG cache keyed by `${theme}:${occ}:${source}` so typing elsewhere never flickers diagrams
 const mermaidSvgCache = new Map<string, string>();
 let mermaidRenderCounter = 0;
-
-function sanitizeMermaidSvg(rawSvg: string): string {
-  return DOMPurify.sanitize(rawSvg, {
-    USE_PROFILES: { svg: true, svgFilters: true },
-    FORBID_TAGS: ["script", "foreignObject", "iframe", "object", "embed"],
-    ALLOW_UNKNOWN_PROTOCOLS: false,
-  });
-}
 
 function isDarkThemeActive(): boolean {
   return (
@@ -75,6 +75,11 @@ export const MarkdownPreviewPane = forwardRef<
   const containerRef = useRef<HTMLDivElement | null>(null);
   const articleRef = useRef<HTMLElement | null>(null);
   const codeMapRef = useRef<Map<string, CodeBlockSpec>>(new Map());
+  const renderedMetaRef = useRef<{ docPath: string; markdown: string } | null>(
+    null,
+  );
+  const latestPropsRef = useRef({ docPath, markdown });
+  latestPropsRef.current = { docPath, markdown };
   const programmaticScrollUntilRef = useRef(0);
   const scrollRafRef = useRef<number | null>(null);
   const onVisibleLineChangeRef = useRef(onVisibleLineChange);
@@ -108,19 +113,27 @@ export const MarkdownPreviewPane = forwardRef<
       );
       if (nodes.length === 0) return;
 
-      let target: HTMLElement | null = null;
+      // Order-independent lookup (footnotes defined mid-document render at the end)
+      let bestBefore: { el: HTMLElement; ln: number } | null = null;
+      let smallestAfter: { el: HTMLElement; ln: number } | null = null;
       for (const el of nodes) {
         const ln = Number.parseInt(el.dataset.sourceLine ?? "", 10);
         if (!Number.isFinite(ln)) continue;
         if (ln <= lineNumber) {
-          target = el;
-        } else {
-          if (!target) target = el;
-          break;
+          if (!bestBefore || ln >= bestBefore.ln) {
+            bestBefore = { el, ln };
+          }
+        } else if (!smallestAfter || ln < smallestAfter.ln) {
+          smallestAfter = { el, ln };
         }
       }
+      const target = bestBefore?.el ?? smallestAfter?.el ?? null;
       if (!target) return;
 
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
       programmaticScrollUntilRef.current = Date.now() + 260;
       const containerRect = container.getBoundingClientRect();
       const targetRect = target.getBoundingClientRect();
@@ -135,17 +148,30 @@ export const MarkdownPreviewPane = forwardRef<
         `[id="${CSS.escape(slug)}"]`,
       );
       if (!el) return;
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
       programmaticScrollUntilRef.current = Date.now() + 300;
       el.scrollIntoView({ behavior: "smooth", block: "start" });
     },
     getRenderedHtml: () => articleRef.current?.innerHTML ?? renderedHtml,
   }));
 
+  // Invalidate rendered metadata immediately on tab switch so stale controls cannot fire
+  useEffect(() => {
+    renderedMetaRef.current = null;
+    setRenderedHtml("");
+    setMermaidBlocks([]);
+  }, [docPath]);
+
   // Debounced Markdown -> sanitized HTML + relative Nextcloud image proxy resolution
   useEffect(() => {
+    const capturedDocPath = docPath;
+    const capturedMarkdown = markdown;
     const timer = window.setTimeout(() => {
       const seq = ++seqRef.current;
-      const result = renderMarkdownPipeline(markdown);
+      const result = renderMarkdownPipeline(capturedMarkdown);
 
       const codeMap = new Map<string, CodeBlockSpec>();
       for (const block of result.codeBlocks) {
@@ -181,6 +207,10 @@ export const MarkdownPreviewPane = forwardRef<
         }
         if (seq === seqRef.current) {
           codeMapRef.current = codeMap;
+          renderedMetaRef.current = {
+            docPath: capturedDocPath,
+            markdown: capturedMarkdown,
+          };
           setRenderedHtml(parsed.body.innerHTML);
           setMermaidBlocks(result.mermaidBlocks);
         }
@@ -193,7 +223,7 @@ export const MarkdownPreviewPane = forwardRef<
       window.clearTimeout(timer);
       seqRef.current += 1;
     };
-  }, [markdown, docParentDir]);
+  }, [markdown, docPath, docParentDir]);
 
   // Lazy-load and render Mermaid diagrams with strict security & SVG hash cache
   useEffect(() => {
@@ -254,11 +284,19 @@ export const MarkdownPreviewPane = forwardRef<
                 '<div class="fr-mermaid-error">Empty Mermaid diagram</div>';
               continue;
             }
+            const validationError = validateMermaidSource(block.source);
+            if (validationError) {
+              const errDiv = document.createElement("div");
+              errDiv.className = "fr-mermaid-error";
+              errDiv.textContent = validationError;
+              host.replaceChildren(errDiv);
+              continue;
+            }
             try {
               const renderId = `fr-mmd-${++mermaidRenderCounter}`;
               const { svg } = await mermaid.render(renderId, block.source);
               if (seq !== mermaidSeqRef.current) return;
-              const safeSvg = sanitizeMermaidSvg(svg);
+              const safeSvg = sanitizeMermaidSvg(svg, renderId);
               mermaidSvgCache.set(cacheKey, safeSvg);
               if (mermaidSvgCache.size > 120) {
                 const oldestKey = mermaidSvgCache.keys().next().value;
@@ -302,21 +340,22 @@ export const MarkdownPreviewPane = forwardRef<
     if (scrollRafRef.current !== null) return;
     scrollRafRef.current = window.requestAnimationFrame(() => {
       scrollRafRef.current = null;
+      if (Date.now() < programmaticScrollUntilRef.current) return;
       const container = containerRef.current;
       if (!container) return;
       const containerTop = container.getBoundingClientRect().top + 20;
       const nodes = Array.from(
         container.querySelectorAll<HTMLElement>("[data-source-line]"),
       );
+      let bestTop = -Infinity;
       let topLine = 1;
       for (const el of nodes) {
         const rect = el.getBoundingClientRect();
         const ln = Number.parseInt(el.dataset.sourceLine ?? "", 10);
         if (!Number.isFinite(ln)) continue;
-        if (rect.top <= containerTop) {
+        if (rect.top <= containerTop && rect.top >= bestTop) {
+          bestTop = rect.top;
           topLine = ln;
-        } else {
-          break;
         }
       }
       onVisibleLineChangeRef.current?.(topLine);
@@ -353,15 +392,37 @@ export const MarkdownPreviewPane = forwardRef<
           return;
         }
 
-        // 2. Clickable task list checkboxes
+        // 2. Clickable task list checkboxes (reject stale clicks if doc/content changed)
         const checkbox = target.closest<HTMLInputElement>(
-          "input.fr-task-checkbox[data-task-line]",
+          "input.fr-task-checkbox[data-task-offset]",
         );
         if (checkbox) {
           e.preventDefault();
+          const renderedMeta = renderedMetaRef.current;
+          if (
+            !renderedMeta ||
+            renderedMeta.docPath !== latestPropsRef.current.docPath ||
+            renderedMeta.markdown !== latestPropsRef.current.markdown
+          ) {
+            return;
+          }
+          const markerOffset = Number.parseInt(
+            checkbox.dataset.taskOffset ?? "",
+            10,
+          );
           const lineNum = Number.parseInt(checkbox.dataset.taskLine ?? "", 10);
-          if (Number.isFinite(lineNum) && lineNum >= 1) {
-            onToggleCheckboxRef.current?.(lineNum);
+          if (
+            Number.isFinite(markerOffset) &&
+            markerOffset >= 1 &&
+            Number.isFinite(lineNum) &&
+            lineNum >= 1
+          ) {
+            onToggleCheckboxRef.current?.({
+              docPath: renderedMeta.docPath,
+              expectedMarkdown: renderedMeta.markdown,
+              markerOffset,
+              line: lineNum,
+            });
           }
           return;
         }

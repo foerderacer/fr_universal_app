@@ -6,7 +6,7 @@ import {
   Search,
   X,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { Etag } from "../../bindings/tauri";
 import type {
   DocStats,
@@ -46,6 +46,9 @@ export function DocsOutlineInspector({
   onRevealInFiles,
 }: DocsOutlineInspectorProps) {
   const [tocFilter, setTocFilter] = useState("");
+  useEffect(() => {
+    setTocFilter("");
+  }, [path]);
   const needle = tocFilter.trim().toLowerCase();
 
   const filteredHeadings = useMemo(() => {
@@ -96,7 +99,7 @@ export function DocsOutlineInspector({
             )}
           </div>
 
-          {headings.length > 3 && (
+          {(headings.length > 3 || tocFilter.length > 0) && (
             <div className="relative mb-2">
               <Search
                 className="pointer-events-none absolute top-1/2 left-2 h-3 w-3 -translate-y-1/2 text-[var(--text-muted)]"
