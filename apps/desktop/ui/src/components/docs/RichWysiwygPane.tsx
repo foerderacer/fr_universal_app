@@ -54,9 +54,20 @@ function encodeMarkdownPathSegments(rawPath: string): string {
     .map((seg) =>
       seg === "" || seg === "." || seg === ".."
         ? seg
-        : encodeURIComponent(seg),
+        : encodeURIComponent(seg).replace(/\(/g, "%28").replace(/\)/g, "%29"),
     )
     .join("/");
+}
+
+function formatMarkdownImageDestination(rawSrc: string): string {
+  const safe = rawSrc
+    .replace(/\r|\n/g, "")
+    .replace(/</g, "%3C")
+    .replace(/>/g, "%3E");
+  if (/[\s()]/.test(safe)) {
+    return `<${safe}>`;
+  }
+  return safe;
 }
 
 function createTurndown(docParentDir: string): TurndownService {
@@ -135,7 +146,9 @@ function createTurndown(docParentDir: string): TurndownService {
           // Keep original src if URL parsing fails.
         }
       }
-      return src ? `![${alt}](${src})` : "";
+      return src
+        ? `![${alt.replace(/\]/g, "\\]")}](${formatMarkdownImageDestination(src)})`
+        : "";
     },
   });
   return td;
