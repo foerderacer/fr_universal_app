@@ -215,6 +215,78 @@ function hasUnsafeCssUrl(value: string): boolean {
   return false;
 }
 
+const ALLOWED_SVG_CSS_PROPERTIES = new Set([
+  "fill",
+  "fill-opacity",
+  "fill-rule",
+  "stroke",
+  "stroke-width",
+  "stroke-opacity",
+  "stroke-dasharray",
+  "stroke-dashoffset",
+  "stroke-linecap",
+  "stroke-linejoin",
+  "stroke-miterlimit",
+  "color",
+  "opacity",
+  "visibility",
+  "pointer-events",
+  "cursor",
+  "font",
+  "font-family",
+  "font-size",
+  "font-weight",
+  "font-style",
+  "font-variant",
+  "line-height",
+  "letter-spacing",
+  "text-anchor",
+  "text-align",
+  "text-decoration",
+  "dominant-baseline",
+  "alignment-baseline",
+  "white-space",
+  "word-break",
+  "overflow-wrap",
+  "margin",
+  "padding",
+  "width",
+  "height",
+  "max-width",
+  "min-width",
+  "max-height",
+  "min-height",
+  "rx",
+  "ry",
+  "background-color",
+  "border",
+  "border-color",
+  "border-width",
+  "border-style",
+  "border-radius",
+  "outline",
+  "transform",
+  "transform-origin",
+  "animation",
+  "transition",
+  "shape-rendering",
+  "vector-effect",
+  "marker-start",
+  "marker-mid",
+  "marker-end",
+]);
+
+const LOCAL_URL_ALLOWED_PROPS = new Set([
+  "marker-start",
+  "marker-mid",
+  "marker-end",
+  "fill",
+  "stroke",
+]);
+
+const UNSAFE_CSS_VALUE_RE =
+  /\\|\/\*|\*\/|@|(?:^|[^a-z-])(?:image-set|image|cross-fade|element|expression|var)\s*\(|(?:https?|data|blob|asset|file|javascript|vbscript)\s*:|\/\//i;
+
 function sanitizeSvgCssDeclarations(rawDeclarations: string): string {
   const safeParts: string[] = [];
   for (const part of rawDeclarations.split(";")) {
@@ -225,102 +297,69 @@ function sanitizeSvgCssDeclarations(rawDeclarations: string): string {
     const prop = trimmed.slice(0, colonIdx).trim().toLowerCase();
     const val = trimmed.slice(colonIdx + 1).trim();
     if (!prop || !val) continue;
-    if (
-      prop === "position" ||
-      prop === "z-index" ||
-      prop === "behavior" ||
-      prop === "-moz-binding" ||
-      prop === "content" ||
-      prop === "background-image" ||
-      prop === "list-style-image"
-    ) {
+    if (!ALLOWED_SVG_CSS_PROPERTIES.has(prop)) {
       continue;
     }
-    if (
-      prop.includes("\\") ||
-      val.includes("\\") ||
-      /@import\b|expression\s*\(/i.test(val) ||
-      hasUnsafeCssUrl(val)
-    ) {
+    if (UNSAFE_CSS_VALUE_RE.test(val)) {
       continue;
+    }
+    if (prop === "cursor" && !/^[a-z-]+(?:\s*!important)?$/i.test(val)) {
+      continue;
+    }
+    if (/url\s*\(/i.test(val)) {
+      if (!LOCAL_URL_ALLOWED_PROPS.has(prop) || hasUnsafeCssUrl(val)) {
+        continue;
+      }
     }
     safeParts.push(`${prop}:${val}`);
   }
   return safeParts.join(";");
 }
 
+const SAFE_SIMPLE_COMPOUND_RE =
+  /^(?:[A-Za-z_][A-Za-z0-9_-]*|\*)?(?:(?:\.|#|:)[A-Za-z_][A-Za-z0-9_-]*)*$/;
+
 function isSelectorStrictlyScopedToRoot(selector: string, svgId: string): boolean {
   const s = selector.trim();
   if (!s) return false;
-  // Disallow selectors that can match or inspect ancestors/siblings outside the SVG root
-  if (/:has\s*\(|:root\b|\bhtml\b|\bbody\b/i.test(s)) {
+  // Strictly disallow brackets, parens, quotes, CSS escapes, sibling combinators,
+  // and at-rules/braces so no quoted-attribute or escape trick can smuggle a combinator.
+  if (/[\\[\]()"'+~@;{}]/.test(s)) {
     return false;
   }
-  const scopePrefix = `#${svgId}`;
-  if (!s.startsWith(scopePrefix)) return false;
-
-  // Walk past the first compound selector (`#svgId`, optional `.class`, `[attr]`, `:pseudo`)
-  // and ensure the FIRST combinator (if any) is strictly descendant (` `) or child (`>`),
-  // NEVER a sibling combinator (`+` or `~`) which would escape outside `#svgId`.
-  let i = scopePrefix.length;
-  let parenDepth = 0;
-  let bracketDepth = 0;
-
-  // The character immediately after `#svgId` must end the ID token (not continue an identifier)
-  if (i < s.length && /[A-Za-z0-9_-]/.test(s.charAt(i))) {
+  // Disallow selectors targeting document-level elements
+  if (/(?:^|[\s>.:#])(?:root|html|body)(?:$|[\s>.:#])/i.test(s)) {
     return false;
   }
 
-  while (i < s.length) {
-    const ch = s.charAt(i);
-    if (ch === "(") {
-      parenDepth += 1;
-      i += 1;
-      continue;
-    }
-    if (ch === ")") {
-      parenDepth = Math.max(0, parenDepth - 1);
-      i += 1;
-      continue;
-    }
-    if (ch === "[") {
-      bracketDepth += 1;
-      i += 1;
-      continue;
-    }
-    if (ch === "]") {
-      bracketDepth = Math.max(0, bracketDepth - 1);
-      i += 1;
-      continue;
-    }
-    if (parenDepth === 0 && bracketDepth === 0) {
-      if (ch === "+" || ch === "~") {
-        // Sibling combinator directly after `#svgId` escapes outside the diagram!
-        return false;
-      }
-      if (ch === ">") {
-        // Child combinator: everything to the right stays strictly inside `#svgId`
-        return true;
-      }
-      if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
-        // Check the next non-whitespace token: if it is `+` or `~`, it is a sibling
-        // combinator on `#svgId` (escapes outside). Otherwise it is a descendant combinator.
-        let j = i;
-        while (j < s.length && /\s/.test(s.charAt(j))) {
-          j += 1;
-        }
-        if (j >= s.length) return true;
-        const nextTok = s.charAt(j);
-        if (nextTok === "+" || nextTok === "~") {
-          return false;
-        }
-        return true;
-      }
-    }
-    i += 1;
+  // Split into compound tokens separated solely by descendant (whitespace) or child (`>`) combinators
+  const normalized = s.replace(/\s*>\s*/g, " > ").trim();
+  const tokens = normalized.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return false;
+
+  const first = tokens[0] ?? "";
+  const rootPrefix = `#${svgId}`;
+  if (first !== rootPrefix) {
+    if (!first.startsWith(rootPrefix)) return false;
+    const afterRoot = first.charAt(rootPrefix.length);
+    if (afterRoot !== "." && afterRoot !== ":") return false;
+    if (!SAFE_SIMPLE_COMPOUND_RE.test(first)) return false;
   }
 
-  return parenDepth === 0 && bracketDepth === 0;
+  let prevWasChildCombinator = false;
+  for (let i = 1; i < tokens.length; i += 1) {
+    const tok = tokens[i] ?? "";
+    if (tok === ">") {
+      if (prevWasChildCombinator || i === tokens.length - 1) return false;
+      prevWasChildCombinator = true;
+      continue;
+    }
+    prevWasChildCombinator = false;
+    if (!SAFE_SIMPLE_COMPOUND_RE.test(tok)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function sanitizeScopedSvgStylesheet(css: string, svgId: string): string {

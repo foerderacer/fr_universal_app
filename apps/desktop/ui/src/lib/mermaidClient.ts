@@ -1,6 +1,7 @@
 import { sanitizeMermaidSvg, validateMermaidSource } from "./markdownPipeline";
+import type { MermaidTheme } from "./mermaidConfig";
 
-export type MermaidTheme = "default" | "dark";
+export type { MermaidTheme };
 
 interface PendingRequest {
   resolve: (svg: string) => void;
@@ -11,64 +12,36 @@ interface PendingRequest {
 const SANDBOX_TIMEOUT_MS = 12_000;
 
 let sandboxIframe: HTMLIFrameElement | null = null;
-let sandboxReadyPromise: Promise<HTMLIFrameElement> | null = null;
-let listenerAttached = false;
+let sandboxPort: MessagePort | null = null;
+let sandboxReadyPromise: Promise<MessagePort> | null = null;
 let reqCounter = 0;
 const pendingRequests = new Map<string, PendingRequest>();
 
-function getExpectedOrigin(): string {
-  return window.location.origin && window.location.origin !== "null"
-    ? window.location.origin
-    : "*";
+function teardownSandbox() {
+  if (sandboxPort) {
+    sandboxPort.onmessage = null;
+    sandboxPort.close();
+    sandboxPort = null;
+  }
+  if (sandboxIframe) {
+    sandboxIframe.remove();
+    sandboxIframe = null;
+  }
+  sandboxReadyPromise = null;
 }
 
-function attachMessageListener() {
-  if (listenerAttached) return;
-  listenerAttached = true;
-
-  window.addEventListener("message", (event: MessageEvent) => {
-    if (!sandboxIframe || event.source !== sandboxIframe.contentWindow) return;
-    const expectedOrigin = getExpectedOrigin();
-    if (expectedOrigin !== "*" && event.origin !== expectedOrigin) return;
-    const data = event.data as {
-      type?: string;
-      requestId?: string;
-      svg?: string;
-      error?: string;
-    } | null;
-    if (!data || typeof data.type !== "string") return;
-
-    if (
-      (data.type === "fr-mermaid-result" || data.type === "fr-mermaid-error") &&
-      typeof data.requestId === "string"
-    ) {
-      const pending = pendingRequests.get(data.requestId);
-      if (!pending) return;
-      pendingRequests.delete(data.requestId);
-      window.clearTimeout(pending.timer);
-      if (data.type === "fr-mermaid-result" && typeof data.svg === "string") {
-        pending.resolve(data.svg);
-      } else {
-        pending.reject(new Error(data.error || "Invalid Mermaid syntax"));
-      }
-    }
-  });
-}
-
-function ensureSandboxIframe(): Promise<HTMLIFrameElement> {
+function ensureSandboxPort(): Promise<MessagePort> {
   if (sandboxReadyPromise && sandboxIframe?.isConnected) {
     return sandboxReadyPromise;
   }
 
-  attachMessageListener();
+  teardownSandbox();
 
-  sandboxReadyPromise = new Promise<HTMLIFrameElement>((resolve, reject) => {
-    if (sandboxIframe) {
-      sandboxIframe.remove();
-      sandboxIframe = null;
-    }
-
+  sandboxReadyPromise = new Promise<MessagePort>((resolve, reject) => {
     const iframe = document.createElement("iframe");
+    // Opaque-origin sandbox: script execution ONLY (no allow-same-origin), so the
+    // Mermaid renderer has zero access to parent DOM, storage, or Tauri IPC.
+    iframe.setAttribute("sandbox", "allow-scripts");
     iframe.src = "/mermaid-sandbox.html";
     iframe.setAttribute("aria-hidden", "true");
     iframe.tabIndex = -1;
@@ -81,31 +54,81 @@ function ensureSandboxIframe(): Promise<HTMLIFrameElement> {
     iframe.style.visibility = "hidden";
     iframe.style.pointerEvents = "none";
 
+    const channel = new MessageChannel();
+    const port = channel.port1;
     let settled = false;
+
     const readyTimer = window.setTimeout(() => {
       if (settled) return;
       settled = true;
-      window.removeEventListener("message", onReady);
-      sandboxReadyPromise = null;
-      iframe.remove();
-      sandboxIframe = null;
+      teardownSandbox();
       reject(new Error("Mermaid sandbox failed to initialize in time."));
     }, SANDBOX_TIMEOUT_MS);
 
-    const onReady = (event: MessageEvent) => {
-      if (event.source !== iframe.contentWindow) return;
-      const expectedOrigin = getExpectedOrigin();
-      if (expectedOrigin !== "*" && event.origin !== expectedOrigin) return;
-      const data = event.data as { type?: string } | null;
-      if (data?.type !== "fr-mermaid-ready") return;
-      if (settled) return;
-      settled = true;
-      window.clearTimeout(readyTimer);
-      window.removeEventListener("message", onReady);
-      resolve(iframe);
+    port.onmessage = (event: MessageEvent) => {
+      const data = event.data as {
+        type?: string;
+        requestId?: string;
+        svg?: string;
+        error?: string;
+      } | null;
+      if (!data || typeof data.type !== "string") return;
+
+      if (data.type === "fr-mermaid-ready") {
+        if (!settled) {
+          settled = true;
+          window.clearTimeout(readyTimer);
+          sandboxPort = port;
+          resolve(port);
+        }
+        return;
+      }
+
+      if (
+        (data.type === "fr-mermaid-result" ||
+          data.type === "fr-mermaid-error") &&
+        typeof data.requestId === "string"
+      ) {
+        const pending = pendingRequests.get(data.requestId);
+        if (!pending) return;
+        pendingRequests.delete(data.requestId);
+        window.clearTimeout(pending.timer);
+        if (data.type === "fr-mermaid-result" && typeof data.svg === "string") {
+          pending.resolve(data.svg);
+        } else {
+          pending.reject(new Error(data.error || "Invalid Mermaid syntax"));
+        }
+      }
     };
 
-    window.addEventListener("message", onReady);
+    iframe.addEventListener("load", () => {
+      try {
+        iframe.contentWindow?.postMessage({ type: "fr-mermaid-connect" }, "*", [
+          channel.port2,
+        ]);
+      } catch (err) {
+        if (!settled) {
+          settled = true;
+          window.clearTimeout(readyTimer);
+          teardownSandbox();
+          reject(
+            err instanceof Error
+              ? err
+              : new Error("Failed to connect to Mermaid sandbox."),
+          );
+        }
+      }
+    });
+
+    iframe.addEventListener("error", () => {
+      if (!settled) {
+        settled = true;
+        window.clearTimeout(readyTimer);
+        teardownSandbox();
+        reject(new Error("Failed to load Mermaid sandbox."));
+      }
+    });
+
     sandboxIframe = iframe;
     document.body.appendChild(iframe);
   });
@@ -114,9 +137,10 @@ function ensureSandboxIframe(): Promise<HTMLIFrameElement> {
 }
 
 /**
- * Renders a Mermaid diagram inside a dedicated hidden iframe whose CSP locks out
- * all network, image, font, and connect access (`img-src 'none'; connect-src 'none'`),
- * and strictly sanitizes the returned SVG before it ever reaches the live app DOM.
+ * Renders a Mermaid diagram inside a dedicated opaque-origin `sandbox="allow-scripts"`
+ * iframe whose CSP locks out all network, image, font, and connect access
+ * (`img-src 'none'; connect-src 'none'`), communicating over a private `MessageChannel`,
+ * and strictly sanitizes the returned SVG before it ever enters the live app DOM.
  */
 export async function renderMermaidIsolated(
   renderId: string,
@@ -128,11 +152,7 @@ export async function renderMermaidIsolated(
     throw new Error(validationError);
   }
 
-  const iframe = await ensureSandboxIframe();
-  const targetWindow = iframe.contentWindow;
-  if (!targetWindow) {
-    throw new Error("Mermaid sandbox window is unavailable.");
-  }
+  const port = await ensureSandboxPort();
 
   const requestId = `mmd-req-${++reqCounter}`;
   const rawSvg = await new Promise<string>((resolve, reject) => {
@@ -142,16 +162,13 @@ export async function renderMermaidIsolated(
     }, SANDBOX_TIMEOUT_MS);
 
     pendingRequests.set(requestId, { resolve, reject, timer });
-    targetWindow.postMessage(
-      {
-        type: "fr-mermaid-render",
-        requestId,
-        renderId,
-        source,
-        theme,
-      },
-      getExpectedOrigin(),
-    );
+    port.postMessage({
+      type: "fr-mermaid-render",
+      requestId,
+      renderId,
+      source,
+      theme,
+    });
   });
 
   const safeSvg = sanitizeMermaidSvg(rawSvg, renderId);

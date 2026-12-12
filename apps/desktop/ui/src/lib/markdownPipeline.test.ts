@@ -95,14 +95,17 @@ describe("markdownPipeline sanitization & rendering", () => {
     ).not.toBeNull();
 
     const unsafeSvg = [
-      '<svg id="fr-mmd-7" xmlns="http://www.w3.org/2000/svg" style="position:fixed;background-image:url(http://127.0.0.1/root);max-width:100%" href="http://127.0.0.1/root-href" fill="url(http://127.0.0.1/root-fill)">',
+      '<svg id="fr-mmd-7" xmlns="http://www.w3.org/2000/svg" style="position:fixed;background:image-set(\'http://127.0.0.1/root\');background-image:url(http://127.0.0.1/root);max-width:100%" href="http://127.0.0.1/root-href" fill="url(http://127.0.0.1/root-fill)">',
       "<style>",
       "  body { display: none; }",
       "  #fr-mmd-7 ~ * { display: none; }",
       "  #fr-mmd-7 + div { opacity: 0; }",
+      '  #fr-mmd-7[x="]"] + div { opacity: 0; }',
+      '  #fr-mmd-7[a="("] ~ * { display: none; }',
+      "  #fr-mmd-7\\2b div { opacity: 0; }",
       "  #fr-mmd-7:has(~ div) { opacity: 0; }",
-      "  #fr-mmd-7 .node rect { fill: #5562cc; background-image: url(http://127.0.0.1/a); position: fixed; }",
-      "  #fr-mmd-7 .edge { marker-end: url(#fr-mmd-7_arrow); }",
+      '  #fr-mmd-7 .node rect { fill: #5562cc; background: image-set("http://127.0.0.1/img"); cursor: url("http://127.0.0.1/cur"), auto; border-image: url("http://127.0.0.1/b"); position: fixed; }',
+      "  #fr-mmd-7 .edge { marker-end: url(#fr-mmd-7_arrow); cursor: pointer; }",
       "</style>",
       '<image href="http://127.0.0.1:9999/secret.png" width="10" height="10"/>',
       '<foreignObject><div>XSS</div></foreignObject>',
@@ -118,12 +121,16 @@ describe("markdownPipeline sanitization & rendering", () => {
     expect(safeSvg).not.toContain("body");
     expect(safeSvg).not.toContain("~ *");
     expect(safeSvg).not.toContain("+ div");
+    expect(safeSvg).not.toContain("\\2b");
     expect(safeSvg).not.toContain(":has(");
+    expect(safeSvg).not.toContain("image-set");
+    expect(safeSvg).not.toContain("border-image");
     expect(safeSvg).not.toContain("position:fixed");
     expect(safeSvg).not.toContain("background-image");
-    // Root safe style, scoped node styles, local marker fragment, and safe external link survive
+    // Root safe style, scoped node styles, keyword cursor, local marker fragment, and safe external link survive
     expect(safeSvg).toContain("max-width:100%");
     expect(safeSvg).toContain("#fr-mmd-7 .node rect");
+    expect(safeSvg).toContain("cursor:pointer");
     expect(safeSvg).toContain("url(#fr-mmd-7_arrow)");
     expect(safeSvg).toContain('href="https://example.com/docs"');
   });

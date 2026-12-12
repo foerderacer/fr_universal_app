@@ -7,7 +7,12 @@ import {
   moveLineUp,
 } from "@codemirror/commands";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
-import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
+import {
+  ensureSyntaxTree,
+  HighlightStyle,
+  syntaxHighlighting,
+  syntaxTree,
+} from "@codemirror/language";
 import { languages } from "@codemirror/language-data";
 import {
   highlightSelectionMatches,
@@ -172,6 +177,27 @@ const appEditorTheme = EditorView.theme({
   },
 });
 
+const CODE_BLOCK_NODE_NAMES = new Set([
+  "FencedCode",
+  "CodeBlock",
+  "CodeText",
+  "CodeInfo",
+  "CodeMark",
+]);
+
+function isInsideCodeBlock(state: EditorState, pos: number): boolean {
+  const tree = ensureSyntaxTree(state, pos, 50) ?? syntaxTree(state);
+  let node: { type: { name: string }; parent: unknown } | null =
+    tree.resolveInner(pos, -1);
+  while (node) {
+    if (CODE_BLOCK_NODE_NAMES.has(node.type.name)) {
+      return true;
+    }
+    node = node.parent as typeof node;
+  }
+  return false;
+}
+
 const appHighlightStyle = HighlightStyle.define([
   { tag: tags.heading, color: "var(--accent-text)", fontWeight: "600" },
   { tag: tags.strong, fontWeight: "700", color: "var(--text-primary)" },
@@ -323,7 +349,9 @@ export const CodeMirrorPane = forwardRef<
             const mode = outlineModeRef.current;
             if (mode === "off") return false;
             const sel = view.state.selection.main;
-            if (!sel.empty) return false;
+            if (!sel.empty || isInsideCodeBlock(view.state, sel.head)) {
+              return false;
+            }
             const line = view.state.doc.lineAt(sel.head);
             const edit = computeOutlineEnter(
               line.text,
@@ -349,7 +377,9 @@ export const CodeMirrorPane = forwardRef<
             const mode = outlineModeRef.current;
             if (mode === "off") return false;
             const sel = view.state.selection.main;
-            if (!sel.empty) return false;
+            if (!sel.empty || isInsideCodeBlock(view.state, sel.head)) {
+              return false;
+            }
             const line = view.state.doc.lineAt(sel.head);
             const edit = computeOutlineTab(line.text, mode, false);
             if (!edit) return false;
@@ -371,7 +401,9 @@ export const CodeMirrorPane = forwardRef<
             const mode = outlineModeRef.current;
             if (mode === "off") return false;
             const sel = view.state.selection.main;
-            if (!sel.empty) return false;
+            if (!sel.empty || isInsideCodeBlock(view.state, sel.head)) {
+              return false;
+            }
             const line = view.state.doc.lineAt(sel.head);
             const edit = computeOutlineTab(line.text, mode, true);
             if (!edit) return false;
@@ -393,7 +425,9 @@ export const CodeMirrorPane = forwardRef<
             const mode = outlineModeRef.current;
             if (mode === "off") return false;
             const sel = view.state.selection.main;
-            if (!sel.empty) return false;
+            if (!sel.empty || isInsideCodeBlock(view.state, sel.head)) {
+              return false;
+            }
             const line = view.state.doc.lineAt(sel.head);
             const edit = computeOutlineBackspace(
               line.text,

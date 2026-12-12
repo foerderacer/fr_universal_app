@@ -1,3 +1,4 @@
+import { EditorView } from "@codemirror/view";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -122,6 +123,98 @@ describe("Phase 2 Docs component guards", () => {
 
     expect(onChange).not.toHaveBeenCalled();
     expect(cmContent?.textContent).toBe("1. First item");
+  });
+
+  it("does not trigger outline numbering inside fenced or indented code blocks, while still working outside", async () => {
+    let fencedDoc = "```\n1. example\n```";
+    await act(async () => {
+      root.render(
+        <CodeMirrorPane
+          key="fenced"
+          value={fencedDoc}
+          outlineMode="numeric"
+          onChange={(next) => {
+            fencedDoc = next;
+          }}
+        />,
+      );
+    });
+
+    const fencedContent = host.querySelector<HTMLElement>(".cm-content")!;
+    const fencedView = EditorView.findFromDOM(fencedContent)!;
+    // Place cursor at the exact end of `1. example` (line 2)
+    await act(async () => {
+      const line2 = fencedView.state.doc.line(2);
+      fencedView.dispatch({ selection: { anchor: line2.to } });
+      fencedContent.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          code: "Enter",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(fencedDoc).toBe("```\n1. example\n\n```");
+
+    let indentedDoc = "Paragraph\n\n    1. indented";
+    await act(async () => {
+      root.render(
+        <CodeMirrorPane
+          key="indented"
+          value={indentedDoc}
+          outlineMode="numeric"
+          onChange={(next) => {
+            indentedDoc = next;
+          }}
+        />,
+      );
+    });
+    const indentedContent = host.querySelector<HTMLElement>(".cm-content")!;
+    const indentedView = EditorView.findFromDOM(indentedContent)!;
+    await act(async () => {
+      const line3 = indentedView.state.doc.line(3);
+      indentedView.dispatch({ selection: { anchor: line3.to } });
+      indentedContent.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          code: "Enter",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(indentedDoc).not.toContain("2. ");
+
+    // Outside code blocks, outline Enter DOES insert `2. `
+    let normalDoc = "1. example";
+    await act(async () => {
+      root.render(
+        <CodeMirrorPane
+          key="normal"
+          value={normalDoc}
+          outlineMode="numeric"
+          onChange={(next) => {
+            normalDoc = next;
+          }}
+        />,
+      );
+    });
+    const normalContent = host.querySelector<HTMLElement>(".cm-content")!;
+    const normalView = EditorView.findFromDOM(normalContent)!;
+    await act(async () => {
+      const line1 = normalView.state.doc.line(1);
+      normalView.dispatch({ selection: { anchor: line1.to } });
+      normalContent.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          code: "Enter",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(normalDoc).toBe("1. example\n2. ");
   });
 
   it("resets TOC filter on document switch so headings are never stuck hidden", async () => {
