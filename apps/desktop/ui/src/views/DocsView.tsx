@@ -117,6 +117,127 @@ function readSyncScroll(): boolean {
   }
 }
 
+interface SplitPaneDividerProps {
+  splitRatio: number;
+  containerRef: React.RefObject<HTMLDivElement | null>;
+  onChangeRatio: (ratio: number) => void;
+  onCommitRatio: (ratio: number) => void;
+}
+
+function SplitPaneDivider({
+  splitRatio,
+  containerRef,
+  onChangeRatio,
+  onCommitRatio,
+}: SplitPaneDividerProps) {
+  const activePointerIdRef = useRef<number | null>(null);
+  const latestRatioRef = useRef(splitRatio);
+  latestRatioRef.current = splitRatio;
+
+  const endDrag = useCallback(
+    (persist: boolean) => {
+      if (activePointerIdRef.current === null) return;
+      activePointerIdRef.current = null;
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      if (persist) {
+        onCommitRatio(latestRatioRef.current);
+      }
+    },
+    [onCommitRatio],
+  );
+
+  // Tie global drag cursor/selection cleanup directly to the divider's own mount lifecycle
+  useEffect(() => {
+    return () => {
+      if (activePointerIdRef.current !== null) {
+        activePointerIdRef.current = null;
+        document.body.style.cursor = "";
+        document.body.style.userSelect = "";
+      }
+    };
+  }, []);
+
+  return (
+    <div
+      role="separator"
+      tabIndex={0}
+      aria-orientation="vertical"
+      aria-label="Resize editor and preview split (Arrow keys, Home or 0 to reset to 50/50, double-click to reset)"
+      aria-valuemin={20}
+      aria-valuemax={80}
+      aria-valuenow={Math.round(splitRatio)}
+      aria-valuetext={`${Math.round(splitRatio)} percent editor`}
+      onDoubleClick={() => {
+        onChangeRatio(50);
+        onCommitRatio(50);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+          e.preventDefault();
+          e.stopPropagation();
+          const step = e.shiftKey ? 10 : 4;
+          const delta = e.key === "ArrowRight" ? step : -step;
+          const next = Math.max(20, Math.min(80, splitRatio + delta));
+          onChangeRatio(next);
+          onCommitRatio(next);
+        } else if (e.key === "Home" || e.key === "0") {
+          e.preventDefault();
+          e.stopPropagation();
+          onChangeRatio(50);
+          onCommitRatio(50);
+        } else if (e.key === "End") {
+          e.preventDefault();
+          e.stopPropagation();
+          onChangeRatio(80);
+          onCommitRatio(80);
+        }
+      }}
+      onPointerDown={(e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        activePointerIdRef.current = e.pointerId;
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // Ignore environments without pointer capture support
+        }
+        document.body.style.cursor = "col-resize";
+        document.body.style.userSelect = "none";
+      }}
+      onPointerMove={(e) => {
+        if (activePointerIdRef.current !== e.pointerId) return;
+        const box = containerRef.current?.getBoundingClientRect();
+        if (!box || box.width <= 0) return;
+        const pct = ((e.clientX - box.left) / box.width) * 100;
+        onChangeRatio(Math.max(20, Math.min(80, pct)));
+      }}
+      onPointerUp={(e) => {
+        if (activePointerIdRef.current !== e.pointerId) return;
+        try {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        } catch {
+          // Ignore
+        }
+        endDrag(true);
+      }}
+      onPointerCancel={(e) => {
+        if (activePointerIdRef.current !== e.pointerId) return;
+        endDrag(false);
+      }}
+      onLostPointerCapture={() => {
+        endDrag(true);
+      }}
+      className="group/sep relative z-10 flex w-1.5 shrink-0 cursor-col-resize items-center justify-center border-x border-[var(--border-hairline)] bg-[var(--bg-sidebar)] transition-colors hover:bg-[var(--border-strong)]/25 focus-visible:bg-[var(--border-strong)]/25"
+    >
+      <span
+        aria-hidden="true"
+        className="h-6 w-[2px] rounded-full bg-[var(--border-strong)] opacity-40 transition-all group-hover/sep:h-10 group-hover/sep:bg-[var(--accent)] group-hover/sep:opacity-100 group-focus-visible/sep:h-10 group-focus-visible/sep:bg-[var(--accent)] group-focus-visible/sep:opacity-100"
+      />
+    </div>
+  );
+}
+
 export type DocsViewMode = "editor" | "split" | "preview" | "rich";
 
 interface DocTabState {
@@ -275,8 +396,6 @@ export function DocsView({
   const editorRef = useRef<CodeMirrorPaneHandle | null>(null);
   const previewRef = useRef<MarkdownPreviewPaneHandle | null>(null);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
-  const splitRatioRef = useRef(splitRatio);
-  splitRatioRef.current = splitRatio;
   const tabListRef = useRef<HTMLDivElement | null>(null);
   const loadSeqRef = useRef<Record<string, number>>({});
   const sessionFetchStartedRef = useRef(false);
@@ -1030,27 +1149,6 @@ export function DocsView({
     },
     [tabs, openDocument],
   );
-
-  const splitPointerIdRef = useRef<number | null>(null);
-
-  const finishSplitDrag = useCallback((persist: boolean) => {
-    if (splitPointerIdRef.current === null) return;
-    splitPointerIdRef.current = null;
-    document.body.style.cursor = "";
-    document.body.style.userSelect = "";
-    if (persist) {
-      writeSplitRatio(splitRatioRef.current);
-    }
-  }, []);
-
-  // Ensure cursor/userSelect are always cleaned up on unmount even if drag is active
-  useEffect(() => {
-    return () => {
-      splitPointerIdRef.current = null;
-      document.body.style.cursor = "";
-      document.body.style.userSelect = "";
-    };
-  }, []);
 
   const activeStats = useMemo(
     () =>
@@ -1813,88 +1911,12 @@ export function DocsView({
                       </div>
 
                       {/* Draggable Vertical Splitter (matches WorkspaceLayout handle) */}
-                      <div
-                        role="separator"
-                        tabIndex={0}
-                        aria-orientation="vertical"
-                        aria-label="Resize editor and preview split (Arrow keys, Home or 0 to reset to 50/50, double-click to reset)"
-                        aria-valuemin={20}
-                        aria-valuemax={80}
-                        aria-valuenow={Math.round(splitRatio)}
-                        aria-valuetext={`${Math.round(splitRatio)} percent editor`}
-                        onDoubleClick={() => {
-                          setSplitRatio(50);
-                          writeSplitRatio(50);
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            const step = e.shiftKey ? 10 : 4;
-                            const delta =
-                              e.key === "ArrowRight" ? step : -step;
-                            const next = Math.max(
-                              20,
-                              Math.min(80, splitRatio + delta),
-                            );
-                            setSplitRatio(next);
-                            writeSplitRatio(next);
-                          } else if (e.key === "Home" || e.key === "0") {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            setSplitRatio(50);
-                            writeSplitRatio(50);
-                          } else if (e.key === "End") {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            setSplitRatio(80);
-                            writeSplitRatio(80);
-                          }
-                        }}
-                        onPointerDown={(e) => {
-                          if (e.button !== 0) return;
-                          e.preventDefault();
-                          splitPointerIdRef.current = e.pointerId;
-                          try {
-                            e.currentTarget.setPointerCapture(e.pointerId);
-                          } catch {
-                            // Ignore environments without pointer capture support
-                          }
-                          document.body.style.cursor = "col-resize";
-                          document.body.style.userSelect = "none";
-                        }}
-                        onPointerMove={(e) => {
-                          if (splitPointerIdRef.current !== e.pointerId) return;
-                          const box =
-                            splitContainerRef.current?.getBoundingClientRect();
-                          if (!box || box.width <= 0) return;
-                          const pct = ((e.clientX - box.left) / box.width) * 100;
-                          const clamped = Math.max(20, Math.min(80, pct));
-                          setSplitRatio(clamped);
-                        }}
-                        onPointerUp={(e) => {
-                          if (splitPointerIdRef.current !== e.pointerId) return;
-                          try {
-                            e.currentTarget.releasePointerCapture(e.pointerId);
-                          } catch {
-                            // Ignore
-                          }
-                          finishSplitDrag(true);
-                        }}
-                        onPointerCancel={(e) => {
-                          if (splitPointerIdRef.current !== e.pointerId) return;
-                          finishSplitDrag(false);
-                        }}
-                        onLostPointerCapture={() => {
-                          finishSplitDrag(true);
-                        }}
-                        className="group/sep relative z-10 flex w-1.5 shrink-0 cursor-col-resize items-center justify-center border-x border-[var(--border-hairline)] bg-[var(--bg-sidebar)] transition-colors hover:bg-[var(--border-strong)]/25 focus-visible:bg-[var(--border-strong)]/25"
-                      >
-                        <span
-                          aria-hidden="true"
-                          className="h-6 w-[2px] rounded-full bg-[var(--border-strong)] opacity-40 transition-all group-hover/sep:h-10 group-hover/sep:bg-[var(--accent)] group-hover/sep:opacity-100 group-focus-visible/sep:h-10 group-focus-visible/sep:bg-[var(--accent)] group-focus-visible/sep:opacity-100"
-                        />
-                      </div>
+                      <SplitPaneDivider
+                        splitRatio={splitRatio}
+                        containerRef={splitContainerRef}
+                        onChangeRatio={setSplitRatio}
+                        onCommitRatio={writeSplitRatio}
+                      />
 
                       <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
                         <MarkdownPreviewPane

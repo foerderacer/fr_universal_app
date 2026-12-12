@@ -3,6 +3,7 @@ import {
   forwardRef,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -14,11 +15,11 @@ import {
 } from "../../lib/markdownHelpers";
 import {
   renderMarkdownPipeline,
-  sanitizeMermaidSvg,
   validateMermaidSource,
   type CodeBlockSpec,
   type MermaidBlockSpec,
 } from "../../lib/markdownPipeline";
+import { renderMermaidIsolated } from "../../lib/mermaidClient";
 import { openExternalUrl } from "../../lib/workspaceClient";
 
 export interface PreviewCheckboxTogglePayload {
@@ -26,6 +27,13 @@ export interface PreviewCheckboxTogglePayload {
   expectedMarkdown: string;
   markerOffset: number;
   line: number;
+}
+
+interface RenderedSnapshot {
+  html: string;
+  docPath: string;
+  markdown: string;
+  nonce: string;
 }
 
 export interface MarkdownPreviewPaneHandle {
@@ -66,7 +74,7 @@ export const MarkdownPreviewPane = forwardRef<
   },
   ref,
 ) {
-  const [renderedHtml, setRenderedHtml] = useState("");
+  const [snapshot, setSnapshot] = useState<RenderedSnapshot | null>(null);
   const [mermaidBlocks, setMermaidBlocks] = useState<MermaidBlockSpec[]>([]);
   const [isDark, setIsDark] = useState(() => isDarkThemeActive());
 
@@ -75,9 +83,7 @@ export const MarkdownPreviewPane = forwardRef<
   const containerRef = useRef<HTMLDivElement | null>(null);
   const articleRef = useRef<HTMLElement | null>(null);
   const codeMapRef = useRef<Map<string, CodeBlockSpec>>(new Map());
-  const renderedMetaRef = useRef<{ docPath: string; markdown: string } | null>(
-    null,
-  );
+  const committedSnapshotRef = useRef<RenderedSnapshot | null>(null);
   const latestPropsRef = useRef({ docPath, markdown });
   latestPropsRef.current = { docPath, markdown };
   const programmaticScrollUntilRef = useRef(0);
@@ -86,6 +92,11 @@ export const MarkdownPreviewPane = forwardRef<
   onVisibleLineChangeRef.current = onVisibleLineChange;
   const onToggleCheckboxRef = useRef(onToggleCheckbox);
   onToggleCheckboxRef.current = onToggleCheckbox;
+
+  // Sync committedSnapshotRef strictly AFTER React commits `snapshot.html` to the DOM
+  useLayoutEffect(() => {
+    committedSnapshotRef.current = snapshot;
+  }, [snapshot]);
 
   const docParentDir = useMemo(() => {
     const idx = docPath.lastIndexOf("/");
@@ -155,13 +166,12 @@ export const MarkdownPreviewPane = forwardRef<
       programmaticScrollUntilRef.current = Date.now() + 300;
       el.scrollIntoView({ behavior: "smooth", block: "start" });
     },
-    getRenderedHtml: () => articleRef.current?.innerHTML ?? renderedHtml,
+    getRenderedHtml: () => articleRef.current?.innerHTML ?? snapshot?.html ?? "",
   }));
 
-  // Invalidate rendered metadata immediately on tab switch so stale controls cannot fire
+  // Clear preview snapshot immediately on tab switch so stale controls cannot fire
   useEffect(() => {
-    renderedMetaRef.current = null;
-    setRenderedHtml("");
+    setSnapshot(null);
     setMermaidBlocks([]);
   }, [docPath]);
 
@@ -207,11 +217,12 @@ export const MarkdownPreviewPane = forwardRef<
         }
         if (seq === seqRef.current) {
           codeMapRef.current = codeMap;
-          renderedMetaRef.current = {
+          setSnapshot({
+            html: parsed.body.innerHTML,
             docPath: capturedDocPath,
             markdown: capturedMarkdown,
-          };
-          setRenderedHtml(parsed.body.innerHTML);
+            nonce: result.nonce,
+          });
           setMermaidBlocks(result.mermaidBlocks);
         }
       };
@@ -225,7 +236,7 @@ export const MarkdownPreviewPane = forwardRef<
     };
   }, [markdown, docPath, docParentDir]);
 
-  // Lazy-load and render Mermaid diagrams with strict security & SVG hash cache
+  // Render Mermaid diagrams inside the CSP-isolated sandbox iframe (zero live-DOM or network access)
   useEffect(() => {
     if (mermaidBlocks.length === 0) return;
     const seq = ++mermaidSeqRef.current;
@@ -254,67 +265,48 @@ export const MarkdownPreviewPane = forwardRef<
 
     const timer = window.setTimeout(() => {
       void (async () => {
-        try {
-          const mermaidModule = await import("mermaid");
-          const mermaid = mermaidModule.default;
-          mermaid.initialize({
-            startOnLoad: false,
-            securityLevel: "strict",
-            theme,
-            flowchart: { htmlLabels: false },
-            secure: [
-              "secure",
-              "securityLevel",
-              "startOnLoad",
-              "maxTextSize",
-              "suppressErrorRendering",
-              "themeCSS",
-              "htmlLabels",
-            ],
-          });
-
-          for (const { block, cacheKey } of uncached) {
-            if (seq !== mermaidSeqRef.current) return;
-            const host = containerRef.current?.querySelector<HTMLElement>(
-              `#${CSS.escape(block.id)}`,
-            );
-            if (!host) continue;
-            if (!block.source) {
-              host.innerHTML =
-                '<div class="fr-mermaid-error">Empty Mermaid diagram</div>';
-              continue;
-            }
-            const validationError = validateMermaidSource(block.source);
-            if (validationError) {
-              const errDiv = document.createElement("div");
-              errDiv.className = "fr-mermaid-error";
-              errDiv.textContent = validationError;
-              host.replaceChildren(errDiv);
-              continue;
-            }
-            try {
-              const renderId = `fr-mmd-${++mermaidRenderCounter}`;
-              const { svg } = await mermaid.render(renderId, block.source);
-              if (seq !== mermaidSeqRef.current) return;
-              const safeSvg = sanitizeMermaidSvg(svg, renderId);
-              mermaidSvgCache.set(cacheKey, safeSvg);
-              if (mermaidSvgCache.size > 120) {
-                const oldestKey = mermaidSvgCache.keys().next().value;
-                if (oldestKey) mermaidSvgCache.delete(oldestKey);
-              }
-              host.innerHTML = safeSvg;
-            } catch (err) {
-              if (seq !== mermaidSeqRef.current) return;
-              const msg =
-                err instanceof Error ? err.message : "Invalid Mermaid syntax";
-              const errDiv = document.createElement("div");
-              errDiv.className = "fr-mermaid-error";
-              errDiv.textContent = `Diagram syntax error: ${msg}`;
-              host.replaceChildren(errDiv);
-            }
+        for (const { block, cacheKey } of uncached) {
+          if (seq !== mermaidSeqRef.current) return;
+          const host = containerRef.current?.querySelector<HTMLElement>(
+            `#${CSS.escape(block.id)}`,
+          );
+          if (!host) continue;
+          if (!block.source) {
+            host.innerHTML =
+              '<div class="fr-mermaid-error">Empty Mermaid diagram</div>';
+            continue;
           }
-        } catch {
-          // Ignore dynamic import errors on unmount.
+          const validationError = validateMermaidSource(block.source);
+          if (validationError) {
+            const errDiv = document.createElement("div");
+            errDiv.className = "fr-mermaid-error";
+            errDiv.textContent = validationError;
+            host.replaceChildren(errDiv);
+            continue;
+          }
+          try {
+            const renderId = `fr-mmd-${++mermaidRenderCounter}`;
+            const safeSvg = await renderMermaidIsolated(
+              renderId,
+              block.source,
+              theme,
+            );
+            if (seq !== mermaidSeqRef.current) return;
+            mermaidSvgCache.set(cacheKey, safeSvg);
+            if (mermaidSvgCache.size > 120) {
+              const oldestKey = mermaidSvgCache.keys().next().value;
+              if (oldestKey) mermaidSvgCache.delete(oldestKey);
+            }
+            host.innerHTML = safeSvg;
+          } catch (err) {
+            if (seq !== mermaidSeqRef.current) return;
+            const msg =
+              err instanceof Error ? err.message : "Invalid Mermaid syntax";
+            const errDiv = document.createElement("div");
+            errDiv.className = "fr-mermaid-error";
+            errDiv.textContent = `Diagram syntax error: ${msg}`;
+            host.replaceChildren(errDiv);
+          }
         }
       })();
     }, 350);
@@ -323,7 +315,7 @@ export const MarkdownPreviewPane = forwardRef<
       window.clearTimeout(timer);
       mermaidSeqRef.current += 1;
     };
-  }, [mermaidBlocks, renderedHtml, isDark]);
+  }, [mermaidBlocks, snapshot, isDark]);
 
   // Cleanup pending scroll RAF on unmount
   useEffect(() => {
@@ -392,17 +384,20 @@ export const MarkdownPreviewPane = forwardRef<
           return;
         }
 
-        // 2. Clickable task list checkboxes (reject stale clicks if doc/content changed)
+        // 2. Clickable task list checkboxes (bound strictly to the committed snapshot's nonce & content)
         const checkbox = target.closest<HTMLInputElement>(
-          "input.fr-task-checkbox[data-task-offset]",
+          "input.fr-task-checkbox[data-task-offset][data-task-nonce]",
         );
         if (checkbox) {
           e.preventDefault();
-          const renderedMeta = renderedMetaRef.current;
+          const committed = committedSnapshotRef.current;
+          const checkboxNonce = checkbox.dataset.taskNonce;
           if (
-            !renderedMeta ||
-            renderedMeta.docPath !== latestPropsRef.current.docPath ||
-            renderedMeta.markdown !== latestPropsRef.current.markdown
+            !committed ||
+            !checkboxNonce ||
+            committed.nonce !== checkboxNonce ||
+            committed.docPath !== latestPropsRef.current.docPath ||
+            committed.markdown !== latestPropsRef.current.markdown
           ) {
             return;
           }
@@ -418,8 +413,8 @@ export const MarkdownPreviewPane = forwardRef<
             lineNum >= 1
           ) {
             onToggleCheckboxRef.current?.({
-              docPath: renderedMeta.docPath,
-              expectedMarkdown: renderedMeta.markdown,
+              docPath: committed.docPath,
+              expectedMarkdown: committed.markdown,
               markerOffset,
               line: lineNum,
             });
@@ -450,7 +445,7 @@ export const MarkdownPreviewPane = forwardRef<
         ref={articleRef}
         style={{ fontSize: `${(0.875 * zoomPercent) / 100}rem` }}
         className="fr-md-preview mx-auto w-full max-w-3xl"
-        dangerouslySetInnerHTML={{ __html: renderedHtml }}
+        dangerouslySetInnerHTML={{ __html: snapshot?.html ?? "" }}
       />
     </div>
   );

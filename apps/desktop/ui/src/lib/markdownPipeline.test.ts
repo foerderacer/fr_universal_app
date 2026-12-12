@@ -4,6 +4,7 @@ import {
   computeOutlineBackspace,
   computeOutlineEnter,
   computeOutlineTab,
+  createMermaidSafeConfig,
   extractFootnotes,
   extractHeadings,
   fromRoman,
@@ -41,9 +42,11 @@ describe("markdownPipeline sanitization & rendering", () => {
     expect(res.html).not.toContain("<input");
   });
 
-  it("strips raw HTML Tailwind/app classes, forged data-source-line, and colliding IDs", () => {
+  it("strips raw HTML Tailwind/app classes, forged data-source-line, and colliding footnote IDs even with footnote classes", () => {
     const crafted = [
       '<div class="fixed inset-0 z-50 bg-black" data-source-line="999" id="fn1">Spoof</div>',
+      '<li class="footnote-item" id="fn1">Class Spoof</li>',
+      '<sup class="footnote-ref"><a id="fnref1" href="#fn1">SpoofRef</a></sup>',
       "",
       "Footnote ref[^1].",
       "",
@@ -59,13 +62,18 @@ describe("markdownPipeline sanitization & rendering", () => {
     expect(spoofDiv?.getAttribute("class")).toBeNull();
     expect(spoofDiv?.getAttribute("data-source-line")).toBeNull();
     expect(spoofDiv?.getAttribute("id")).toBeNull();
-    // Real footnote anchor remains intact and unique
+
+    // Real footnote anchor & ref remain strictly unique and belong to the real footnote
     const fnTargets = doc.querySelectorAll('[id="fn1"]');
     expect(fnTargets).toHaveLength(1);
-    expect(fnTargets[0]?.classList.contains("footnote-item")).toBe(true);
+    expect(fnTargets[0]?.textContent).toContain("Real footnote.");
+
+    const fnRefs = doc.querySelectorAll('[id="fnref1"]');
+    expect(fnRefs).toHaveLength(1);
+    expect(fnRefs[0]?.textContent).not.toContain("SpoofRef");
   });
 
-  it("validates Mermaid source before render and sanitizes SVG URLs and unscoped CSS", () => {
+  it("validates Mermaid source before render and sanitizes root SVG, descendant URLs, and escaping CSS selectors", () => {
     expect(validateMermaidSource("flowchart LR\n  A --> B")).toBeNull();
     expect(
       validateMermaidSource('flowchart LR\n  A@{ img: "http://127.0.0.1:9000/hit.png" }'),
@@ -87,9 +95,12 @@ describe("markdownPipeline sanitization & rendering", () => {
     ).not.toBeNull();
 
     const unsafeSvg = [
-      '<svg id="fr-mmd-7" xmlns="http://www.w3.org/2000/svg">',
+      '<svg id="fr-mmd-7" xmlns="http://www.w3.org/2000/svg" style="position:fixed;background-image:url(http://127.0.0.1/root);max-width:100%" href="http://127.0.0.1/root-href" fill="url(http://127.0.0.1/root-fill)">',
       "<style>",
       "  body { display: none; }",
+      "  #fr-mmd-7 ~ * { display: none; }",
+      "  #fr-mmd-7 + div { opacity: 0; }",
+      "  #fr-mmd-7:has(~ div) { opacity: 0; }",
       "  #fr-mmd-7 .node rect { fill: #5562cc; background-image: url(http://127.0.0.1/a); position: fixed; }",
       "  #fr-mmd-7 .edge { marker-end: url(#fr-mmd-7_arrow); }",
       "</style>",
@@ -105,12 +116,63 @@ describe("markdownPipeline sanitization & rendering", () => {
     expect(safeSvg).not.toContain("<foreignObject");
     expect(safeSvg).not.toContain("127.0.0.1");
     expect(safeSvg).not.toContain("body");
+    expect(safeSvg).not.toContain("~ *");
+    expect(safeSvg).not.toContain("+ div");
+    expect(safeSvg).not.toContain(":has(");
     expect(safeSvg).not.toContain("position:fixed");
     expect(safeSvg).not.toContain("background-image");
-    // Scoped node styles, local marker fragment, and safe external link survive
+    // Root safe style, scoped node styles, local marker fragment, and safe external link survive
+    expect(safeSvg).toContain("max-width:100%");
     expect(safeSvg).toContain("#fr-mmd-7 .node rect");
     expect(safeSvg).toContain("url(#fr-mmd-7_arrow)");
     expect(safeSvg).toContain('href="https://example.com/docs"');
+  });
+
+  it("renders native SVG labels for flowchart and classDiagram without foreignObject loss", async () => {
+    // Stub SVG measurement APIs missing in jsdom so Mermaid's real layout engine runs end-to-end
+    const svgProto = SVGElement.prototype as unknown as {
+      getBBox?: () => { x: number; y: number; width: number; height: number };
+      getComputedTextLength?: () => number;
+    };
+    const origGetBBox = svgProto.getBBox;
+    const origTextLen = svgProto.getComputedTextLength;
+    svgProto.getBBox = () => ({ x: 0, y: 0, width: 80, height: 24 });
+    svgProto.getComputedTextLength = () => 60;
+
+    try {
+      const mermaidMod = await import("mermaid");
+      const mermaid = mermaidMod.default;
+      mermaid.initialize(createMermaidSafeConfig("default"));
+
+      const flowOut = await mermaid.render(
+        "fr-test-flow",
+        "flowchart LR\n  A[Battery Pack] --> B[Inverter Unit]",
+      );
+      const safeFlow = sanitizeMermaidSvg(flowOut.svg, "fr-test-flow");
+      expect(safeFlow.toLowerCase()).not.toContain("<foreignobject");
+      const flowDoc = new DOMParser().parseFromString(safeFlow, "text/html");
+      const flowLabels = Array.from(flowDoc.querySelectorAll("svg text")).map(
+        (el) => el.textContent ?? "",
+      );
+      expect(flowLabels.join(" ")).toContain("Battery Pack");
+      expect(flowLabels.join(" ")).toContain("Inverter Unit");
+
+      const classOut = await mermaid.render(
+        "fr-test-class",
+        "classDiagram\n  class Drivetrain {\n    +int torqueNm\n  }",
+      );
+      const safeClass = sanitizeMermaidSvg(classOut.svg, "fr-test-class");
+      expect(safeClass.toLowerCase()).not.toContain("<foreignobject");
+      const classDoc = new DOMParser().parseFromString(safeClass, "text/html");
+      const classLabels = Array.from(classDoc.querySelectorAll("svg text")).map(
+        (el) => el.textContent ?? "",
+      );
+      expect(classLabels.join(" ")).toContain("Drivetrain");
+      expect(classLabels.join(" ")).toContain("torqueNm");
+    } finally {
+      svgProto.getBBox = origGetBBox;
+      svgProto.getComputedTextLength = origTextLen;
+    }
   });
 
   it("renders KaTeX inline and block math while blocking LaTeX trust/XSS macros", () => {
@@ -227,15 +289,41 @@ describe("toggleCheckboxAtLine", () => {
     const after3 = toggleCheckboxAtOffset(after2, third.markerOffset);
     expect(after3.split("\r\n")[4]).toBe(">   [ ] Quoted continuation");
   });
+
+  it("maps checkbox offsets accurately across mixed CR, CRLF, and LF line endings", () => {
+    const md = "- [ ] First\r- [ ] Second\r\n- [ ] Third\n";
+    const rendered = renderMarkdownPipeline(md);
+    expect(rendered.taskCheckboxes).toHaveLength(3);
+
+    const toggledFirst = toggleCheckboxAtOffset(
+      md,
+      rendered.taskCheckboxes[0]!.markerOffset,
+    );
+    expect(toggledFirst).toBe("- [x] First\r- [ ] Second\r\n- [ ] Third\n");
+
+    const toggledSecond = toggleCheckboxAtOffset(
+      md,
+      rendered.taskCheckboxes[1]!.markerOffset,
+    );
+    expect(toggledSecond).toBe("- [ ] First\r- [x] Second\r\n- [ ] Third\n");
+
+    const toggledThird = toggleCheckboxAtOffset(
+      md,
+      rendered.taskCheckboxes[2]!.markerOffset,
+    );
+    expect(toggledThird).toBe("- [ ] First\r- [ ] Second\r\n- [x] Third\n");
+  });
 });
 
 describe("extractHeadings & computeDocStats", () => {
-  it("matches parser headings (Setext, quoted, skips raw HTML) and avoids slug & footnote collisions", () => {
+  it("matches parser headings (Setext, quoted, entity-encoded, skips raw HTML) and avoids slug & footnote collisions", () => {
     const md = [
       "Setext Title",
       "============",
       "",
       "> # Quoted Heading",
+      "",
+      "# A&#66;",
       "",
       "<div>",
       "# Not A Heading In Raw HTML",
@@ -261,6 +349,7 @@ describe("extractHeadings & computeDocStats", () => {
     expect(headings.map((h) => ({ level: h.level, text: h.text, slug: h.slug }))).toEqual([
       { level: 1, text: "Setext Title", slug: "setext-title" },
       { level: 1, text: "Quoted Heading", slug: "quoted-heading" },
+      { level: 1, text: "AB", slug: "ab" },
       { level: 2, text: "A", slug: "a" },
       { level: 2, text: "A", slug: "a-1" },
       { level: 2, text: "A-1", slug: "a-1-1" },
@@ -273,12 +362,14 @@ describe("extractHeadings & computeDocStats", () => {
       el.getAttribute("id"),
     );
     expect(new Set(allIds).size).toBe(allIds.length);
+    // Entity-encoded heading ID matches TOC slug
+    expect(doc.getElementById("ab")?.tagName.toLowerCase()).toBe("h1");
     // #fn1 must resolve to the footnote <li>, NOT the heading
     expect(doc.getElementById("fn1")?.tagName.toLowerCase()).toBe("li");
     expect(doc.getElementById("fn1-1")?.tagName.toLowerCase()).toBe("h2");
 
     const stats = computeDocStats(md);
-    expect(stats.lines).toBe(21);
+    expect(stats.lines).toBe(23);
     expect(stats.words).toBeGreaterThan(10);
     expect(stats.readingMinutes).toBe(1);
   });

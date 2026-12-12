@@ -4,6 +4,7 @@ import katex from "katex";
 import MarkdownIt from "markdown-it";
 import markdownItFootnote from "markdown-it-footnote";
 import { isSafeHref, isSafeRelativeRef, isStrictHttpUrl } from "./markdownHelpers";
+export { createMermaidSafeConfig, type MermaidTheme } from "./mermaidConfig";
 
 type MarkdownItInstance = InstanceType<typeof MarkdownIt>;
 type InlineRule = Parameters<MarkdownItInstance["inline"]["ruler"]["before"]>[2];
@@ -51,6 +52,7 @@ export interface TaskCheckboxSpec {
 }
 
 export interface RenderPipelineResult {
+  nonce: string;
   html: string;
   mermaidBlocks: MermaidBlockSpec[];
   codeBlocks: CodeBlockSpec[];
@@ -247,12 +249,85 @@ function sanitizeSvgCssDeclarations(rawDeclarations: string): string {
   return safeParts.join(";");
 }
 
+function isSelectorStrictlyScopedToRoot(selector: string, svgId: string): boolean {
+  const s = selector.trim();
+  if (!s) return false;
+  // Disallow selectors that can match or inspect ancestors/siblings outside the SVG root
+  if (/:has\s*\(|:root\b|\bhtml\b|\bbody\b/i.test(s)) {
+    return false;
+  }
+  const scopePrefix = `#${svgId}`;
+  if (!s.startsWith(scopePrefix)) return false;
+
+  // Walk past the first compound selector (`#svgId`, optional `.class`, `[attr]`, `:pseudo`)
+  // and ensure the FIRST combinator (if any) is strictly descendant (` `) or child (`>`),
+  // NEVER a sibling combinator (`+` or `~`) which would escape outside `#svgId`.
+  let i = scopePrefix.length;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+
+  // The character immediately after `#svgId` must end the ID token (not continue an identifier)
+  if (i < s.length && /[A-Za-z0-9_-]/.test(s.charAt(i))) {
+    return false;
+  }
+
+  while (i < s.length) {
+    const ch = s.charAt(i);
+    if (ch === "(") {
+      parenDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      parenDepth = Math.max(0, parenDepth - 1);
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      bracketDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "]") {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      i += 1;
+      continue;
+    }
+    if (parenDepth === 0 && bracketDepth === 0) {
+      if (ch === "+" || ch === "~") {
+        // Sibling combinator directly after `#svgId` escapes outside the diagram!
+        return false;
+      }
+      if (ch === ">") {
+        // Child combinator: everything to the right stays strictly inside `#svgId`
+        return true;
+      }
+      if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
+        // Check the next non-whitespace token: if it is `+` or `~`, it is a sibling
+        // combinator on `#svgId` (escapes outside). Otherwise it is a descendant combinator.
+        let j = i;
+        while (j < s.length && /\s/.test(s.charAt(j))) {
+          j += 1;
+        }
+        if (j >= s.length) return true;
+        const nextTok = s.charAt(j);
+        if (nextTok === "+" || nextTok === "~") {
+          return false;
+        }
+        return true;
+      }
+    }
+    i += 1;
+  }
+
+  return parenDepth === 0 && bracketDepth === 0;
+}
+
 function sanitizeScopedSvgStylesheet(css: string, svgId: string): string {
   if (!svgId || !/^[A-Za-z_][A-Za-z0-9_-]*$/.test(svgId)) {
     return "";
   }
   const stripped = css.replace(/\/\*[\s\S]*?\*\//g, "");
-  const scopePrefix = `#${svgId}`;
   const safeRules: string[] = [];
   const ruleRe = /([^{}@]+)\{([^{}]*)\}/g;
   let match: RegExpExecArray | null;
@@ -263,22 +338,7 @@ function sanitizeScopedSvgStylesheet(css: string, svgId: string): string {
     const scopedSelectors = rawSelectors
       .split(",")
       .map((s) => s.trim())
-      .filter((s) => {
-        if (!s.startsWith(scopePrefix)) return false;
-        const nextCh = s.charAt(scopePrefix.length);
-        return (
-          nextCh === "" ||
-          nextCh === " " ||
-          nextCh === "\t" ||
-          nextCh === "\n" ||
-          nextCh === "." ||
-          nextCh === ":" ||
-          nextCh === "[" ||
-          nextCh === ">" ||
-          nextCh === "+" ||
-          nextCh === "~"
-        );
-      });
+      .filter((s) => isSelectorStrictlyScopedToRoot(s, svgId));
     if (scopedSelectors.length === 0) continue;
     const cleanBody = sanitizeSvgCssDeclarations(rawBody);
     if (!cleanBody) continue;
@@ -342,7 +402,7 @@ export function sanitizeMermaidSvg(rawSvg: string, expectedRootId?: string): str
     "marker-end",
   ];
 
-  for (const el of Array.from(svg.querySelectorAll("*"))) {
+  for (const el of [svg, ...Array.from(svg.querySelectorAll("*"))]) {
     el.removeAttribute("xlink:href");
 
     if (el.hasAttribute("href")) {
@@ -473,6 +533,7 @@ function extractInlineHeadingText(
   for (const child of inlineTok.children) {
     if (
       child.type === "text" ||
+      child.type === "text_special" ||
       child.type === "code_inline" ||
       child.type === "math_inline"
     ) {
@@ -517,7 +578,7 @@ export function extractHeadings(markdown: string): HeadingItem[] {
  * Extracts GFM footnote definitions (`[^label]: content`), skipping fenced code blocks.
  */
 export function extractFootnotes(markdown: string): FootnoteItem[] {
-  const lines = markdown.split(/\r?\n/);
+  const lines = markdown.split(/\r\n|\r|\n/);
   const footnotes: FootnoteItem[] = [];
   let fenceChar: string | null = null;
   let fenceLen = 0;
@@ -553,7 +614,7 @@ export function extractFootnotes(markdown: string): FootnoteItem[] {
 }
 
 export function computeDocStats(markdown: string): DocStats {
-  const lines = markdown.length === 0 ? 0 : markdown.split(/\r?\n/).length;
+  const lines = markdown.length === 0 ? 0 : markdown.split(/\r\n|\r|\n/).length;
   const trimmed = markdown.trim();
   const words = trimmed ? trimmed.split(/\s+/).length : 0;
   const chars = markdown.length;
@@ -567,7 +628,13 @@ const TASK_LINE_PREFIX_RE =
 function computeLineStarts(markdown: string): number[] {
   const starts: number[] = [0];
   for (let i = 0; i < markdown.length; i += 1) {
-    if (markdown.charCodeAt(i) === 0x0a /* \n */) {
+    const ch = markdown.charCodeAt(i);
+    if (ch === 0x0d /* \r */) {
+      if (markdown.charCodeAt(i + 1) === 0x0a /* \n */) {
+        i += 1;
+      }
+      starts.push(i + 1);
+    } else if (ch === 0x0a /* \n */) {
       starts.push(i + 1);
     }
   }
@@ -808,11 +875,30 @@ export function renderMarkdownPipeline(markdown: string): RenderPipelineResult {
   const lineStarts = computeLineStarts(markdown);
   const noncedLineAttr = `data-fr-line-${nonce}`;
   const noncedHeadingIdAttr = `data-fr-hid-${nonce}`;
+  const noncedFnProvenanceAttr = `data-fr-fn-${nonce}`;
 
   const md = createConfiguredMarkdownIt();
 
-  // Annotate block tokens with nonced source lines, headings, and exact-offset task checkboxes
-  md.core.ruler.after("footnote_tail", "fr_source_lines_and_tasks", (state) => {
+  // Stamp nonced provenance on markdown-it-footnote generated tags so raw HTML cannot claim fn IDs
+  const origFootnoteOpen = md.renderer.rules.footnote_open;
+  if (origFootnoteOpen) {
+    md.renderer.rules.footnote_open = (tokens, idx, options, env, self) =>
+      origFootnoteOpen(tokens, idx, options, env, self).replace(
+        /^<li\b/,
+        `<li ${noncedFnProvenanceAttr}="1"`,
+      );
+  }
+  const origFootnoteRef = md.renderer.rules.footnote_ref;
+  if (origFootnoteRef) {
+    md.renderer.rules.footnote_ref = (tokens, idx, options, env, self) =>
+      origFootnoteRef(tokens, idx, options, env, self).replace(
+        /<a\b/,
+        `<a ${noncedFnProvenanceAttr}="1"`,
+      );
+  }
+
+  // Run at the END of the core ruler (after text_join & footnote_tail) so tokens match extractHeadings 1:1
+  md.core.ruler.push("fr_source_lines_and_tasks", (state) => {
     const tokens = state.tokens;
     reserveFootnoteIds(tokens, usedIds);
 
@@ -942,7 +1028,12 @@ export function renderMarkdownPipeline(markdown: string): RenderPipelineResult {
   // Strict DOMPurify pass on ALL untrusted Markdown & raw HTML
   const cleanHtml = DOMPurify.sanitize(rawHtml, {
     ALLOWED_TAGS: PREVIEW_ALLOWED_TAGS,
-    ALLOWED_ATTR: [...PREVIEW_ALLOWED_ATTR, noncedLineAttr, noncedHeadingIdAttr],
+    ALLOWED_ATTR: [
+      ...PREVIEW_ALLOWED_ATTR,
+      noncedLineAttr,
+      noncedHeadingIdAttr,
+      noncedFnProvenanceAttr,
+    ],
     FORBID_TAGS: [
       "script",
       "style",
@@ -985,7 +1076,7 @@ export function renderMarkdownPipeline(markdown: string): RenderPipelineResult {
     }
   }
 
-  // 2. Prevent raw HTML from forging heading/footnote/slot IDs
+  // 2. Prevent raw HTML from forging heading/footnote/slot IDs (verified via nonced provenance)
   const slotIdPrefix = `fr-`;
   const reservedFootnoteIdRe = /^fn(?:ref)?\d+(?::\d+)?$/;
   for (const el of Array.from(parsed.querySelectorAll("[id]"))) {
@@ -998,8 +1089,7 @@ export function renderMarkdownPipeline(markdown: string): RenderPipelineResult {
     if (isOwnSlot) continue;
     const isLegitFootnote =
       reservedFootnoteIdRe.test(id) &&
-      (el.classList.contains("footnote-item") ||
-        el.closest(".footnote-ref") !== null);
+      el.hasAttribute(noncedFnProvenanceAttr);
     if (isLegitFootnote) continue;
     // Strip any raw HTML id that collides with headings/footnotes or internal prefixes
     if (
@@ -1009,6 +1099,11 @@ export function renderMarkdownPipeline(markdown: string): RenderPipelineResult {
     ) {
       el.removeAttribute("id");
     }
+  }
+  for (const el of Array.from(
+    parsed.querySelectorAll(`[${noncedFnProvenanceAttr}]`),
+  )) {
+    el.removeAttribute(noncedFnProvenanceAttr);
   }
 
   // 3. Transfer parser-generated heading IDs and source-line markers from nonced attrs
@@ -1107,6 +1202,7 @@ export function renderMarkdownPipeline(markdown: string): RenderPipelineResult {
     input.className = "fr-task-checkbox";
     input.setAttribute("data-task-line", String(task.line));
     input.setAttribute("data-task-offset", String(task.markerOffset));
+    input.setAttribute("data-task-nonce", nonce);
     input.setAttribute(
       "aria-label",
       `Toggle task on line ${task.line}`,
@@ -1118,6 +1214,7 @@ export function renderMarkdownPipeline(markdown: string): RenderPipelineResult {
   }
 
   return {
+    nonce,
     html: parsed.body.innerHTML,
     mermaidBlocks,
     codeBlocks,
