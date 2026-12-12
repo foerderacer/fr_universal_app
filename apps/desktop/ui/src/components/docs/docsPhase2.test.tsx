@@ -241,6 +241,50 @@ describe("Phase 2 Docs component guards", () => {
       );
     });
     expect(normalDoc).toBe("1. example\n2. ");
+
+    // Outline item ending with inline code backticks still supports Tab (even at col 0) and Enter
+    let inlineCodeDoc = "1. item ending with `inline code`";
+    await act(async () => {
+      root.render(
+        <CodeMirrorPane
+          key="inline-code"
+          value={inlineCodeDoc}
+          outlineMode="numeric"
+          onChange={(next) => {
+            inlineCodeDoc = next;
+          }}
+        />,
+      );
+    });
+    const inlineContent = host.querySelector<HTMLElement>(".cm-content")!;
+    const inlineView = EditorView.findFromDOM(inlineContent)!;
+    await act(async () => {
+      const line1 = inlineView.state.doc.line(1);
+      inlineView.dispatch({ selection: { anchor: line1.from } });
+      inlineContent.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Tab",
+          code: "Tab",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(inlineCodeDoc).toBe("  1.1. item ending with `inline code`");
+
+    await act(async () => {
+      const line1 = inlineView.state.doc.line(1);
+      inlineView.dispatch({ selection: { anchor: line1.to } });
+      inlineContent.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          code: "Enter",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(inlineCodeDoc).toBe("  1.1. item ending with `inline code`\n  1.2. ");
   });
 
   it("resets TOC filter on document switch so headings are never stuck hidden", async () => {

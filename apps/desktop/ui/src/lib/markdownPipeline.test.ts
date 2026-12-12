@@ -347,9 +347,10 @@ describe("extractHeadings & computeDocStats", () => {
       "## A",
       "## A-1",
       "## fn1",
+      "## FR Setup",
       "## fr-mmd-1",
       "",
-      "See note[^1].",
+      "[Jump](#fr-setup) and note[^1].",
       "",
       "[^1]: Footnote body",
     ].join("\n");
@@ -365,6 +366,7 @@ describe("extractHeadings & computeDocStats", () => {
       { level: 2, text: "A", slug: "a-1" },
       { level: 2, text: "A-1", slug: "a-1-1" },
       { level: 2, text: "fn1", slug: "fn1-1" },
+      { level: 2, text: "FR Setup", slug: "fr-setup" },
       { level: 2, text: "fr-mmd-1", slug: "heading-fr-mmd-1" },
     ]);
 
@@ -379,11 +381,15 @@ describe("extractHeadings & computeDocStats", () => {
     // #fn1 must resolve to the footnote <li>, NOT the heading
     expect(doc.getElementById("fn1")?.tagName.toLowerCase()).toBe("li");
     expect(doc.getElementById("fn1-1")?.tagName.toLowerCase()).toBe("h2");
+    // Normal `FR Setup` heading keeps `#fr-setup` so fragment links stay intact
+    expect(doc.getElementById("fr-setup")?.tagName.toLowerCase()).toBe("h2");
+    expect(doc.querySelector('a[href="#fr-setup"]')).not.toBeNull();
+    // Internal Mermaid ID prefix remains reserved
     expect(doc.getElementById("fr-mmd-1")).toBeNull();
     expect(doc.getElementById("heading-fr-mmd-1")?.tagName.toLowerCase()).toBe("h2");
 
     const stats = computeDocStats(md);
-    expect(stats.lines).toBe(24);
+    expect(stats.lines).toBe(25);
     expect(stats.words).toBeGreaterThan(10);
     expect(stats.readingMinutes).toBe(1);
   });

@@ -509,10 +509,14 @@ export function slugifyHeading(text: string): string {
   return base || "section";
 }
 
+const INTERNAL_SLOT_ID_RE = /^fr-(?:mmd|katex|code|task)-/;
+
 function allocateUniqueSlug(rawText: string, usedIds: Set<string>): string {
   const rawBase = slugifyHeading(rawText);
-  // Reserve internal `fr-` prefix so headings can never collide with Mermaid/code/task IDs
-  const base = rawBase.startsWith("fr-") ? `heading-${rawBase}` : rawBase;
+  // Reserve only internal diagram/placeholder ID prefixes so headings like `# FR Setup` keep `#fr-setup`
+  const base = INTERNAL_SLOT_ID_RE.test(rawBase)
+    ? `heading-${rawBase}`
+    : rawBase;
   let candidate = base;
   let suffix = 1;
   while (usedIds.has(candidate)) {
@@ -1138,10 +1142,10 @@ export function renderMarkdownPipeline(markdown: string): RenderPipelineResult {
       reservedFootnoteIdRe.test(id) &&
       el.hasAttribute(noncedFnProvenanceAttr);
     if (isLegitFootnote) continue;
-    // Strip any raw HTML id that collides with headings/footnotes or internal prefixes
+    // Strip any raw HTML id that collides with headings/footnotes or internal slot prefixes
     if (
       usedIds.has(id) ||
-      id.startsWith(slotIdPrefix) ||
+      INTERNAL_SLOT_ID_RE.test(id) ||
       reservedFootnoteIdRe.test(id)
     ) {
       el.removeAttribute("id");

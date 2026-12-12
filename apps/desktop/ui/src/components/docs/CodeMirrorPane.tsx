@@ -177,13 +177,8 @@ const appEditorTheme = EditorView.theme({
   },
 });
 
-const CODE_BLOCK_NODE_NAMES = new Set([
-  "FencedCode",
-  "CodeBlock",
-  "CodeText",
-  "CodeInfo",
-  "CodeMark",
-]);
+// Only actual block-level code ancestors (never InlineCode / inline CodeMark backticks)
+const CODE_BLOCK_NODE_NAMES = new Set(["FencedCode", "CodeBlock"]);
 
 function hasCodeBlockAncestor(
   tree: ReturnType<typeof syntaxTree>,
