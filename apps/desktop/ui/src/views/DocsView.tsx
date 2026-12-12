@@ -705,6 +705,14 @@ export function DocsView({
         };
       }),
     );
+    setActiveWizard((cur) => {
+      if (!cur || !("targetPath" in cur)) return cur;
+      if (!matchesPathOrSubtree(cur.targetPath, fromPath)) return cur;
+      return {
+        ...cur,
+        targetPath: remapPathPrefix(cur.targetPath, fromPath, toPath),
+      };
+    });
   }, []);
 
   const applyExternalDelete = useCallback((deletedPath: string) => {
@@ -741,6 +749,16 @@ export function DocsView({
     setRecentFiles((prev) =>
       prev.filter((r) => !matchesPathOrSubtree(r.path, deletedPath)),
     );
+    setActiveWizard((cur) => {
+      if (!cur || !("targetPath" in cur)) return cur;
+      if (!matchesPathOrSubtree(cur.targetPath, deletedPath)) return cur;
+      // Close the modal if the deleted tab is no longer open (clean deleted tab);
+      // dirty tabs remain open in `tabs` so the user can still export/save a copy.
+      const stillOpen = tabsRef.current.some(
+        (t) => t.path === cur.targetPath && t.dirty && t.loaded,
+      );
+      return stillOpen ? cur : null;
+    });
   }, []);
 
   useEffect(() => {
@@ -2617,17 +2635,22 @@ export function DocsView({
           onClose={() => closeWizardInstance(activeWizard.instanceId)}
         />
       )}
-      {activeWizard?.kind === "export" && (
-        <ExportDocModal
-          key={activeWizard.instanceId}
-          docPath={activeWizard.targetPath}
-          markdown={
-            tabs.find((t) => t.path === activeWizard.targetPath)?.content ?? ""
-          }
-          onRevealInFiles={onRevealInFiles}
-          onClose={() => closeWizardInstance(activeWizard.instanceId)}
-        />
-      )}
+      {activeWizard?.kind === "export" &&
+        (() => {
+          const exportTab = tabs.find(
+            (t) => t.path === activeWizard.targetPath && t.loaded,
+          );
+          if (!exportTab) return null;
+          return (
+            <ExportDocModal
+              key={activeWizard.instanceId}
+              docPath={exportTab.path}
+              markdown={exportTab.content}
+              onRevealInFiles={onRevealInFiles}
+              onClose={() => closeWizardInstance(activeWizard.instanceId)}
+            />
+          );
+        })()}
       {contextMenu && (
         <DocsContextMenu
           x={contextMenu.x}

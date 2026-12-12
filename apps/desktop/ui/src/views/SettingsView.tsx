@@ -16,7 +16,7 @@ import {
   ShieldCheck,
   Trash2,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   AppUpdateCheckResult_Serialize,
   UpdateSettingsRequest,
@@ -120,6 +120,32 @@ export function SettingsView({
   const [docsPrefError, setDocsPrefError] = useState<UserFacingError | null>(
     null,
   );
+  const mountedRef = useRef(true);
+  const settingsQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const overviewCommitSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const enqueueSettingsOp = useCallback((op: () => Promise<void>) => {
+    const next = settingsQueueRef.current.then(op, op);
+    settingsQueueRef.current = next.catch(() => {});
+    return next;
+  }, []);
+
+  const commitOverview = useCallback(
+    (seq: number, updated: WorkspaceOverview_Serialize) => {
+      if (!mountedRef.current || seq !== overviewCommitSeqRef.current) return;
+      onOverviewUpdated(updated);
+    },
+    [onOverviewUpdated],
+  );
+
+  const anySettingsSaving = saving || savingDocsPref;
 
   useEffect(() => {
     setDocsViewMode(overview.config.docsDefaultViewMode);
@@ -147,27 +173,35 @@ export function SettingsView({
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    setSaving(true);
-    setSavedNotice(false);
+    if (anySettingsSaving) return;
     const parsedCacheLimit = Math.max(
       128,
       Math.min(32768, Math.round(Number(cacheLimitInput)) || 2048),
     );
     setCacheLimitInput(String(parsedCacheLimit));
-    try {
-      await onSave({
-        nextcloudUrl,
-        cacheLimitMb: parsedCacheLimit,
-        mcpServerEnabled,
-        theme,
-      });
-      setSavedNotice(true);
-      setTimeout(() => setSavedNotice(false), 2500);
-    } catch {
-      // Error displayed by parent.
-    } finally {
-      setSaving(false);
-    }
+    const snapshot = {
+      nextcloudUrl,
+      cacheLimitMb: parsedCacheLimit,
+      mcpServerEnabled,
+      theme,
+    };
+    setSaving(true);
+    setSavedNotice(false);
+    await enqueueSettingsOp(async () => {
+      overviewCommitSeqRef.current += 1;
+      try {
+        await onSave(snapshot);
+        if (!mountedRef.current) return;
+        setSavedNotice(true);
+        setTimeout(() => {
+          if (mountedRef.current) setSavedNotice(false);
+        }, 2500);
+      } catch {
+        // Error displayed by parent.
+      } finally {
+        if (mountedRef.current) setSaving(false);
+      }
+    });
   }
 
   async function handleResetUrl() {
@@ -229,45 +263,60 @@ export function SettingsView({
   }
 
   async function handleChangeDocsViewMode(nextMode: string) {
+    if (anySettingsSaving) return;
     const previousMode = overview.config.docsDefaultViewMode;
     setDocsViewMode(nextMode);
     setSavingDocsPref(true);
     setDocsPrefError(null);
     setDocsPrefNotice(null);
-    try {
-      const updated = await setDocsDefaultViewMode(nextMode);
-      onOverviewUpdated(updated);
-      setDocsPrefNotice("Default Docs view mode saved.");
-    } catch (err) {
-      setDocsViewMode(previousMode);
-      setDocsPrefError(toUserFacingError(err));
-    } finally {
-      setSavingDocsPref(false);
-    }
+    await enqueueSettingsOp(async () => {
+      const seq = ++overviewCommitSeqRef.current;
+      try {
+        const updated = await setDocsDefaultViewMode(nextMode);
+        commitOverview(seq, updated);
+        if (mountedRef.current) {
+          setDocsPrefNotice("Default Docs view mode saved.");
+        }
+      } catch (err) {
+        if (mountedRef.current) {
+          setDocsViewMode(previousMode);
+          setDocsPrefError(toUserFacingError(err));
+        }
+      } finally {
+        if (mountedRef.current) setSavingDocsPref(false);
+      }
+    });
   }
 
   async function handleSaveDocsTemplatesFolder() {
+    if (anySettingsSaving) return;
+    const normalized = docsTemplatesInput.trim() || null;
     setSavingDocsPref(true);
     setDocsPrefError(null);
     setDocsPrefNotice(null);
-    try {
-      const normalized = docsTemplatesInput.trim() || null;
-      const updated = await setDocsTemplatesFolder(normalized);
-      onOverviewUpdated(updated);
-      setDocsTemplatesInput(updated.config.docsTemplatesFolder ?? "");
-      setDocsPrefNotice(
-        normalized
-          ? `Team templates folder set to ${normalized}.`
-          : "Team templates folder cleared (using built-in templates only).",
-      );
-    } catch (err) {
-      setDocsPrefError(toUserFacingError(err));
-    } finally {
-      setSavingDocsPref(false);
-    }
+    await enqueueSettingsOp(async () => {
+      const seq = ++overviewCommitSeqRef.current;
+      try {
+        const updated = await setDocsTemplatesFolder(normalized);
+        commitOverview(seq, updated);
+        if (mountedRef.current) {
+          setDocsTemplatesInput(updated.config.docsTemplatesFolder ?? "");
+          setDocsPrefNotice(
+            normalized
+              ? `Team templates folder set to ${normalized}.`
+              : "Team templates folder cleared (using built-in templates only).",
+          );
+        }
+      } catch (err) {
+        if (mountedRef.current) setDocsPrefError(toUserFacingError(err));
+      } finally {
+        if (mountedRef.current) setSavingDocsPref(false);
+      }
+    });
   }
 
   async function handleAddDocsNotebook() {
+    if (anySettingsSaving) return;
     const raw = newNotebookInput.trim();
     if (!raw) return;
     const normalized = raw.startsWith("/") ? raw : `/${raw}`;
@@ -275,38 +324,47 @@ export function SettingsView({
       setNewNotebookInput("");
       return;
     }
+    const nextList = [...overview.config.docsNotebooks, normalized];
     setSavingDocsPref(true);
     setDocsPrefError(null);
     setDocsPrefNotice(null);
-    try {
-      const updated = await setDocsNotebooks([
-        ...overview.config.docsNotebooks,
-        normalized,
-      ]);
-      onOverviewUpdated(updated);
-      setNewNotebookInput("");
-      setDocsPrefNotice(`Added notebook folder ${normalized}.`);
-    } catch (err) {
-      setDocsPrefError(toUserFacingError(err));
-    } finally {
-      setSavingDocsPref(false);
-    }
+    await enqueueSettingsOp(async () => {
+      const seq = ++overviewCommitSeqRef.current;
+      try {
+        const updated = await setDocsNotebooks(nextList);
+        commitOverview(seq, updated);
+        if (mountedRef.current) {
+          setNewNotebookInput("");
+          setDocsPrefNotice(`Added notebook folder ${normalized}.`);
+        }
+      } catch (err) {
+        if (mountedRef.current) setDocsPrefError(toUserFacingError(err));
+      } finally {
+        if (mountedRef.current) setSavingDocsPref(false);
+      }
+    });
   }
 
   async function handleRemoveDocsNotebook(folderPath: string) {
+    if (anySettingsSaving) return;
+    const next = overview.config.docsNotebooks.filter((p) => p !== folderPath);
     setSavingDocsPref(true);
     setDocsPrefError(null);
     setDocsPrefNotice(null);
-    try {
-      const next = overview.config.docsNotebooks.filter((p) => p !== folderPath);
-      const updated = await setDocsNotebooks(next);
-      onOverviewUpdated(updated);
-      setDocsPrefNotice(`Removed notebook folder ${folderPath}.`);
-    } catch (err) {
-      setDocsPrefError(toUserFacingError(err));
-    } finally {
-      setSavingDocsPref(false);
-    }
+    await enqueueSettingsOp(async () => {
+      const seq = ++overviewCommitSeqRef.current;
+      try {
+        const updated = await setDocsNotebooks(next);
+        commitOverview(seq, updated);
+        if (mountedRef.current) {
+          setDocsPrefNotice(`Removed notebook folder ${folderPath}.`);
+        }
+      } catch (err) {
+        if (mountedRef.current) setDocsPrefError(toUserFacingError(err));
+      } finally {
+        if (mountedRef.current) setSavingDocsPref(false);
+      }
+    });
   }
 
   useEffect(() => {
@@ -455,7 +513,7 @@ export function SettingsView({
           <button
             type="submit"
             form="settings-form"
-            disabled={saving}
+            disabled={anySettingsSaving}
             className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--accent)] px-2.5 text-xs font-medium text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
           >
             <Save className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -708,7 +766,7 @@ export function SettingsView({
                   id="docs-default-view-mode"
                   ariaLabel="Default Docs view mode"
                   value={docsViewMode}
-                  disabled={savingDocsPref}
+                  disabled={anySettingsSaving}
                   onChange={(val) => void handleChangeDocsViewMode(val)}
                   options={[
                     { value: "split", label: "Split (Editor + Preview)" },
@@ -730,15 +788,21 @@ export function SettingsView({
                   <input
                     id="docs-templates-folder"
                     type="text"
-                    disabled={savingDocsPref}
+                    disabled={anySettingsSaving}
                     value={docsTemplatesInput}
                     onChange={(e) => setDocsTemplatesInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void handleSaveDocsTemplatesFolder();
+                      }
+                    }}
                     placeholder="/Templates"
                     className="mono-num h-8 block min-w-0 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-60"
                   />
                   <button
                     type="button"
-                    disabled={savingDocsPref}
+                    disabled={anySettingsSaving}
                     onClick={() => void handleSaveDocsTemplatesFolder()}
                     className="inline-flex h-8 shrink-0 items-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
                   >
@@ -768,7 +832,7 @@ export function SettingsView({
                       </span>
                       <button
                         type="button"
-                        disabled={savingDocsPref}
+                        disabled={anySettingsSaving}
                         aria-label={`Remove notebook ${folder}`}
                         onClick={() => void handleRemoveDocsNotebook(folder)}
                         className="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--status-danger-text)] disabled:opacity-50"
@@ -783,7 +847,7 @@ export function SettingsView({
                 <input
                   type="text"
                   aria-label="Add notebook folder path"
-                  disabled={savingDocsPref}
+                  disabled={anySettingsSaving}
                   value={newNotebookInput}
                   onChange={(e) => setNewNotebookInput(e.target.value)}
                   onKeyDown={(e) => {
@@ -797,7 +861,7 @@ export function SettingsView({
                 />
                 <button
                   type="button"
-                  disabled={savingDocsPref || !newNotebookInput.trim()}
+                  disabled={anySettingsSaving || !newNotebookInput.trim()}
                   onClick={() => void handleAddDocsNotebook()}
                   className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
                 >

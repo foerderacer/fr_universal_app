@@ -834,6 +834,11 @@ article:focus-visible,
     --accent: #4754bc;
     --accent-text: #4754bc;
     --accent-soft: rgba(85, 98, 204, 0.1);
+    --status-positive-text: #136c2e;
+    --status-danger-text: #b61d28;
+    --chart-2: #2e7d8a;
+    --chart-4: #8a6d3b;
+    --chart-5: #7b5b7a;
   }
 
   #fr-docs-print-root .fr-print-toc {

@@ -1,5 +1,6 @@
 import { isTauri } from "@tauri-apps/api/core";
 import type { ExportTocItem } from "../bindings/tauri";
+import { printActiveWindow } from "./docsClient";
 import { getMediaProxyUrl } from "./filesClient";
 import {
   isSafeRelativeRef,
@@ -15,6 +16,10 @@ import { renderMermaidIsolated } from "./mermaidClient";
 
 let exportMermaidCounter = 0;
 
+// Module-level print job guard so overlapping prints never clobber the workspace title or DOM.
+let activePrintPromise: Promise<void> | null = null;
+let savedOriginalTitle: string | null = null;
+
 function stripMarkdownExt(name: string): string {
   return name.replace(/\.(md|markdown)$/i, "") || "document";
 }
@@ -22,6 +27,21 @@ function stripMarkdownExt(name: string): string {
 function parentDirFromPath(docPath: string): string {
   const idx = docPath.lastIndexOf("/");
   return idx <= 0 ? "/" : docPath.slice(0, idx);
+}
+
+function isLoopbackHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    return (
+      host === "localhost" ||
+      host === "::1" ||
+      host === "0.0.0.0" ||
+      host.startsWith("127.")
+    );
+  } catch {
+    return true;
+  }
 }
 
 export function deriveExportFileName(docPath: string): string {
@@ -59,11 +79,11 @@ export function headingsToExportToc(headings: HeadingItem[]): ExportTocItem[] {
  *
  * Security boundary:
  * - For standalone `.html` export (`hydrateCloudImagesForPrint = false`), relative image
- *   references stay clean relative paths and ephemeral `127.0.0.1` loopback media-proxy
- *   URLs/tokens are NEVER written into exported files.
- * - For in-app `window.print()` (`hydrateCloudImagesForPrint = true`), relative Nextcloud
+ *   references stay clean relative paths and ephemeral loopback media-proxy URLs/tokens
+ *   are stripped from BOTH `<img src>` and `<a href>` (also re-enforced in Rust via `ammonia`).
+ * - For in-app Print/PDF (`hydrateCloudImagesForPrint = true`), relative Nextcloud
  *   images are hydrated transiently inside `#fr-docs-print-root` so embedded assets appear
- *   in the printed PDF, and the node is removed immediately after printing.
+ *   in the printed PDF, and the node is removed immediately when printing finishes or fails.
  */
 export async function renderExportBodyHtml(
   markdown: string,
@@ -77,8 +97,10 @@ export async function renderExportBodyHtml(
   const parser = new DOMParser();
   const doc = parser.parseFromString(rendered.html, "text/html");
 
-  // Strip transient interactive UI buttons (e.g. Copy Code buttons)
-  for (const btn of Array.from(doc.querySelectorAll(".fr-code-copy-btn"))) {
+  // Strip transient interactive UI buttons (Copy Code buttons emitted as `.fr-code-copy`)
+  for (const btn of Array.from(
+    doc.querySelectorAll(".fr-code-copy, .fr-code-copy-btn"),
+  )) {
     btn.remove();
   }
 
@@ -92,6 +114,17 @@ export async function renderExportBodyHtml(
     cb.removeAttribute("data-task-line");
     cb.removeAttribute("data-task-nonce");
     cb.removeAttribute("aria-label");
+  }
+
+  // Strip loopback URLs from links in standalone exports so media-proxy URLs/tokens never leak
+  if (!options.hydrateCloudImagesForPrint) {
+    for (const anchor of Array.from(doc.querySelectorAll("a[href]"))) {
+      const href = anchor.getAttribute("href")?.trim();
+      if (!href) continue;
+      if (isStrictHttpUrl(href) && isLoopbackHttpUrl(href)) {
+        anchor.removeAttribute("href");
+      }
+    }
   }
 
   // Resolve Mermaid blocks inside the CSP-isolated sandbox iframe using the target export theme
@@ -145,24 +178,8 @@ export async function renderExportBodyHtml(
           return;
         }
         if (isStrictHttpUrl(src)) {
-          // Never leak loopback media proxy URLs into standalone exports
-          if (!options.hydrateCloudImagesForPrint) {
-            try {
-              const parsed = new URL(src);
-              const host = parsed.hostname
-                .replace(/^\[|\]$/g, "")
-                .toLowerCase();
-              if (
-                host === "localhost" ||
-                host === "::1" ||
-                host === "0.0.0.0" ||
-                host.startsWith("127.")
-              ) {
-                img.removeAttribute("src");
-              }
-            } catch {
-              img.removeAttribute("src");
-            }
+          if (!options.hydrateCloudImagesForPrint && isLoopbackHttpUrl(src)) {
+            img.removeAttribute("src");
           }
           return;
         }
@@ -201,101 +218,146 @@ function escapePrintText(raw: string): string {
 
 /**
  * Mounts a dedicated `#fr-docs-print-root` directly on `document.body`, waits briefly
- * for embedded images to decode, triggers native OS `window.print()` (Save as PDF),
- * and tears down the print root cleanly on `afterprint`.
+ * for embedded images to decode, triggers native OS print (`WebviewWindow::print()` on
+ * desktop for full macOS WKWebView + Windows WebView2 support, `window.print()` in browser),
+ * and keeps the single active print job alive until cleanup finishes (or tears down
+ * immediately if printing throws).
  */
-export async function printRenderedDocument(
+export function printRenderedDocument(
   title: string,
   bodyHtml: string,
   toc: ExportTocItem[],
   includeToc: boolean,
 ): Promise<void> {
-  const existing = document.getElementById("fr-docs-print-root");
-  if (existing) existing.remove();
+  if (activePrintPromise) {
+    return Promise.reject(
+      new Error("A print dialog is already open. Close it before printing again."),
+    );
+  }
 
-  const root = document.createElement("div");
-  root.id = "fr-docs-print-root";
+  const job = (async () => {
+    const existing = document.getElementById("fr-docs-print-root");
+    if (existing) existing.remove();
 
-  const tocHtml =
-    includeToc && toc.length > 0
-      ? `<nav class="fr-print-toc" aria-label="Table of contents"><div class="fr-print-toc-title">Contents</div><ul>${toc
-          .slice(0, 200)
-          .map((item) => {
-            const level = Math.max(1, Math.min(6, item.level));
-            const indent = (level - 1) * 12;
-            return `<li style="padding-left:${indent}px"><a href="#${escapePrintText(item.slug)}">${escapePrintText(item.text)}</a></li>`;
-          })
-          .join("")}</ul></nav>`
-      : "";
+    const root = document.createElement("div");
+    root.id = "fr-docs-print-root";
 
-  root.innerHTML = `<article class="fr-md-preview fr-print-article">${tocHtml}${bodyHtml}</article>`;
-  document.body.appendChild(root);
+    const tocHtml =
+      includeToc && toc.length > 0
+        ? `<nav class="fr-print-toc" aria-label="Table of contents"><div class="fr-print-toc-title">Contents</div><ul>${toc
+            .slice(0, 200)
+            .map((item) => {
+              const level = Math.max(1, Math.min(6, item.level));
+              const indent = (level - 1) * 12;
+              return `<li style="padding-left:${indent}px"><a href="#${escapePrintText(item.slug)}">${escapePrintText(item.text)}</a></li>`;
+            })
+            .join("")}</ul></nav>`
+        : "";
 
-  // Wait up to 2.5s for any hydrated Nextcloud images inside the print root to finish loading
-  const imgs = Array.from(root.querySelectorAll("img"));
-  if (imgs.length > 0) {
-    await Promise.race([
-      Promise.all(
-        imgs.map(
-          (img) =>
-            new Promise<void>((resolve) => {
-              if (img.complete) {
-                resolve();
-                return;
-              }
-              const done = () => resolve();
-              img.addEventListener("load", done, { once: true });
-              img.addEventListener("error", done, { once: true });
-            }),
+    root.innerHTML = `<article class="fr-md-preview fr-print-article">${tocHtml}${bodyHtml}</article>`;
+    document.body.appendChild(root);
+
+    // Wait up to 2.5s for hydrated Nextcloud images inside the print root to finish loading
+    const imgs = Array.from(root.querySelectorAll("img"));
+    if (imgs.length > 0) {
+      await Promise.race([
+        Promise.all(
+          imgs.map(
+            (img) =>
+              new Promise<void>((resolve) => {
+                if (img.complete) {
+                  resolve();
+                  return;
+                }
+                const done = () => resolve();
+                img.addEventListener("load", done, { once: true });
+                img.addEventListener("error", done, { once: true });
+              }),
+          ),
         ),
-      ),
-      new Promise<void>((resolve) => window.setTimeout(resolve, 2500)),
-    ]);
-  }
-
-  const prevTitle = document.title;
-  document.title = title.trim() || prevTitle;
-  document.body.classList.add("fr-printing-doc");
-
-  let cleaned = false;
-  let mql: MediaQueryList | null = null;
-  let focusTimer: number | null = null;
-
-  const cleanup = () => {
-    if (cleaned) return;
-    cleaned = true;
-    if (focusTimer !== null) {
-      window.clearTimeout(focusTimer);
-      focusTimer = null;
+        new Promise<void>((resolve) => window.setTimeout(resolve, 2500)),
+      ]);
     }
-    document.body.classList.remove("fr-printing-doc");
-    document.title = prevTitle;
-    root.remove();
-    window.removeEventListener("afterprint", cleanup);
-    window.removeEventListener("focus", onWindowFocus);
-    mql?.removeEventListener?.("change", onPrintMediaChange);
-  };
 
-  const onPrintMediaChange = (e: MediaQueryListEvent) => {
-    if (!e.matches) cleanup();
-  };
+    if (savedOriginalTitle === null) {
+      savedOriginalTitle = document.title;
+    }
+    const restoreTitle = savedOriginalTitle;
+    document.title = title.trim() || restoreTitle;
+    document.body.classList.add("fr-printing-doc");
 
-  const onWindowFocus = () => {
-    if (focusTimer !== null) window.clearTimeout(focusTimer);
-    focusTimer = window.setTimeout(cleanup, 300);
-  };
+    await new Promise<void>((resolve, reject) => {
+      let cleaned = false;
+      let mql: MediaQueryList | null = null;
+      let focusTimer: number | null = null;
 
-  window.addEventListener("afterprint", cleanup, { once: true });
-  if (typeof window.matchMedia === "function") {
-    mql = window.matchMedia("print");
-    mql.addEventListener?.("change", onPrintMediaChange);
-  }
+      const teardown = () => {
+        if (cleaned) return;
+        cleaned = true;
+        if (focusTimer !== null) {
+          window.clearTimeout(focusTimer);
+          focusTimer = null;
+        }
+        document.body.classList.remove("fr-printing-doc");
+        document.title = restoreTitle;
+        savedOriginalTitle = null;
+        root.remove();
+        window.removeEventListener("afterprint", finishOk);
+        window.removeEventListener("focus", onWindowFocus);
+        window.removeEventListener("pointerdown", onUserReturn, true);
+        window.removeEventListener("keydown", onUserReturn, true);
+        mql?.removeEventListener?.("change", onPrintMediaChange);
+      };
 
-  try {
-    window.print();
-  } finally {
-    // Only schedule fallback cleanup once focus returns after the OS print dialog closes,
-    // never on a short timer that could clear the DOM while print preview is still open.
-    window.addEventListener("focus", onWindowFocus, { once: true });
-  }
+      const finishOk = () => {
+        if (cleaned) return;
+        teardown();
+        resolve();
+      };
+
+      const onPrintMediaChange = (e: MediaQueryListEvent) => {
+        if (!e.matches) finishOk();
+      };
+
+      const onWindowFocus = () => {
+        if (focusTimer !== null) window.clearTimeout(focusTimer);
+        focusTimer = window.setTimeout(finishOk, 250);
+      };
+
+      const onUserReturn = () => {
+        // Only fires once a native modal print sheet (e.g. macOS WKWebView sheet) has dismissed.
+        finishOk();
+      };
+
+      window.addEventListener("afterprint", finishOk, { once: true });
+      if (typeof window.matchMedia === "function") {
+        mql = window.matchMedia("print");
+        mql.addEventListener?.("change", onPrintMediaChange);
+      }
+
+      Promise.resolve()
+        .then(() => printActiveWindow())
+        .then(() => {
+          if (cleaned) return;
+          window.addEventListener("focus", onWindowFocus, { once: true });
+          window.addEventListener("pointerdown", onUserReturn, {
+            once: true,
+            capture: true,
+          });
+          window.addEventListener("keydown", onUserReturn, {
+            once: true,
+            capture: true,
+          });
+        })
+        .catch((err) => {
+          teardown();
+          reject(err);
+        });
+    });
+  })().finally(() => {
+    activePrintPromise = null;
+  });
+
+  activePrintPromise = job;
+  return job;
 }

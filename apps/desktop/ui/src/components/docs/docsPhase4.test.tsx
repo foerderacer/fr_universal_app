@@ -17,6 +17,7 @@ import {
   deriveCloudExportPath,
   deriveDocumentTitle,
   deriveExportFileName,
+  printRenderedDocument,
   renderExportBodyHtml,
 } from "../../lib/docsExport";
 import { ExportDocModal } from "./ExportDocModal";
@@ -30,6 +31,7 @@ let root: Root;
 
 beforeEach(() => {
   tauriMockState.isTauri = false;
+  document.title = "FR Universal App";
   host = document.createElement("div");
   document.body.appendChild(host);
   root = createRoot(host);
@@ -38,6 +40,9 @@ beforeEach(() => {
 afterEach(async () => {
   tauriMockState.isTauri = false;
   vi.restoreAllMocks();
+  document.getElementById("fr-docs-print-root")?.remove();
+  document.body.classList.remove("fr-printing-doc");
+  document.title = "FR Universal App";
   await act(async () => {
     root.unmount();
   });
@@ -61,7 +66,7 @@ describe("Phase 4 Docs export & print helpers", () => {
     expect(deriveDocumentTitle("/Docs/wing-spec.md", [])).toBe("wing-spec");
   });
 
-  it("strips interactive UI controls and blocks loopback media proxy URLs in standalone export HTML", async () => {
+  it("strips code-copy buttons, task metadata, and loopback URLs from both images and links in standalone export HTML", async () => {
     const md = [
       "# Report",
       "",
@@ -73,6 +78,8 @@ describe("Phase 4 Docs export & print helpers", () => {
       "",
       "![Local asset](./assets/plot.png)",
       "![Leaked loopback](http://127.0.0.1:43210/media?path=/secret&token=abc)",
+      "[Leaked link](http://127.0.0.1:43210/media?path=/doc&token=xyz)",
+      "[Public link](https://example.com/spec)",
       "![Public](https://example.com/chart.png)",
     ].join("\n");
 
@@ -81,19 +88,55 @@ describe("Phase 4 Docs export & print helpers", () => {
       hydrateCloudImagesForPrint: false,
     });
 
-    // No copy button or task nonce leaked
-    expect(html).not.toContain("fr-code-copy-btn");
+    // Real `.fr-code-copy` button and task nonces must be stripped
+    expect(html).not.toContain("fr-code-copy");
+    expect(html).not.toContain("<button");
     expect(html).not.toContain("data-task-nonce");
     expect(html).toContain('disabled=""');
 
-    // Relative asset and public HTTPS URL preserved; loopback proxy URL stripped
+    // Relative asset and public URLs preserved; loopback proxy URLs stripped from both img and a
     expect(html).toContain("./assets/plot.png");
     expect(html).toContain("https://example.com/chart.png");
+    expect(html).toContain("https://example.com/spec");
     expect(html).not.toContain("127.0.0.1");
     expect(html).not.toContain("token=abc");
+    expect(html).not.toContain("token=xyz");
   });
 
-  it("blocks modal dismissal while cloud HTML export is in flight and defaults overwrite to false", async () => {
+  it("cleans up print DOM and title immediately if print throws, and guards overlapping nonblocking prints", async () => {
+    document.title = "Workspace Title";
+
+    // Case 1: throwing print must tear down immediately
+    const printMock = vi.spyOn(window, "print").mockImplementation(() => {
+      throw new Error("Print driver unavailable");
+    });
+
+    await expect(
+      printRenderedDocument("Doc A", "<p>Body A</p>", [], false),
+    ).rejects.toThrow("Print driver unavailable");
+    expect(document.getElementById("fr-docs-print-root")).toBeNull();
+    expect(document.body.classList.contains("fr-printing-doc")).toBe(false);
+    expect(document.title).toBe("Workspace Title");
+
+    // Case 2: nonblocking print rejects overlapping print and restores original title on afterprint
+    printMock.mockImplementation(() => {});
+    const firstJob = printRenderedDocument("Doc A", "<p>Body A</p>", [], false);
+    await Promise.resolve();
+    expect(document.getElementById("fr-docs-print-root")).not.toBeNull();
+    expect(document.title).toBe("Doc A");
+
+    await expect(
+      printRenderedDocument("Doc B", "<p>Body B</p>", [], false),
+    ).rejects.toThrow("already open");
+
+    window.dispatchEvent(new Event("afterprint"));
+    await firstJob;
+    expect(document.getElementById("fr-docs-print-root")).toBeNull();
+    expect(document.body.classList.contains("fr-printing-doc")).toBe(false);
+    expect(document.title).toBe("Workspace Title");
+  });
+
+  it("blocks modal dismissal while cloud HTML export is in flight, exposes accessible states, and defaults overwrite to false", async () => {
     tauriMockState.isTauri = true;
     let resolveExport!: (path: string) => void;
     const exportSpy = vi
@@ -119,6 +162,16 @@ describe("Phase 4 Docs export & print helpers", () => {
       );
     });
 
+    // Theme buttons expose accessible aria-pressed state
+    const lightBtn = Array.from(document.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Light",
+    ) as HTMLButtonElement;
+    const darkBtn = Array.from(document.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Dark",
+    ) as HTMLButtonElement;
+    expect(lightBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(darkBtn.getAttribute("aria-pressed")).toBe("false");
+
     const saveCloudBtn = Array.from(document.querySelectorAll("button")).find(
       (b) => b.textContent?.includes("Save to Cloud"),
     ) as HTMLButtonElement;
@@ -143,10 +196,13 @@ describe("Phase 4 Docs export & print helpers", () => {
     });
     expect(onClose).not.toHaveBeenCalled();
 
-    // Settle export and verify Reveal in Files appears
+    // Settle export and verify status live-region and Reveal in Files appear
     await act(async () => {
       resolveExport("/Docs/spec.html");
     });
+
+    const statusBanner = document.querySelector('[role="status"]');
+    expect(statusBanner?.textContent).toContain("/Docs/spec.html");
 
     const revealBtn = Array.from(document.querySelectorAll("button")).find(
       (b) => b.textContent?.includes("Reveal in Files"),

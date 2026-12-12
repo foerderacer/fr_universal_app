@@ -24,6 +24,7 @@ edition = "2024"
 license = "AGPL-3.0-only"
 
 [workspace.dependencies]
+ammonia = "4"
 async-trait = "0.1"
 axum = "0.8"
 base64 = "0.22"

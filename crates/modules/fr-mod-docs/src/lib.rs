@@ -2,10 +2,12 @@
 //! account-scoped SQLite session & recent-document persistence, and Markdown
 //! workspace services over any [`StorageBackend`].
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
+use ammonia::UrlRelative;
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -17,6 +19,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use specta::Type;
+use url::Url;
 use uuid::Uuid;
 
 const MAX_NOTEBOOK_DIRS: usize = 80;
@@ -1347,8 +1350,242 @@ fn escape_html(raw: &str) -> String {
     out
 }
 
+fn is_safe_export_url(raw: &str, allow_mailto: bool) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('\\') {
+        return false;
+    }
+    if trimmed.starts_with('#') || trimmed.starts_with("./") || trimmed.starts_with("../") {
+        return true;
+    }
+    if let Ok(parsed) = Url::parse(trimmed) {
+        let scheme = parsed.scheme();
+        if scheme == "mailto" {
+            return allow_mailto;
+        }
+        if scheme != "http" && scheme != "https" {
+            return false;
+        }
+        let host = parsed
+            .host_str()
+            .unwrap_or("")
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
+        if host.is_empty()
+            || host == "localhost"
+            || host == "::1"
+            || host == "0.0.0.0"
+            || host.starts_with("127.")
+        {
+            return false;
+        }
+        return true;
+    }
+    let before_slash = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+    !before_slash.contains(':')
+}
+
+/// Sanitizes arbitrary body HTML at the Rust export trust boundary using `ammonia` (html5ever).
+///
+/// Strips `<script>`, `<style>`, `<iframe>`, `<object>`, `<button>`, `<form>`, `<foreignObject>`,
+/// all inline `style` attributes, all `on*` event handlers, unsafe protocols, and loopback
+/// (`127.*` / `localhost` / `::1` / `0.0.0.0`) URLs from both `href` and `src`.
+/// Preserves GFM Markdown HTML, KaTeX MathML, and safe Mermaid SVG primitives.
+pub fn sanitize_export_body_html(raw_html: &str) -> String {
+    let mut builder = ammonia::Builder::default();
+
+    let extra_tags = [
+        "section",
+        "nav",
+        "article",
+        "figure",
+        "figcaption",
+        "input",
+        // KaTeX MathML
+        "math",
+        "semantics",
+        "mrow",
+        "mi",
+        "mn",
+        "mo",
+        "ms",
+        "mtext",
+        "mspace",
+        "msqrt",
+        "mroot",
+        "mfrac",
+        "msup",
+        "msub",
+        "msubsup",
+        "mover",
+        "munder",
+        "munderover",
+        "mtable",
+        "mtr",
+        "mtd",
+        "mstyle",
+        "mpadded",
+        "mphantom",
+        "menclose",
+        "annotation",
+        // Safe Mermaid SVG primitives (no foreignObject, script, style, use, image, animate)
+        "svg",
+        "g",
+        "path",
+        "rect",
+        "circle",
+        "ellipse",
+        "line",
+        "polyline",
+        "polygon",
+        "text",
+        "tspan",
+        "defs",
+        "marker",
+        "lineargradient",
+        "radialgradient",
+        "stop",
+        "clippath",
+        "title",
+        "desc",
+    ];
+    builder.add_tags(extra_tags);
+    builder.add_clean_content_tags(["script", "style", "foreignobject", "iframe", "object"]);
+
+    let generic_attrs = ["id", "class", "title", "aria-label", "aria-hidden", "role"];
+    builder.add_generic_attributes(generic_attrs);
+
+    let mut tag_attrs: HashMap<&str, HashSet<&str>> = HashMap::new();
+    tag_attrs.insert("a", HashSet::from(["href", "target"]));
+    tag_attrs.insert("img", HashSet::from(["src", "alt", "width", "height"]));
+    tag_attrs.insert("input", HashSet::from(["type", "checked", "disabled"]));
+    tag_attrs.insert("th", HashSet::from(["align", "colspan", "rowspan"]));
+    tag_attrs.insert("td", HashSet::from(["align", "colspan", "rowspan"]));
+    tag_attrs.insert("ol", HashSet::from(["start"]));
+    tag_attrs.insert("math", HashSet::from(["display", "xmlns"]));
+    tag_attrs.insert("annotation", HashSet::from(["encoding"]));
+    tag_attrs.insert(
+        "mo",
+        HashSet::from([
+            "stretchy",
+            "fence",
+            "separator",
+            "lspace",
+            "rspace",
+            "movablelimits",
+        ]),
+    );
+    tag_attrs.insert("mspace", HashSet::from(["width", "height", "depth"]));
+    tag_attrs.insert("mfrac", HashSet::from(["linethickness"]));
+    tag_attrs.insert("mstyle", HashSet::from(["mathvariant", "displaystyle"]));
+
+    let svg_common = [
+        "viewbox",
+        "width",
+        "height",
+        "x",
+        "y",
+        "x1",
+        "y1",
+        "x2",
+        "y2",
+        "cx",
+        "cy",
+        "r",
+        "rx",
+        "ry",
+        "d",
+        "points",
+        "transform",
+        "fill",
+        "fill-opacity",
+        "stroke",
+        "stroke-width",
+        "stroke-dasharray",
+        "stroke-linecap",
+        "stroke-linejoin",
+        "stroke-opacity",
+        "opacity",
+        "text-anchor",
+        "dominant-baseline",
+        "alignment-baseline",
+        "dx",
+        "dy",
+        "font-size",
+        "font-weight",
+        "font-family",
+        "preserveaspectratio",
+        "xmlns",
+        "markerwidth",
+        "markerheight",
+        "refx",
+        "refy",
+        "orient",
+        "markerunits",
+        "offset",
+        "stop-color",
+        "stop-opacity",
+    ];
+    for svg_tag in [
+        "svg",
+        "g",
+        "path",
+        "rect",
+        "circle",
+        "ellipse",
+        "line",
+        "polyline",
+        "polygon",
+        "text",
+        "tspan",
+        "defs",
+        "marker",
+        "lineargradient",
+        "radialgradient",
+        "stop",
+        "clippath",
+    ] {
+        tag_attrs.insert(svg_tag, svg_common.into_iter().collect());
+    }
+    builder.tag_attributes(tag_attrs);
+
+    builder.url_schemes(HashSet::from(["http", "https", "mailto"]));
+    builder.url_relative(UrlRelative::PassThrough);
+    builder.attribute_filter(|element, attribute, value| {
+        if attribute.eq_ignore_ascii_case("style") {
+            return None;
+        }
+        if attribute.eq_ignore_ascii_case("href") {
+            return is_safe_export_url(value, true).then_some(Cow::Borrowed(value));
+        }
+        if attribute.eq_ignore_ascii_case("src") {
+            return is_safe_export_url(value, false).then_some(Cow::Borrowed(value));
+        }
+        if element == "input" {
+            if attribute == "type" {
+                return value
+                    .eq_ignore_ascii_case("checkbox")
+                    .then_some(Cow::Borrowed("checkbox"));
+            }
+            if attribute == "disabled" {
+                return Some(Cow::Borrowed(""));
+            }
+        }
+        if (attribute == "fill" || attribute == "stroke")
+            && value.to_ascii_lowercase().contains("url(")
+        {
+            return None;
+        }
+        Some(Cow::Borrowed(value))
+    });
+
+    builder.clean(raw_html).to_string()
+}
+
 /// Builds a self-contained, print-ready standalone `.html` document matching
-/// FR Universal App's light/dark design tokens, with strict CSP headers.
+/// FR Universal App's light/dark design tokens, with server-side `ammonia` HTML
+/// sanitization and strict CSP headers.
 pub fn build_standalone_html(
     title: &str,
     rendered_body_html: &str,
@@ -1360,6 +1597,8 @@ pub fn build_standalone_html(
             "Rendered HTML export exceeds the 10 MiB limit.".into(),
         ));
     }
+
+    let safe_body_html = sanitize_export_body_html(rendered_body_html);
 
     let safe_title = {
         let trimmed = title.trim();
@@ -1413,7 +1652,7 @@ pub fn build_standalone_html(
   --bg-app: #f3f4f6;
   --bg-sidebar: #f7f8fa;
   --bg-surface: #ffffff;
-  --border-hairline: rgba(15, 17, 21, 0.10);
+  --border-hairline: rgba(15, 17, 21, 0.09);
   --text-primary: #141518;
   --text-secondary: #4a4e58;
   --text-muted: #5f6470;
@@ -1431,18 +1670,18 @@ html.dark {{
   --bg-app: #0e0f12;
   --bg-sidebar: #121317;
   --bg-surface: #16181d;
-  --border-hairline: rgba(255, 255, 255, 0.09);
+  --border-hairline: rgba(255, 255, 255, 0.08);
   --text-primary: #eceef2;
   --text-secondary: #a4a9b5;
   --text-muted: #8e94a3;
-  --accent: #6875e8;
-  --accent-text: #8c97f5;
-  --accent-soft: rgba(104, 117, 232, 0.16);
-  --status-positive-text: #4ac26b;
-  --status-danger-text: #ff7b72;
-  --chart-2: #56b6c2;
-  --chart-4: #d19a66;
-  --chart-5: #c678dd;
+  --accent: #5e6ad2;
+  --accent-text: #8b96f0;
+  --accent-soft: rgba(94, 106, 210, 0.14);
+  --status-positive-text: #3fb950;
+  --status-danger-text: #f06a63;
+  --chart-2: #5b9aa6;
+  --chart-4: #a8906a;
+  --chart-5: #9d7b9b;
 }}
 * {{ box-sizing: border-box; }}
 body {{
@@ -1559,7 +1798,24 @@ body {{
   overflow-x: auto;
   break-inside: avoid;
 }}
-.fr-md-preview .fr-mermaid-block svg {{ max-width: 100%; height: auto; }}
+.fr-md-preview .fr-mermaid-block svg {{ max-width: 100%; height: auto; font-family: "Inter", sans-serif; }}
+.fr-md-preview .fr-mermaid-block svg .node rect,
+.fr-md-preview .fr-mermaid-block svg .node polygon,
+.fr-md-preview .fr-mermaid-block svg .node circle,
+.fr-md-preview .fr-mermaid-block svg .node ellipse {{ fill: var(--bg-surface); stroke: var(--accent); stroke-width: 1.5px; }}
+.fr-md-preview .fr-mermaid-block svg .edgePath .path,
+.fr-md-preview .fr-mermaid-block svg .flowchart-link {{ stroke: var(--text-secondary); fill: none; stroke-width: 1.5px; }}
+.fr-md-preview .fr-mermaid-block svg text {{ fill: var(--text-primary); }}
+.fr-md-preview .fr-mermaid-block svg .cluster rect {{ fill: var(--bg-app); stroke: var(--border-hairline); }}
+.fr-md-preview .fr-mermaid-block svg .task {{ fill: var(--accent); stroke: var(--accent-text); }}
+.fr-md-preview .fr-mermaid-block svg .done0,
+.fr-md-preview .fr-mermaid-block svg .done1,
+.fr-md-preview .fr-mermaid-block svg .done2,
+.fr-md-preview .fr-mermaid-block svg .done3 {{ fill: var(--bg-app); stroke: var(--text-muted); }}
+.fr-md-preview .fr-mermaid-block svg .crit0,
+.fr-md-preview .fr-mermaid-block svg .crit1,
+.fr-md-preview .fr-mermaid-block svg .crit2,
+.fr-md-preview .fr-mermaid-block svg .crit3 {{ fill: var(--status-danger-text); stroke: var(--status-danger-text); }}
 .fr-md-preview .fr-math-block {{ margin: 0.9rem 0; text-align: center; overflow-x: auto; break-inside: avoid; }}
 .fr-md-preview .katex-html {{ display: none; }}
 .fr-md-preview .katex-mathml {{ display: inline-block; }}
@@ -1574,6 +1830,24 @@ body {{
 .fr-md-preview .hljs-deletion {{ color: var(--status-danger-text); }}
 @page {{ margin: 16mm; }}
 @media print {{
+  :root, html.dark {{
+    color-scheme: light;
+    --bg-app: #ffffff;
+    --bg-sidebar: #f7f8fa;
+    --bg-surface: #ffffff;
+    --border-hairline: rgba(15, 17, 21, 0.14);
+    --text-primary: #141518;
+    --text-secondary: #3f434c;
+    --text-muted: #5f6470;
+    --accent: #4754bc;
+    --accent-text: #4754bc;
+    --accent-soft: rgba(85, 98, 204, 0.10);
+    --status-positive-text: #136c2e;
+    --status-danger-text: #b61d28;
+    --chart-2: #2e7d8a;
+    --chart-4: #8a6d3b;
+    --chart-5: #7b5b7a;
+  }}
   body {{ background: #ffffff; padding: 0; color: #141518; }}
   .fr-export-shell {{ max-width: none; border: none; border-radius: 0; padding: 0; background: #ffffff; }}
 }}
@@ -1583,7 +1857,7 @@ body {{
 <main class="fr-export-shell">
 {toc_html}
 <article class="fr-md-preview">
-{rendered_body_html}
+{safe_body_html}
 </article>
 </main>
 </body>
@@ -1631,6 +1905,45 @@ pub fn register_docs_tools(
     registry.register(DocsCreateNoteTool(storage_slot));
 }
 
+fn expect_args_object<'a>(
+    args: &'a Value,
+    allowed_keys: &[&str],
+) -> Result<&'a serde_json::Map<String, Value>> {
+    match args {
+        Value::Object(map) => {
+            for key in map.keys() {
+                if !allowed_keys.contains(&key.as_str()) {
+                    return Err(FrError::InvalidInput(format!(
+                        "Unexpected argument '{key}'."
+                    )));
+                }
+            }
+            Ok(map)
+        }
+        Value::Null => {
+            static EMPTY: std::sync::OnceLock<serde_json::Map<String, Value>> =
+                std::sync::OnceLock::new();
+            Ok(EMPTY.get_or_init(serde_json::Map::new))
+        }
+        _ => Err(FrError::InvalidInput(
+            "Tool arguments must be a JSON object.".into(),
+        )),
+    }
+}
+
+fn optional_string_arg<'a>(
+    map: &'a serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a str>> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(FrError::InvalidInput(format!(
+            "Argument '{key}' must be a string."
+        ))),
+    }
+}
+
 struct DocsListNotebooksTool(DocsNotebooksProvider);
 
 #[async_trait]
@@ -1657,7 +1970,8 @@ impl McpToolHandler for DocsListNotebooksTool {
     fn summarize_audit(&self, _args: &Value) -> String {
         "List configured Docs notebooks".into()
     }
-    async fn call(&self, _args: Value) -> Result<Value> {
+    async fn call(&self, args: Value) -> Result<Value> {
+        let _ = expect_args_object(&args, &[])?;
         let notebooks = (self.0)();
         Ok(json!({
             "notebooks": notebooks,
@@ -1712,20 +2026,45 @@ impl McpToolHandler for DocsListMarkdownFilesTool {
         }
     }
     async fn call(&self, args: Value) -> Result<Value> {
+        let map = expect_args_object(&args, &["folder", "max_depth"])?;
+        let folder_arg = match optional_string_arg(map, "folder")? {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(FrError::InvalidInput(
+                        "Argument 'folder' cannot be empty when provided.".into(),
+                    ));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+        let max_depth = match map.get("max_depth") {
+            None | Some(Value::Null) => 4usize,
+            Some(Value::Number(num)) => {
+                let Some(val) = num.as_u64() else {
+                    return Err(FrError::InvalidInput(format!(
+                        "Argument 'max_depth' must be an integer between 1 and {MAX_NOTEBOOK_DEPTH}."
+                    )));
+                };
+                if val < 1 || val > MAX_NOTEBOOK_DEPTH as u64 {
+                    return Err(FrError::InvalidInput(format!(
+                        "Argument 'max_depth' must be between 1 and {MAX_NOTEBOOK_DEPTH}."
+                    )));
+                }
+                val as usize
+            }
+            Some(_) => {
+                return Err(FrError::InvalidInput(format!(
+                    "Argument 'max_depth' must be an integer between 1 and {MAX_NOTEBOOK_DEPTH}."
+                )));
+            }
+        };
+
         let storage = require_storage(&self.0)?;
         let service = DocsService::new(storage);
-        let max_depth = args
-            .get("max_depth")
-            .and_then(Value::as_u64)
-            .map(|d| (d as usize).clamp(1, MAX_NOTEBOOK_DEPTH))
-            .unwrap_or(4);
 
-        if let Some(folder) = args
-            .get("folder")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(folder) = folder_arg {
             let tree = service.list_notebook_tree(folder, max_depth).await?;
             let mut markdown_files = Vec::new();
             collect_markdown_paths(&tree, &mut markdown_files);
@@ -1827,21 +2166,30 @@ impl McpToolHandler for DocsCreateNoteTool {
         format!("Create Markdown note '{path}'")
     }
     async fn call(&self, args: Value) -> Result<Value> {
-        let storage = require_storage(&self.0)?;
-        let service = DocsService::new(storage);
-        let raw_path = args
-            .get("path")
-            .and_then(Value::as_str)
+        let map = expect_args_object(&args, &["path", "title", "content", "template_id"])?;
+        let raw_path = optional_string_arg(map, "path")?
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| FrError::InvalidInput("Missing required field 'path'.".into()))?;
-        let title = args
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
+            .ok_or_else(|| FrError::InvalidInput("Missing required string field 'path'.".into()))?;
+        let title = optional_string_arg(map, "title")?.unwrap_or("").trim();
+        let content_opt = optional_string_arg(map, "content")?;
+        let template_id_opt = match optional_string_arg(map, "template_id")? {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(FrError::InvalidInput(
+                        "Argument 'template_id' cannot be empty when provided.".into(),
+                    ));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
 
-        let created = if let Some(content) = args.get("content").and_then(Value::as_str) {
+        let storage = require_storage(&self.0)?;
+        let service = DocsService::new(storage);
+
+        let created = if let Some(content) = content_opt {
             if content.len() > MAX_MCP_NOTE_BYTES {
                 return Err(FrError::InvalidInput(
                     "Note content exceeds the 2 MiB maximum size.".into(),
@@ -1849,12 +2197,7 @@ impl McpToolHandler for DocsCreateNoteTool {
             }
             service.create_note_raw(raw_path, content).await?
         } else {
-            let template_body = if let Some(tpl_id) = args
-                .get("template_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+            let template_body = if let Some(tpl_id) = template_id_opt {
                 let builtins = builtin_doc_templates();
                 builtins
                     .into_iter()
@@ -2506,7 +2849,7 @@ mod tests {
     }
 
     #[test]
-    fn build_standalone_html_escapes_title_toc_and_sets_csp() {
+    fn build_standalone_html_escapes_title_toc_sanitizes_body_and_overrides_print_palette() {
         let toc = vec![
             ExportTocItem {
                 level: 1,
@@ -2521,9 +2864,22 @@ mod tests {
                 line: 8,
             },
         ];
+        let untrusted_body = r#"
+            <h1 id="overview">Overview</h1>
+            <p style="background:url(https://evil.example/track)">Safe body</p>
+            <script>alert(1)</script>
+            <button class="fr-code-copy">Copy</button>
+            <a href="http://127.0.0.1:43210/media?token=secret">Loopback link</a>
+            <a href="https://example.com/spec">Public link</a>
+            <img src="http://localhost:8080/secret.png" alt="local">
+            <img src="http://[::1]:8080/v6.png" alt="v6">
+            <img src="./assets/plot.png" alt="chart" onerror="alert(1)">
+            <math><mfrac><mi>a</mi><mi>b</mi></mfrac></math>
+            <svg viewBox="0 0 10 10"><foreignObject><script>alert(2)</script></foreignObject><rect x="0" y="0" width="10" height="10"/></svg>
+        "#;
         let html = build_standalone_html(
             "Chassis \"Rev 4\" <Spec> & Notes",
-            "<h1>Overview</h1><p>Safe body</p>",
+            untrusted_body,
             "dark",
             &toc,
         )
@@ -2535,7 +2891,23 @@ mod tests {
         assert!(html.contains("Overview &lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(html.contains("href=\"#overview&quot;onclick\""));
         assert!(html.contains("Load &amp; Margin"));
-        assert!(!html.contains("<script>alert(1)</script>"));
+        // Server-side sanitizer stripped scripts, inline styles, buttons, loopback URLs, foreignObject
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("evil.example"));
+        assert!(!html.contains("fr-code-copy"));
+        assert!(!html.contains("127.0.0.1"));
+        assert!(!html.contains("localhost:8080"));
+        assert!(!html.contains("[::1]"));
+        assert!(!html.contains("onerror="));
+        assert!(!html.contains("foreignobject"));
+        // Safe content preserved
+        assert!(html.contains("https://example.com/spec"));
+        assert!(html.contains("./assets/plot.png"));
+        assert!(html.contains("<mfrac>"));
+        assert!(html.contains("<rect"));
+        // Dark theme matches app tokens & print palette overrides dark text tokens
+        assert!(html.contains("--accent: #5e6ad2;"));
+        assert!(html.contains(":root, html.dark {"));
     }
 
     #[tokio::test]
@@ -2648,6 +3020,26 @@ mod tests {
             .unwrap_err();
         assert!(matches!(bad_ext, FrError::InvalidInput(_)));
 
+        // Strict schema enforcement rejects mistyped arguments & unknown keys
+        assert!(matches!(
+            create
+                .call(json!({ "path": "/Docs/bad-type.md", "content": 123 }))
+                .await
+                .unwrap_err(),
+            FrError::InvalidInput(_)
+        ));
+        assert!(matches!(
+            create
+                .call(json!({ "path": "/Docs/extra.md", "unknown": true }))
+                .await
+                .unwrap_err(),
+            FrError::InvalidInput(_)
+        ));
+        assert!(matches!(
+            list_nb.call(json!({ "extra": 1 })).await.unwrap_err(),
+            FrError::InvalidInput(_)
+        ));
+
         // Explicit `content` is written verbatim without template placeholder expansion
         create
             .call(json!({
@@ -2666,9 +3058,27 @@ mod tests {
             "Literal {{title}} placeholder"
         );
 
-        // Listing Markdown files finds the newly created notes
+        // Listing Markdown files finds the newly created notes and enforces folder/max_depth schema
         let list_files = registry.get("docs_list_markdown_files").expect("tool");
         assert!(!list_files.is_write());
+        assert!(matches!(
+            list_files.call(json!({ "folder": 42 })).await.unwrap_err(),
+            FrError::InvalidInput(_)
+        ));
+        assert!(matches!(
+            list_files
+                .call(json!({ "max_depth": 0 }))
+                .await
+                .unwrap_err(),
+            FrError::InvalidInput(_)
+        ));
+        assert!(matches!(
+            list_files
+                .call(json!({ "max_depth": 99 }))
+                .await
+                .unwrap_err(),
+            FrError::InvalidInput(_)
+        ));
         let listed = list_files.call(json!({})).await.unwrap();
         assert_eq!(listed["count"], 2);
         assert_eq!(listed["markdownFiles"][0], "/Docs/mcp-note.md");

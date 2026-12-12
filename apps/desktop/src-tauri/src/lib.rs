@@ -115,6 +115,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::delete_formula_entry,
         commands::import_formula_library_json,
         commands::set_docs_default_view_mode,
+        commands::print_active_window,
         commands::build_standalone_doc_html,
         commands::export_doc_html_to_cloud,
     ])

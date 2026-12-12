@@ -263,6 +263,14 @@ export async function setDocsDefaultViewMode(
   return commands.setDocsDefaultViewMode(mode);
 }
 
+export async function printActiveWindow(): Promise<void> {
+  if (!isTauri()) {
+    window.print();
+    return;
+  }
+  await commands.printActiveWindow();
+}
+
 function escapePreviewHtml(raw: string): string {
   return raw
     .replace(/&/g, "&amp;")

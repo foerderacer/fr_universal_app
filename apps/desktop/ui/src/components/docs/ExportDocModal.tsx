@@ -68,6 +68,17 @@ export function ExportDocModal({
     };
   }, []);
 
+  // Reset stale cloud-export feedback if the document was renamed while the modal stayed open
+  const prevDocPathRef = useRef(docPath);
+  useEffect(() => {
+    if (prevDocPathRef.current !== docPath) {
+      prevDocPathRef.current = docPath;
+      setExportedCloudPath(null);
+      setStatusMessage(null);
+      setErrorMessage(null);
+    }
+  }, [docPath]);
+
   const cloudTargetPath = useMemo(
     () => deriveCloudExportPath(docPath),
     [docPath],
@@ -105,7 +116,7 @@ export function ExportDocModal({
         includeToc,
       );
       if (!mountedRef.current) return;
-      setStatusMessage("Print / Save as PDF dialog opened.");
+      setStatusMessage("Print / Save as PDF completed.");
     } catch (err) {
       if (!mountedRef.current) return;
       setErrorMessage(toUserFacingError(err).message);
@@ -124,6 +135,7 @@ export function ExportDocModal({
         theme,
         hydrateCloudImagesForPrint: false,
       });
+      if (!mountedRef.current) return;
       const fullHtml = await buildStandaloneDocHtml(
         title.trim() || deriveDocumentTitle(docPath, headings),
         bodyHtml,
@@ -162,6 +174,7 @@ export function ExportDocModal({
         theme,
         hydrateCloudImagesForPrint: false,
       });
+      if (!mountedRef.current) return;
       const savedPath = await exportDocHtmlToCloud(
         docPath,
         title.trim() || deriveDocumentTitle(docPath, headings),
@@ -209,12 +222,19 @@ export function ExportDocModal({
 
         {/* Feedback banners */}
         {errorMessage && (
-          <div className="border-b border-[var(--status-danger)] bg-[var(--status-danger-soft)] px-4 py-1.5 text-xs text-[var(--status-danger-text)]">
+          <div
+            role="alert"
+            className="border-b border-[var(--status-danger)] bg-[var(--status-danger-soft)] px-4 py-1.5 text-xs text-[var(--status-danger-text)]"
+          >
             {errorMessage}
           </div>
         )}
         {statusMessage && (
-          <div className="flex items-center justify-between gap-2 border-b border-[var(--status-positive)] bg-[var(--status-positive-soft)] px-4 py-1.5 text-xs text-[var(--status-positive-text)]">
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex items-center justify-between gap-2 border-b border-[var(--status-positive)] bg-[var(--status-positive-soft)] px-4 py-1.5 text-xs text-[var(--status-positive-text)]"
+          >
             <span className="inline-flex items-center gap-1.5">
               <Check className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
               {statusMessage}
@@ -263,9 +283,14 @@ export function ExportDocModal({
                 <span className="text-[11px] font-medium text-[var(--text-muted)] uppercase">
                   HTML Theme
                 </span>
-                <div className="inline-flex rounded-md border border-[var(--border-hairline)] bg-[var(--bg-app)] p-0.5 text-[11px]">
+                <div
+                  role="group"
+                  aria-label="HTML theme"
+                  className="inline-flex rounded-md border border-[var(--border-hairline)] bg-[var(--bg-app)] p-0.5 text-[11px]"
+                >
                   <button
                     type="button"
+                    aria-pressed={theme === "light"}
                     disabled={busy}
                     onClick={() => setTheme("light")}
                     className={`rounded px-2 py-0.5 font-medium disabled:opacity-50 ${
@@ -278,6 +303,7 @@ export function ExportDocModal({
                   </button>
                   <button
                     type="button"
+                    aria-pressed={theme === "dark"}
                     disabled={busy}
                     onClick={() => setTheme("dark")}
                     className={`rounded px-2 py-0.5 font-medium disabled:opacity-50 ${

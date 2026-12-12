@@ -3504,36 +3504,43 @@ pub async fn import_formula_library_json(
 
 #[tauri::command]
 #[specta::specta]
-pub async fn set_docs_default_view_mode(
+pub fn set_docs_default_view_mode(
     state: State<'_, AppState>,
     mode: String,
 ) -> Result<WorkspaceOverview, UserFacingError> {
     let normalized = normalize_docs_view_mode(&mode).to_owned();
-    let candidate = {
-        let mut cfg = state.current_config();
-        cfg.docs_default_view_mode = normalized.clone();
-        cfg
-    };
-    let store = state.config_store.clone();
-    tokio::task::spawn_blocking(move || store.save(&candidate))
-        .await
-        .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
-        .map_err(UserFacingError::from)?;
-
     {
-        let mut guard = state.config.lock().map_err(|_| UserFacingError {
-            code: "internal_lock".into(),
-            title: "Configuration temporarily busy".into(),
-            message: "Could not update the default Docs view mode right now.".into(),
-            recovery_hint: Some("Try again in a moment.".into()),
-            technical_details: None,
-        })?;
-        guard.docs_default_view_mode = normalized;
+        let mut guard = state
+            .config
+            .lock()
+            .map_err(|_| lock_error("Mutex poisoned while saving Docs default view mode"))?;
+        let mut candidate = guard.clone();
+        candidate.docs_default_view_mode = normalized;
+        state
+            .config_store
+            .save(&candidate)
+            .map_err(UserFacingError::from)?;
+        *guard = candidate;
     }
     state.events.publish(AppEvent::ConfigUpdated {
         timestamp: Utc::now(),
     });
     Ok(build_overview(&state))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn print_active_window(window: tauri::WebviewWindow) -> Result<(), UserFacingError> {
+    window.print().map_err(|err| UserFacingError {
+        code: "print_failed".into(),
+        title: "Couldn't open the Print dialog".into(),
+        message: "Your operating system could not open the print dialog for this document.".into(),
+        recovery_hint: Some(
+            "You can download the document as Standalone HTML and print it from your browser."
+                .into(),
+        ),
+        technical_details: Some(err.to_string()),
+    })
 }
 
 #[tauri::command]

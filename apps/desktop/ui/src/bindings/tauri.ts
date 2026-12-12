@@ -111,6 +111,7 @@ export const commands = {
 	deleteFormulaEntry: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("delete_formula_entry", { id }, options),
 	importFormulaLibraryJson: (jsonText: string, options?: InvokeOptions) => __TAURI_INVOKE<ImportFormulasResult>("import_formula_library_json", { jsonText }, options),
 	setDocsDefaultViewMode: (mode: string, options?: InvokeOptions) => __TAURI_INVOKE<WorkspaceOverview_Serialize>("set_docs_default_view_mode", { mode }, options),
+	printActiveWindow: (options?: InvokeOptions) => __TAURI_INVOKE<null>("print_active_window", undefined, options),
 	buildStandaloneDocHtml: (title: string, renderedBodyHtml: string, theme: string, toc: ExportTocItem[], options?: InvokeOptions) => __TAURI_INVOKE<string>("build_standalone_doc_html", { title, renderedBodyHtml, theme, toc }, options),
 	exportDocHtmlToCloud: (docPath: string, title: string, renderedBodyHtml: string, theme: string, toc: ExportTocItem[], overwrite: boolean, options?: InvokeOptions) => __TAURI_INVOKE<CloudPath>("export_doc_html_to_cloud", { docPath, title, renderedBodyHtml, theme, toc, overwrite }, options),
 };
