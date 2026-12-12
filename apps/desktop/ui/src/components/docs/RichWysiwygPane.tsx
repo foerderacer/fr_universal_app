@@ -60,14 +60,20 @@ function encodeMarkdownPathSegments(rawPath: string): string {
 }
 
 function formatMarkdownImageDestination(rawSrc: string): string {
-  const safe = rawSrc
+  return rawSrc
     .replace(/\r|\n/g, "")
+    .replace(/\s/g, "%20")
+    .replace(/\(/g, "%28")
+    .replace(/\)/g, "%29")
     .replace(/</g, "%3C")
     .replace(/>/g, "%3E");
-  if (/[\s()]/.test(safe)) {
-    return `<${safe}>`;
-  }
-  return safe;
+}
+
+function escapeMarkdownAltText(alt: string): string {
+  return alt
+    .replace(/\\/g, "\\\\")
+    .replace(/\[/g, "\\[")
+    .replace(/\]/g, "\\]");
 }
 
 function createTurndown(docParentDir: string): TurndownService {
@@ -147,7 +153,7 @@ function createTurndown(docParentDir: string): TurndownService {
         }
       }
       return src
-        ? `![${alt.replace(/\]/g, "\\]")}](${formatMarkdownImageDestination(src)})`
+        ? `![${escapeMarkdownAltText(alt)}](${formatMarkdownImageDestination(src)})`
         : "";
     },
   });
