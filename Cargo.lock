@@ -1394,10 +1394,12 @@ dependencies = [
 name = "fr-mod-docs"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "bytes",
  "chrono",
  "directories",
  "fr-core",
+ "fr-mcp",
  "fr-storage",
  "rusqlite",
  "serde",

@@ -13,8 +13,9 @@ use fr_mcp::{
     McpServerStatus, McpToolCallOutput, PendingWriteApproval, build_client_config_snippet,
 };
 use fr_mod_docs::{
-    DocTemplateItem, DocsService, DocsSessionState, FormulaEntry, ImportFormulasResult,
-    NotebookNode, UpsertFormulaRequest,
+    DocTemplateItem, DocsService, DocsSessionState, ExportTocItem, FormulaEntry,
+    ImportFormulasResult, NotebookNode, UpsertFormulaRequest, build_standalone_html,
+    normalize_docs_view_mode,
 };
 use fr_mod_files::{FileItemView, FilePreviewPayload, FilesService, MarkdownDocument};
 use fr_mod_finance::{FinanceCurrencySummary, FinanceEntry, UpsertFinanceEntryRequest};
@@ -3499,6 +3500,81 @@ pub async fn import_formula_library_json(
         .await
         .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
         .map_err(UserFacingError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn set_docs_default_view_mode(
+    state: State<'_, AppState>,
+    mode: String,
+) -> Result<WorkspaceOverview, UserFacingError> {
+    let normalized = normalize_docs_view_mode(&mode).to_owned();
+    let candidate = {
+        let mut cfg = state.current_config();
+        cfg.docs_default_view_mode = normalized.clone();
+        cfg
+    };
+    let store = state.config_store.clone();
+    tokio::task::spawn_blocking(move || store.save(&candidate))
+        .await
+        .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
+        .map_err(UserFacingError::from)?;
+
+    {
+        let mut guard = state.config.lock().map_err(|_| UserFacingError {
+            code: "internal_lock".into(),
+            title: "Configuration temporarily busy".into(),
+            message: "Could not update the default Docs view mode right now.".into(),
+            recovery_hint: Some("Try again in a moment.".into()),
+            technical_details: None,
+        })?;
+        guard.docs_default_view_mode = normalized;
+    }
+    state.events.publish(AppEvent::ConfigUpdated {
+        timestamp: Utc::now(),
+    });
+    Ok(build_overview(&state))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn build_standalone_doc_html(
+    title: String,
+    rendered_body_html: String,
+    theme: String,
+    toc: Vec<ExportTocItem>,
+) -> Result<String, UserFacingError> {
+    build_standalone_html(&title, &rendered_body_html, &theme, &toc).map_err(UserFacingError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn export_doc_html_to_cloud(
+    state: State<'_, AppState>,
+    doc_path: String,
+    title: String,
+    rendered_body_html: String,
+    theme: String,
+    toc: Vec<ExportTocItem>,
+    overwrite: bool,
+) -> Result<CloudPath, UserFacingError> {
+    let service = require_docs_service(&state)?;
+    let exported = service
+        .export_doc_html_to_cloud(
+            &doc_path,
+            &title,
+            &rendered_body_html,
+            &theme,
+            &toc,
+            overwrite,
+        )
+        .await
+        .map_err(UserFacingError::from)?;
+    state.events.publish(AppEvent::FileCreated {
+        path: exported.as_str().to_owned(),
+        timestamp: Utc::now(),
+    });
+    Ok(exported)
 }
 
 #[cfg(test)]

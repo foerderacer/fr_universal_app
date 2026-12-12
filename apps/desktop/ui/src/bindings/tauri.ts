@@ -110,6 +110,9 @@ export const commands = {
 	upsertFormulaEntry: (request: UpsertFormulaRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<FormulaEntry>("upsert_formula_entry", { request }, options),
 	deleteFormulaEntry: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("delete_formula_entry", { id }, options),
 	importFormulaLibraryJson: (jsonText: string, options?: InvokeOptions) => __TAURI_INVOKE<ImportFormulasResult>("import_formula_library_json", { jsonText }, options),
+	setDocsDefaultViewMode: (mode: string, options?: InvokeOptions) => __TAURI_INVOKE<WorkspaceOverview_Serialize>("set_docs_default_view_mode", { mode }, options),
+	buildStandaloneDocHtml: (title: string, renderedBodyHtml: string, theme: string, toc: ExportTocItem[], options?: InvokeOptions) => __TAURI_INVOKE<string>("build_standalone_doc_html", { title, renderedBodyHtml, theme, toc }, options),
+	exportDocHtmlToCloud: (docPath: string, title: string, renderedBodyHtml: string, theme: string, toc: ExportTocItem[], overwrite: boolean, options?: InvokeOptions) => __TAURI_INVOKE<CloudPath>("export_doc_html_to_cloud", { docPath, title, renderedBodyHtml, theme, toc, overwrite }, options),
 };
 
 /* Types */
@@ -305,6 +308,14 @@ export type DocsSessionState_Serialize = {
 
 /**  Opaque entity tag used for optimistic concurrency (`If-Match` / HTTP 412 conflict detection). */
 export type Etag = string;
+
+/**  Heading item included in a standalone HTML Table of Contents. */
+export type ExportTocItem = {
+	level: number,
+	text: string,
+	slug: string,
+	line: number,
+};
 
 /**  Metadata for an external MCP server registered in the workspace. */
 export type ExternalMcpServer = {

@@ -4,15 +4,18 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use directories::ProjectDirs;
 use fr_core::{FrError, FrModule, ModuleCapability, ModuleDescriptor, ModuleStatus, Result};
+use fr_mcp::{McpToolHandler, McpToolRegistry};
 use fr_storage::{CloudPath, FileKind, StorageBackend};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use specta::Type;
 use uuid::Uuid;
 
@@ -25,6 +28,18 @@ const MAX_FORMULA_IMPORT_COUNT: usize = 500;
 const MAX_CLOUD_TEMPLATES: usize = 40;
 const MAX_TEMPLATE_FILE_BYTES: u64 = 256 * 1024;
 const MAX_DOC_ASSET_BYTES: usize = 15 * 1024 * 1024;
+const MAX_EXPORT_HTML_BYTES: usize = 10 * 1024 * 1024;
+const MAX_MCP_NOTE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Heading item included in a standalone HTML Table of Contents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportTocItem {
+    pub level: u8,
+    pub text: String,
+    pub slug: String,
+    pub line: u32,
+}
 
 /// Distinguishes folders from Markdown documents in a notebook tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -1223,6 +1238,644 @@ impl DocsService {
             .await?;
         Ok(rel)
     }
+
+    /// Creates a new Markdown note at `target_path` with verbatim `content` (without template
+    /// substitution), refusing to clobber any existing file.
+    pub async fn create_note_raw(&self, target_path: &str, content: &str) -> Result<CloudPath> {
+        let dest = CloudPath::parse(target_path)?;
+        let file_name = dest.file_name().ok_or_else(|| {
+            FrError::InvalidInput("Target path must include a Markdown file name.".into())
+        })?;
+        if !is_markdown_filename(file_name) {
+            return Err(FrError::InvalidInput(
+                "Markdown documents must use a .md or .markdown extension.".into(),
+            ));
+        }
+
+        if let Some(parent) = dest.parent()
+            && parent.as_str() != "/"
+        {
+            self.ensure_dir_recursive(&parent).await?;
+        }
+
+        self.storage
+            .create_new(&dest, Bytes::from(content.as_bytes().to_vec()))
+            .await
+            .map_err(|err| match err {
+                FrError::AlreadyExists(_) => FrError::AlreadyExists(format!(
+                    "A document already exists at '{}'. Choose a different file name.",
+                    dest.as_str()
+                )),
+                other => other,
+            })?;
+        Ok(dest)
+    }
+
+    /// Exports a rendered Markdown document as a self-contained standalone `.html` file
+    /// beside `doc_path` on Nextcloud (e.g., `/Docs/spec.md` -> `/Docs/spec.html`).
+    /// Refuses to clobber an existing `.html` file unless `overwrite` is explicitly `true`.
+    pub async fn export_doc_html_to_cloud(
+        &self,
+        doc_path: &str,
+        title: &str,
+        rendered_body_html: &str,
+        theme: &str,
+        toc: &[ExportTocItem],
+        overwrite: bool,
+    ) -> Result<CloudPath> {
+        let src = CloudPath::parse(doc_path)?;
+        let src_name = src.file_name().ok_or_else(|| {
+            FrError::InvalidInput("Source document path must point to a Markdown file.".into())
+        })?;
+        if !is_markdown_filename(src_name) {
+            return Err(FrError::InvalidInput(
+                "Standalone HTML export requires a .md or .markdown source path.".into(),
+            ));
+        }
+
+        let html_file_name = format!("{}.html", strip_markdown_extension(src_name));
+        let parent = src.parent().unwrap_or_else(CloudPath::root);
+        let dest = parent.join(&html_file_name)?;
+
+        let effective_title = {
+            let trimmed = title.trim();
+            if trimmed.is_empty() {
+                strip_markdown_extension(src_name)
+            } else {
+                trimmed.to_owned()
+            }
+        };
+
+        let standalone = build_standalone_html(&effective_title, rendered_body_html, theme, toc)?;
+        let bytes = Bytes::from(standalone.into_bytes());
+
+        if parent.as_str() != "/" {
+            self.ensure_dir_recursive(&parent).await?;
+        }
+
+        if overwrite {
+            self.storage.write(&dest, bytes, None).await?;
+        } else {
+            self.storage
+                .create_new(&dest, bytes)
+                .await
+                .map_err(|err| match err {
+                    FrError::AlreadyExists(_) => FrError::AlreadyExists(format!(
+                        "An exported HTML file already exists at '{}'. Enable overwrite to replace it.",
+                        dest.as_str()
+                    )),
+                    other => other,
+                })?;
+        }
+
+        Ok(dest)
+    }
+}
+
+fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Builds a self-contained, print-ready standalone `.html` document matching
+/// FR Universal App's light/dark design tokens, with strict CSP headers.
+pub fn build_standalone_html(
+    title: &str,
+    rendered_body_html: &str,
+    theme: &str,
+    toc: &[ExportTocItem],
+) -> Result<String> {
+    if rendered_body_html.len() > MAX_EXPORT_HTML_BYTES {
+        return Err(FrError::InvalidInput(
+            "Rendered HTML export exceeds the 10 MiB limit.".into(),
+        ));
+    }
+
+    let safe_title = {
+        let trimmed = title.trim();
+        escape_html(if trimmed.is_empty() {
+            "Document"
+        } else {
+            trimmed
+        })
+    };
+    let dark_mode = theme.trim().eq_ignore_ascii_case("dark");
+    let html_class = if dark_mode { " class=\"dark\"" } else { "" };
+
+    let valid_toc: Vec<(u32, String, String)> = toc
+        .iter()
+        .filter_map(|item| {
+            let safe_slug = escape_html(item.slug.trim());
+            let safe_text = escape_html(item.text.trim());
+            if safe_slug.is_empty() || safe_text.is_empty() {
+                return None;
+            }
+            let level = item.level.clamp(1, 6);
+            let indent_px = u32::from(level - 1) * 12;
+            Some((indent_px, safe_slug, safe_text))
+        })
+        .take(200)
+        .collect();
+
+    let mut toc_html = String::new();
+    if !valid_toc.is_empty() {
+        toc_html.push_str("<nav class=\"fr-export-toc\" aria-label=\"Table of contents\">");
+        toc_html.push_str("<div class=\"fr-export-toc-title\">Contents</div><ul>");
+        for (indent_px, safe_slug, safe_text) in valid_toc {
+            toc_html.push_str(&format!(
+                "<li style=\"padding-left:{indent_px}px\"><a href=\"#{safe_slug}\">{safe_text}</a></li>"
+            ));
+        }
+        toc_html.push_str("</ul></nav>");
+    }
+
+    let doc = format!(
+        r#"<!DOCTYPE html>
+<html lang="en"{html_class}>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; img-src 'self' https: http: data:; style-src 'unsafe-inline'; font-src data:;">
+<title>{safe_title}</title>
+<style>
+:root {{
+  color-scheme: light;
+  --bg-app: #f3f4f6;
+  --bg-sidebar: #f7f8fa;
+  --bg-surface: #ffffff;
+  --border-hairline: rgba(15, 17, 21, 0.10);
+  --text-primary: #141518;
+  --text-secondary: #4a4e58;
+  --text-muted: #5f6470;
+  --accent: #5562cc;
+  --accent-text: #4754bc;
+  --accent-soft: rgba(85, 98, 204, 0.12);
+  --status-positive-text: #136c2e;
+  --status-danger-text: #b61d28;
+  --chart-2: #2e7d8a;
+  --chart-4: #8a6d3b;
+  --chart-5: #7b5b7a;
+}}
+html.dark {{
+  color-scheme: dark;
+  --bg-app: #0e0f12;
+  --bg-sidebar: #121317;
+  --bg-surface: #16181d;
+  --border-hairline: rgba(255, 255, 255, 0.09);
+  --text-primary: #eceef2;
+  --text-secondary: #a4a9b5;
+  --text-muted: #8e94a3;
+  --accent: #6875e8;
+  --accent-text: #8c97f5;
+  --accent-soft: rgba(104, 117, 232, 0.16);
+  --status-positive-text: #4ac26b;
+  --status-danger-text: #ff7b72;
+  --chart-2: #56b6c2;
+  --chart-4: #d19a66;
+  --chart-5: #c678dd;
+}}
+* {{ box-sizing: border-box; }}
+body {{
+  margin: 0;
+  padding: 2rem 1.25rem 3.5rem;
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 14px;
+  line-height: 1.65;
+}}
+.fr-export-shell {{
+  max-width: 860px;
+  margin: 0 auto;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  padding: 2rem 2.25rem;
+}}
+.fr-export-toc {{
+  margin-bottom: 1.75rem;
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  background: var(--bg-sidebar);
+}}
+.fr-export-toc-title {{
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  margin-bottom: 0.45rem;
+}}
+.fr-export-toc ul {{
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}}
+.fr-export-toc li {{
+  margin: 0.18rem 0;
+  font-size: 12.5px;
+}}
+.fr-export-toc a {{
+  color: var(--text-secondary);
+  text-decoration: none;
+}}
+.fr-export-toc a:hover {{
+  color: var(--accent-text);
+  text-decoration: underline;
+}}
+.fr-md-preview h1, .fr-md-preview h2, .fr-md-preview h3, .fr-md-preview h4 {{
+  color: var(--text-primary);
+  font-weight: 600;
+  line-height: 1.3;
+  margin-top: 1.5rem;
+  margin-bottom: 0.6rem;
+  break-after: avoid;
+}}
+.fr-md-preview h1 {{ font-size: 1.7rem; padding-bottom: 0.4rem; border-bottom: 1px solid var(--border-hairline); margin-top: 0; }}
+.fr-md-preview h2 {{ font-size: 1.3rem; padding-bottom: 0.3rem; border-bottom: 1px solid var(--border-hairline); }}
+.fr-md-preview h3 {{ font-size: 1.08rem; }}
+.fr-md-preview p {{ margin: 0.65rem 0; color: var(--text-primary); }}
+.fr-md-preview a {{ color: var(--accent-text); text-decoration: underline; text-underline-offset: 2px; }}
+.fr-md-preview blockquote {{
+  margin: 0.9rem 0;
+  padding: 0.45rem 0.9rem;
+  border-left: 3px solid var(--accent);
+  background: var(--bg-sidebar);
+  color: var(--text-secondary);
+  border-radius: 0 6px 6px 0;
+  break-inside: avoid;
+}}
+.fr-md-preview code {{
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.85em;
+  background: var(--bg-sidebar);
+  border: 1px solid var(--border-hairline);
+  border-radius: 4px;
+  padding: 0.1rem 0.32rem;
+}}
+.fr-md-preview pre {{
+  margin: 0.9rem 0;
+  padding: 0.85rem 1rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-sidebar);
+  overflow-x: auto;
+  break-inside: avoid;
+}}
+.fr-md-preview pre code {{ border: none; background: transparent; padding: 0; font-size: 12.5px; line-height: 1.55; }}
+.fr-md-preview table {{
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1rem 0;
+  font-size: 13px;
+  break-inside: avoid;
+}}
+.fr-md-preview th, .fr-md-preview td {{
+  border: 1px solid var(--border-hairline);
+  padding: 0.45rem 0.65rem;
+  text-align: left;
+}}
+.fr-md-preview th {{ background: var(--bg-sidebar); font-weight: 600; }}
+.fr-md-preview img {{ max-width: 100%; height: auto; border-radius: 6px; }}
+.fr-md-preview .fr-mermaid-block {{
+  margin: 1rem 0;
+  padding: 0.75rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-sidebar);
+  display: flex;
+  justify-content: center;
+  overflow-x: auto;
+  break-inside: avoid;
+}}
+.fr-md-preview .fr-mermaid-block svg {{ max-width: 100%; height: auto; }}
+.fr-md-preview .fr-math-block {{ margin: 0.9rem 0; text-align: center; overflow-x: auto; break-inside: avoid; }}
+.fr-md-preview .katex-html {{ display: none; }}
+.fr-md-preview .katex-mathml {{ display: inline-block; }}
+.fr-md-preview .katex-mathml math {{ font-size: 1.05em; }}
+.fr-md-preview .footnotes {{ margin-top: 1.75rem; padding-top: 0.75rem; border-top: 1px solid var(--border-hairline); font-size: 12.5px; color: var(--text-secondary); }}
+.fr-md-preview .hljs-comment, .fr-md-preview .hljs-quote {{ color: var(--text-muted); font-style: italic; }}
+.fr-md-preview .hljs-keyword, .fr-md-preview .hljs-selector-tag, .fr-md-preview .hljs-literal, .fr-md-preview .hljs-section {{ color: var(--accent-text); font-weight: 500; }}
+.fr-md-preview .hljs-string, .fr-md-preview .hljs-attr, .fr-md-preview .hljs-addition {{ color: var(--status-positive-text); }}
+.fr-md-preview .hljs-number, .fr-md-preview .hljs-built_in, .fr-md-preview .hljs-type {{ color: var(--chart-4); }}
+.fr-md-preview .hljs-title, .fr-md-preview .hljs-function, .fr-md-preview .hljs-name {{ color: var(--chart-2); }}
+.fr-md-preview .hljs-variable, .fr-md-preview .hljs-attribute {{ color: var(--chart-5); }}
+.fr-md-preview .hljs-deletion {{ color: var(--status-danger-text); }}
+@page {{ margin: 16mm; }}
+@media print {{
+  body {{ background: #ffffff; padding: 0; color: #141518; }}
+  .fr-export-shell {{ max-width: none; border: none; border-radius: 0; padding: 0; background: #ffffff; }}
+}}
+</style>
+</head>
+<body>
+<main class="fr-export-shell">
+{toc_html}
+<article class="fr-md-preview">
+{rendered_body_html}
+</article>
+</main>
+</body>
+</html>
+"#
+    );
+
+    Ok(doc)
+}
+
+/// Shared storage slot type matching `fr_preview::SharedBackendSlot`.
+pub type SharedStorageSlot = Arc<RwLock<Option<Arc<dyn StorageBackend>>>>;
+
+/// Provider closure returning the currently configured Docs notebook folder paths.
+pub type DocsNotebooksProvider = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+
+fn require_storage(slot: &SharedStorageSlot) -> Result<Arc<dyn StorageBackend>> {
+    let guard = slot.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.as_ref().cloned().ok_or_else(|| {
+        FrError::AuthRequired("Connect to Nextcloud before using Docs tools.".into())
+    })
+}
+
+fn collect_markdown_paths(nodes: &[NotebookNode], out: &mut Vec<String>) {
+    for node in nodes {
+        match node.kind {
+            NotebookNodeKind::Markdown => out.push(node.path.as_str().to_owned()),
+            NotebookNodeKind::Directory => collect_markdown_paths(&node.children, out),
+        }
+    }
+}
+
+/// Registers the Docs module's built-in MCP Server tools (`docs_list_notebooks`,
+/// `docs_list_markdown_files`, and write-gated `docs_create_note`).
+pub fn register_docs_tools(
+    registry: &McpToolRegistry,
+    storage_slot: SharedStorageSlot,
+    notebooks_provider: DocsNotebooksProvider,
+) {
+    registry.register(DocsListNotebooksTool(notebooks_provider.clone()));
+    registry.register(DocsListMarkdownFilesTool(
+        storage_slot.clone(),
+        notebooks_provider,
+    ));
+    registry.register(DocsCreateNoteTool(storage_slot));
+}
+
+struct DocsListNotebooksTool(DocsNotebooksProvider);
+
+#[async_trait]
+impl McpToolHandler for DocsListNotebooksTool {
+    fn name(&self) -> &str {
+        "docs_list_notebooks"
+    }
+    fn description(&self) -> &str {
+        "List the Nextcloud notebook folder roots configured in the Docs module."
+    }
+    fn module_id(&self) -> &str {
+        "docs"
+    }
+    fn is_write(&self) -> bool {
+        false
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        })
+    }
+    fn summarize_audit(&self, _args: &Value) -> String {
+        "List configured Docs notebooks".into()
+    }
+    async fn call(&self, _args: Value) -> Result<Value> {
+        let notebooks = (self.0)();
+        Ok(json!({
+            "notebooks": notebooks,
+            "count": notebooks.len()
+        }))
+    }
+}
+
+struct DocsListMarkdownFilesTool(SharedStorageSlot, DocsNotebooksProvider);
+
+#[async_trait]
+impl McpToolHandler for DocsListMarkdownFilesTool {
+    fn name(&self) -> &str {
+        "docs_list_markdown_files"
+    }
+    fn description(&self) -> &str {
+        "List Markdown documents (.md / .markdown) inside a Nextcloud folder or across configured Docs notebooks."
+    }
+    fn module_id(&self) -> &str {
+        "docs"
+    }
+    fn is_write(&self) -> bool {
+        false
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "folder": {
+                    "type": "string",
+                    "description": "Optional Nextcloud folder path (e.g. '/Docs'). Defaults to all configured notebook folders."
+                },
+                "max_depth": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 5,
+                    "description": "Maximum folder recursion depth (default 4, max 5)."
+                }
+            },
+            "additionalProperties": false
+        })
+    }
+    fn summarize_audit(&self, args: &Value) -> String {
+        match args
+            .get("folder")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(folder) => format!("List Markdown files under '{folder}'"),
+            None => "List Markdown files across configured notebooks".into(),
+        }
+    }
+    async fn call(&self, args: Value) -> Result<Value> {
+        let storage = require_storage(&self.0)?;
+        let service = DocsService::new(storage);
+        let max_depth = args
+            .get("max_depth")
+            .and_then(Value::as_u64)
+            .map(|d| (d as usize).clamp(1, MAX_NOTEBOOK_DEPTH))
+            .unwrap_or(4);
+
+        if let Some(folder) = args
+            .get("folder")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let tree = service.list_notebook_tree(folder, max_depth).await?;
+            let mut markdown_files = Vec::new();
+            collect_markdown_paths(&tree, &mut markdown_files);
+            return Ok(json!({
+                "folder": CloudPath::parse(folder)?.as_str(),
+                "tree": tree,
+                "markdownFiles": markdown_files,
+                "count": markdown_files.len()
+            }));
+        }
+
+        let roots = (self.1)();
+        let mut notebooks_out = Vec::new();
+        let mut all_markdown = Vec::new();
+        let mut seen = HashSet::new();
+
+        for root in roots {
+            match service.list_notebook_tree(&root, max_depth).await {
+                Ok(tree) => {
+                    let mut paths = Vec::new();
+                    collect_markdown_paths(&tree, &mut paths);
+                    for p in &paths {
+                        if seen.insert(p.clone()) {
+                            all_markdown.push(p.clone());
+                        }
+                    }
+                    notebooks_out.push(json!({
+                        "folder": root,
+                        "tree": tree,
+                        "count": paths.len()
+                    }));
+                }
+                Err(FrError::NotFound(_)) => {
+                    notebooks_out.push(json!({
+                        "folder": root,
+                        "tree": [],
+                        "count": 0
+                    }));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        Ok(json!({
+            "notebooks": notebooks_out,
+            "markdownFiles": all_markdown,
+            "count": all_markdown.len()
+        }))
+    }
+}
+
+struct DocsCreateNoteTool(SharedStorageSlot);
+
+#[async_trait]
+impl McpToolHandler for DocsCreateNoteTool {
+    fn name(&self) -> &str {
+        "docs_create_note"
+    }
+    fn description(&self) -> &str {
+        "Create a new Markdown note on Nextcloud without overwriting any existing file. Requires user write approval when enabled."
+    }
+    fn module_id(&self) -> &str {
+        "docs"
+    }
+    fn is_write(&self) -> bool {
+        true
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Target Nextcloud path ending in .md or .markdown (e.g. '/Docs/meeting-notes.md')."
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Optional document title used to substitute {{title}} in templates or default header."
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Optional raw Markdown body (max 2 MiB). If omitted, uses template_id or a clean title header."
+                },
+                "template_id": {
+                    "type": "string",
+                    "description": "Optional built-in template ID (e.g. 'builtin-blank', 'builtin-meeting', 'builtin-engineering-spec') used when content is omitted."
+                }
+            },
+            "additionalProperties": false
+        })
+    }
+    fn summarize_audit(&self, args: &Value) -> String {
+        let path = args.get("path").and_then(Value::as_str).unwrap_or("?");
+        format!("Create Markdown note at '{path}'")
+    }
+    fn summarize_approval(&self, args: &Value) -> String {
+        let path = args.get("path").and_then(Value::as_str).unwrap_or("?");
+        format!("Create Markdown note '{path}'")
+    }
+    async fn call(&self, args: Value) -> Result<Value> {
+        let storage = require_storage(&self.0)?;
+        let service = DocsService::new(storage);
+        let raw_path = args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| FrError::InvalidInput("Missing required field 'path'.".into()))?;
+        let title = args
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+
+        let created = if let Some(content) = args.get("content").and_then(Value::as_str) {
+            if content.len() > MAX_MCP_NOTE_BYTES {
+                return Err(FrError::InvalidInput(
+                    "Note content exceeds the 2 MiB maximum size.".into(),
+                ));
+            }
+            service.create_note_raw(raw_path, content).await?
+        } else {
+            let template_body = if let Some(tpl_id) = args
+                .get("template_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let builtins = builtin_doc_templates();
+                builtins
+                    .into_iter()
+                    .find(|t| t.id == tpl_id)
+                    .map(|t| t.content)
+                    .ok_or_else(|| {
+                        FrError::InvalidInput(format!("Unknown built-in template_id '{tpl_id}'."))
+                    })?
+            } else {
+                "# {{title}}\n\n".to_owned()
+            };
+            service
+                .create_from_template(raw_path, &template_body, title)
+                .await?
+        };
+
+        Ok(json!({
+            "path": created.as_str(),
+            "created": true
+        }))
+    }
 }
 
 fn strip_markdown_extension(name: &str) -> String {
@@ -1850,5 +2503,179 @@ mod tests {
                 b"payload-3".to_vec(),
             ]
         );
+    }
+
+    #[test]
+    fn build_standalone_html_escapes_title_toc_and_sets_csp() {
+        let toc = vec![
+            ExportTocItem {
+                level: 1,
+                text: "Overview <script>alert(1)</script>".into(),
+                slug: "overview\"onclick".into(),
+                line: 1,
+            },
+            ExportTocItem {
+                level: 2,
+                text: "Load & Margin".into(),
+                slug: "load-margin".into(),
+                line: 8,
+            },
+        ];
+        let html = build_standalone_html(
+            "Chassis \"Rev 4\" <Spec> & Notes",
+            "<h1>Overview</h1><p>Safe body</p>",
+            "dark",
+            &toc,
+        )
+        .unwrap();
+
+        assert!(html.contains("<html lang=\"en\" class=\"dark\">"));
+        assert!(html.contains("<title>Chassis &quot;Rev 4&quot; &lt;Spec&gt; &amp; Notes</title>"));
+        assert!(html.contains("script-src 'none'"));
+        assert!(html.contains("Overview &lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("href=\"#overview&quot;onclick\""));
+        assert!(html.contains("Load &amp; Margin"));
+        assert!(!html.contains("<script>alert(1)</script>"));
+    }
+
+    #[tokio::test]
+    async fn export_doc_html_to_cloud_writes_sibling_and_respects_overwrite() {
+        let dir = tempdir().expect("tempdir");
+        let storage: Arc<dyn StorageBackend> = Arc::new(LocalFsBackend::new(dir.path()));
+        let service = DocsService::new(storage.clone());
+
+        let exported = service
+            .export_doc_html_to_cloud(
+                "/Docs/aero-spec.md",
+                "Aero Spec",
+                "<h1>Aero</h1>",
+                "light",
+                &[],
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(exported.as_str(), "/Docs/aero-spec.html");
+
+        let (bytes, _) = storage.read(&exported).await.unwrap();
+        let html = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(html.contains("<title>Aero Spec</title>"));
+        assert!(html.contains("<h1>Aero</h1>"));
+
+        // Refuses overwrite when overwrite = false
+        let err = service
+            .export_doc_html_to_cloud(
+                "/Docs/aero-spec.md",
+                "Updated",
+                "<h1>New</h1>",
+                "light",
+                &[],
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FrError::AlreadyExists(_)));
+
+        // Replaces cleanly when overwrite = true
+        let overwritten = service
+            .export_doc_html_to_cloud(
+                "/Docs/aero-spec.md",
+                "Updated",
+                "<h1>New</h1>",
+                "dark",
+                &[],
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(overwritten.as_str(), "/Docs/aero-spec.html");
+        let (bytes2, _) = storage.read(&overwritten).await.unwrap();
+        let html2 = String::from_utf8(bytes2.to_vec()).unwrap();
+        assert!(html2.contains("<title>Updated</title>"));
+        assert!(html2.contains("class=\"dark\""));
+    }
+
+    #[tokio::test]
+    async fn docs_mcp_tools_list_notebooks_list_files_and_create_note_safely() {
+        let dir = tempdir().expect("tempdir");
+        let storage: Arc<dyn StorageBackend> = Arc::new(LocalFsBackend::new(dir.path()));
+        let slot: SharedStorageSlot = Arc::new(RwLock::new(Some(storage.clone())));
+        let notebooks_provider: DocsNotebooksProvider =
+            Arc::new(|| vec!["/Docs".into(), "/Engineering".into()]);
+
+        let registry = McpToolRegistry::new();
+        register_docs_tools(&registry, slot.clone(), notebooks_provider);
+
+        let list_nb = registry.get("docs_list_notebooks").expect("tool");
+        assert!(!list_nb.is_write());
+        let nb_res = list_nb.call(json!({})).await.unwrap();
+        assert_eq!(nb_res["count"], 2);
+
+        let create = registry.get("docs_create_note").expect("tool");
+        assert!(create.is_write());
+        let audit = create.summarize_audit(&json!({
+            "path": "/Docs/mcp-note.md",
+            "content": "TOP_SECRET_BODY"
+        }));
+        assert!(!audit.contains("TOP_SECRET_BODY"));
+        assert!(audit.contains("/Docs/mcp-note.md"));
+
+        let created_res = create
+            .call(json!({
+                "path": "/Docs/mcp-note.md",
+                "title": "MCP Note",
+                "template_id": "builtin-meeting"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(created_res["path"], "/Docs/mcp-note.md");
+        assert_eq!(created_res["created"], true);
+
+        // Creating same path again must fail with AlreadyExists
+        let dup_err = create
+            .call(json!({
+                "path": "/Docs/mcp-note.md",
+                "content": "Overwrite attempt"
+            }))
+            .await
+            .unwrap_err();
+        assert!(matches!(dup_err, FrError::AlreadyExists(_)));
+
+        // Non-markdown extension rejected
+        let bad_ext = create
+            .call(json!({ "path": "/Docs/script.sh", "content": "echo hi" }))
+            .await
+            .unwrap_err();
+        assert!(matches!(bad_ext, FrError::InvalidInput(_)));
+
+        // Explicit `content` is written verbatim without template placeholder expansion
+        create
+            .call(json!({
+                "path": "/Docs/raw-note.md",
+                "title": "Ignored",
+                "content": "Literal {{title}} placeholder"
+            }))
+            .await
+            .unwrap();
+        let (raw_bytes, _) = storage
+            .read(&CloudPath::parse("/Docs/raw-note.md").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(raw_bytes.to_vec()).unwrap(),
+            "Literal {{title}} placeholder"
+        );
+
+        // Listing Markdown files finds the newly created notes
+        let list_files = registry.get("docs_list_markdown_files").expect("tool");
+        assert!(!list_files.is_write());
+        let listed = list_files.call(json!({})).await.unwrap();
+        assert_eq!(listed["count"], 2);
+        assert_eq!(listed["markdownFiles"][0], "/Docs/mcp-note.md");
+
+        // Disconnected storage returns AuthRequired
+        *slot.write().unwrap() = None;
+        let auth_err = list_files.call(json!({})).await.unwrap_err();
+        assert!(matches!(auth_err, FrError::AuthRequired(_)));
     }
 }

@@ -7,7 +7,7 @@ use fr_mcp::{
     register_files_tools,
 };
 use fr_mod_automation::{AutomationModule, register_automation_tools};
-use fr_mod_docs::{DocsModule, DocsStore};
+use fr_mod_docs::{DocsModule, DocsStore, register_docs_tools};
 use fr_mod_files::FilesModule;
 use fr_mod_finance::{FinanceLedger, FinanceModule, register_finance_tools};
 use fr_mod_slicer::{SlicerModule, register_slicer_tools};
@@ -25,7 +25,7 @@ use fr_workflows::{WorkflowRunner, WorkflowStore};
 /// Shared application state managed by Tauri.
 pub struct AppState {
     pub config_store: ConfigStore,
-    pub config: Mutex<AppConfig>,
+    pub config: Arc<Mutex<AppConfig>>,
     pub startup_error: Mutex<Option<UserFacingError>>,
     pub credential_store: Arc<dyn CredentialStore>,
     pub http_client: reqwest::Client,
@@ -277,9 +277,22 @@ impl AppState {
             }),
         );
 
+        let config_arc = Arc::new(Mutex::new(config.clone()));
+        let config_for_docs = config_arc.clone();
+        register_docs_tools(
+            &mcp_registry,
+            storage.clone(),
+            Arc::new(move || {
+                config_for_docs
+                    .lock()
+                    .map(|g| g.docs_notebooks.clone())
+                    .unwrap_or_default()
+            }),
+        );
+
         let state = Self {
             config_store,
-            config: Mutex::new(config.clone()),
+            config: config_arc,
             startup_error: Mutex::new(startup_error),
             credential_store,
             http_client,

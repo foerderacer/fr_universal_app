@@ -32,7 +32,7 @@ This file defines the architecture rules, development workflow, and quality stan
 │   ├── fr-talk/                 # Nextcloud Talk OCS chat client, pure file-ID references & SQLite cache
 │   ├── fr-slicer/               # Headless PrusaSlicer CLI runner, MK3S presets, validation & job manager
 │   ├── fr-workflows/            # Automation engine (triggers, steps, MCP tool invocations)
-│   └── modules/                 # Pluggable domain modules (fr-mod-files, fr-mod-talk, fr-mod-slicer, fr-mod-finance, fr-mod-automation)
+│   └── modules/                 # Pluggable domain modules (fr-mod-files, fr-mod-docs, fr-mod-talk, fr-mod-slicer, fr-mod-finance, fr-mod-automation)
 └── apps/
     └── desktop/                 # Tauri v2 desktop app (Windows & macOS)
         ├── src-tauri/           # Thin Tauri bridge (commands, media protocol, updater, tray/window)

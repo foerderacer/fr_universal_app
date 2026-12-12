@@ -11,6 +11,7 @@ import {
   CloudOff,
   Code,
   Columns2,
+  Download,
   Eye,
   FileCode2,
   FilePlus,
@@ -62,6 +63,7 @@ import {
   type DocsContextMenuItem,
 } from "../components/docs/DocsContextMenu";
 import { DocsOutlineInspector } from "../components/docs/DocsOutlineInspector";
+import { ExportDocModal } from "../components/docs/ExportDocModal";
 import {
   MarkdownPreviewPane,
   type MarkdownPreviewPaneHandle,
@@ -441,7 +443,8 @@ export function DocsView({
         initialText?: string;
         initialImageFile?: File | null;
       }
-    | { kind: "template" };
+    | { kind: "template" }
+    | { kind: "export"; targetPath: string };
   type ActiveWizardState = ActiveWizardPayload & { instanceId: number };
   const wizardSeqRef = useRef(0);
   const [activeWizard, setActiveWizard] = useState<ActiveWizardState | null>(
@@ -1425,6 +1428,18 @@ export function DocsView({
           <FileText className="h-3.5 w-3.5" strokeWidth={1.5} />
         </IconButton>
       </div>
+
+      {activeTab && activeTab.loaded && !activeTab.loading && (
+        <IconButton
+          size="xs"
+          label="Export HTML or Print / PDF"
+          onClick={() =>
+            openWizard({ kind: "export", targetPath: activeTab.path })
+          }
+        >
+          <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
+        </IconButton>
+      )}
 
       {activeTab && (
         <button
@@ -2599,6 +2614,17 @@ export function DocsView({
             void refreshAllNotebooks();
             openDocument(createdPath);
           }}
+          onClose={() => closeWizardInstance(activeWizard.instanceId)}
+        />
+      )}
+      {activeWizard?.kind === "export" && (
+        <ExportDocModal
+          key={activeWizard.instanceId}
+          docPath={activeWizard.targetPath}
+          markdown={
+            tabs.find((t) => t.path === activeWizard.targetPath)?.content ?? ""
+          }
+          onRevealInFiles={onRevealInFiles}
           onClose={() => closeWizardInstance(activeWizard.instanceId)}
         />
       )}
