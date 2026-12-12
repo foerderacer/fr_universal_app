@@ -4,25 +4,32 @@ import {
   computeNextFootnoteNumber,
   formatFootnoteCitation,
 } from "../../../lib/docsWizards";
-import type { FootnoteItem } from "../../../lib/markdownPipeline";
+import {
+  extractFootnotes,
+  type FootnoteItem,
+} from "../../../lib/markdownPipeline";
 import { IconButton } from "../../ui/Tooltip";
 import { Modal } from "../../ui/Modal";
 
 interface FootnoteWizardModalProps {
   markdown: string;
-  existingFootnotes: FootnoteItem[];
-  onInsertFootnote: (id: string, definitionText: string) => void;
+  existingFootnotes?: FootnoteItem[];
+  onInsertFootnote: (id: string, definitionText: string) => boolean | void;
   onJumpToLine: (line: number) => void;
   onClose: () => void;
 }
 
 export function FootnoteWizardModal({
   markdown,
-  existingFootnotes,
+  existingFootnotes: existingFootnotesProp,
   onInsertFootnote,
   onJumpToLine,
   onClose,
 }: FootnoteWizardModalProps) {
+  const targetFootnotes = useMemo(
+    () => existingFootnotesProp ?? extractFootnotes(markdown),
+    [existingFootnotesProp, markdown],
+  );
   const suggestedId = useMemo(
     () => computeNextFootnoteNumber(markdown),
     [markdown],
@@ -33,6 +40,7 @@ export function FootnoteWizardModal({
   const [year, setYear] = useState("");
   const [url, setUrl] = useState("");
   const [note, setNote] = useState("");
+  const [insertError, setInsertError] = useState<string | null>(null);
 
   const formatted = useMemo(
     () => formatFootnoteCitation({ author, title, year, url, note }),
@@ -40,7 +48,11 @@ export function FootnoteWizardModal({
   );
 
   const cleanId = footnoteId.trim().replace(/[\s\]]+/g, "") || suggestedId;
-  const canInsert = formatted.length > 0;
+  const isDuplicateId = useMemo(
+    () => targetFootnotes.some((f) => f.id === cleanId),
+    [targetFootnotes, cleanId],
+  );
+  const canInsert = formatted.length > 0 && !isDuplicateId;
 
   return (
     <Modal ariaLabel="Insert Footnote or Citation" onClose={onClose}>
@@ -73,9 +85,18 @@ export function FootnoteWizardModal({
                 id="fr-fn-id"
                 type="text"
                 value={footnoteId}
-                onChange={(e) => setFootnoteId(e.target.value)}
+                onChange={(e) => {
+                  setFootnoteId(e.target.value);
+                  setInsertError(null);
+                }}
+                aria-invalid={isDuplicateId}
                 className="mono-num h-7 w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
               />
+              {isDuplicateId && (
+                <p className="mt-1 text-[11px] text-[var(--status-danger-text)]">
+                  Label [^{cleanId}] already exists in this document.
+                </p>
+              )}
             </div>
             <div>
               <label
@@ -173,14 +194,20 @@ export function FootnoteWizardModal({
             </p>
           </div>
 
+          {insertError && (
+            <div className="rounded-md border border-[var(--status-danger)] bg-[var(--status-danger-soft)] px-2.5 py-1.5 text-xs text-[var(--status-danger-text)]">
+              {insertError}
+            </div>
+          )}
+
           {/* Existing Footnotes Manager */}
-          {existingFootnotes.length > 0 && (
+          {targetFootnotes.length > 0 && (
             <div className="space-y-1.5">
               <p className="text-[11px] font-medium tracking-wider text-[var(--text-muted)] uppercase">
-                Existing Footnotes ({existingFootnotes.length})
+                Existing Footnotes ({targetFootnotes.length})
               </p>
               <div className="max-h-36 space-y-1 overflow-y-auto">
-                {existingFootnotes.map((fn) => (
+                {targetFootnotes.map((fn) => (
                   <button
                     key={`${fn.id}-${fn.line}`}
                     type="button"
@@ -221,7 +248,13 @@ export function FootnoteWizardModal({
             type="button"
             disabled={!canInsert}
             onClick={() => {
-              onInsertFootnote(cleanId, formatted);
+              const ok = onInsertFootnote(cleanId, formatted);
+              if (ok === false) {
+                setInsertError(
+                  `Footnote [^${cleanId}] already exists in the target document. Choose an unused label.`,
+                );
+                return;
+              }
               onClose();
             }}
             className="h-7 rounded-md bg-[var(--accent)] px-3 text-xs font-medium text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] disabled:opacity-50"

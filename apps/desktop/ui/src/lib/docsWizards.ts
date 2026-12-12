@@ -118,9 +118,17 @@ export function buildFlowchartMermaidSource(
 ): string {
   const lines: string[] = [`flowchart ${direction}`];
   const idMap = new Map<string, string>();
+  const usedIds = new Set<string>();
 
   nodes.forEach((node, idx) => {
-    const safeId = sanitizeMermaidId(node.id, `N${idx + 1}`);
+    const baseId = sanitizeMermaidId(node.id, `N${idx + 1}`);
+    let safeId = baseId;
+    let suffix = 2;
+    while (usedIds.has(safeId)) {
+      safeId = `${baseId}_${suffix}`;
+      suffix += 1;
+    }
+    usedIds.add(safeId);
     idMap.set(node.id, safeId);
     const label = sanitizeMermaidText(node.label) || safeId;
     let decl: string;
@@ -182,16 +190,59 @@ export function buildGanttMermaidSource(
     `  dateFormat ${safeFormat}`,
   ];
 
+  // First pass: assign sanitized, globally unique task IDs and build raw & normalized lookup maps.
+  const usedIds = new Set<string>();
+  const rawToSafeId = new Map<string, string>();
+  const normalizedToSafeId = new Map<string, string>();
+  const resolvedTaskIds: string[][] = sections.map((section, sIdx) =>
+    section.tasks.map((task, tIdx) => {
+      const baseId = sanitizeMermaidId(task.id, `t${sIdx + 1}_${tIdx + 1}`);
+      let uniqueId = baseId;
+      let suffix = 2;
+      while (usedIds.has(uniqueId)) {
+        uniqueId = `${baseId}_${suffix}`;
+        suffix += 1;
+      }
+      usedIds.add(uniqueId);
+      const trimmedRaw = task.id.trim();
+      if (trimmedRaw && !rawToSafeId.has(trimmedRaw)) {
+        rawToSafeId.set(trimmedRaw, uniqueId);
+      }
+      if (!normalizedToSafeId.has(baseId)) {
+        normalizedToSafeId.set(baseId, uniqueId);
+      }
+      return uniqueId;
+    }),
+  );
+
+  // Second pass: emit sections/tasks and remap `after <id...>` dependencies through the same ID map.
   sections.forEach((section, sIdx) => {
     const secName = sanitizeMermaidText(section.name).replace(/:/g, " -") || `Phase ${sIdx + 1}`;
     lines.push(`  section ${secName}`);
     section.tasks.forEach((task, tIdx) => {
       const label = sanitizeMermaidText(task.label).replace(/:/g, " -") || `Task ${tIdx + 1}`;
-      const id = sanitizeMermaidId(task.id, `t${sIdx + 1}_${tIdx + 1}`);
+      const id = resolvedTaskIds[sIdx]?.[tIdx] ?? `t${sIdx + 1}_${tIdx + 1}`;
       const parts: string[] = [];
       if (task.status) parts.push(task.status);
       parts.push(id);
-      const start = sanitizeMermaidText(task.startOrAfter).replace(/[:,]/g, "").trim() || "2026-01-01";
+      const rawStart = sanitizeMermaidText(task.startOrAfter).replace(/[:,]/g, "").trim();
+      let start = rawStart || "2026-01-01";
+      const afterMatch = rawStart.match(/^after\s+(.+)$/i);
+      if (afterMatch) {
+        const depTokens = afterMatch[1]
+          .split(/\s+/)
+          .map((tok) => tok.trim())
+          .filter(Boolean)
+          .map((tok) => {
+            const direct = rawToSafeId.get(tok);
+            if (direct) return direct;
+            const normalized = sanitizeMermaidId(tok, tok);
+            return normalizedToSafeId.get(normalized) ?? normalized;
+          });
+        if (depTokens.length > 0) {
+          start = `after ${depTokens.join(" ")}`;
+        }
+      }
       const dur = sanitizeMermaidText(task.duration).replace(/[:,]/g, "").trim() || "5d";
       parts.push(start, dur);
       lines.push(`    ${label} :${parts.join(", ")}`);
@@ -238,7 +289,12 @@ export function formatFootnoteCitation(draft: FootnoteCitationDraft): string {
     parts.push(`*${title.replace(/\*/g, "\\*")}*.`);
   }
   if (url && isSafeHref(url)) {
-    parts.push(`<${url}>`);
+    const safeDest = formatMarkdownDestination(url);
+    if (isStrictHttpUrl(url) || /^mailto:/i.test(url)) {
+      parts.push(`<${safeDest}>`);
+    } else {
+      parts.push(`[${escapeMarkdownBracketText(url)}](${safeDest})`);
+    }
   }
   if (note) {
     parts.push(note.replace(/\r?\n+/g, " "));
@@ -274,7 +330,9 @@ export function formatMarkdownDestination(raw: string): string {
   return trimmed
     .replace(/\s/g, (ch) => encodeURIComponent(ch))
     .replace(/\(/g, "%28")
-    .replace(/\)/g, "%29");
+    .replace(/\)/g, "%29")
+    .replace(/</g, "%3C")
+    .replace(/>/g, "%3E");
 }
 
 export function buildMarkdownImage(alt: string, rawSrc: string): string | null {
@@ -293,7 +351,8 @@ export function buildMarkdownLink(label: string, rawHref: string): string | null
   if (!trimmed || !isSafeHref(trimmed)) {
     return null;
   }
-  const safeLabel = escapeMarkdownBracketText(label) || trimmed;
+  const safeLabel =
+    escapeMarkdownBracketText(label) || escapeMarkdownBracketText(trimmed);
   const safeDest = formatMarkdownDestination(trimmed);
   return `[${safeLabel}](${safeDest})`;
 }

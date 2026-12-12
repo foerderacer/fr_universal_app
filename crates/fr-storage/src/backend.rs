@@ -19,6 +19,9 @@ pub trait StorageBackend: Send + Sync {
         data: Bytes,
         expected_etag: Option<&Etag>,
     ) -> Result<Etag>;
+    /// Atomically creates a new file at `path`, returning `FrError::AlreadyExists`
+    /// without overwriting if a file or directory already exists at `path`.
+    async fn create_new(&self, path: &CloudPath, data: Bytes) -> Result<Etag>;
     async fn mkdir(&self, path: &CloudPath) -> Result<()>;
     async fn rename(&self, from: &CloudPath, to: &CloudPath) -> Result<()>;
     async fn delete(&self, path: &CloudPath) -> Result<()>;

@@ -39,6 +39,7 @@ import {
   computeOutlineBackspace,
   computeOutlineEnter,
   computeOutlineTab,
+  extractFootnotes,
   type OutlineMode,
 } from "../../lib/markdownPipeline";
 
@@ -47,7 +48,7 @@ export interface CodeMirrorPaneHandle {
   insertText: (text: string) => void;
   wrapSelection: (before: string, after?: string, fallback?: string) => void;
   insertLinePrefix: (prefix: string) => void;
-  insertFootnote: (id: string, definitionText: string) => void;
+  insertFootnote: (id: string, definitionText: string) => boolean;
   scrollToLine: (lineNumber: number, focusEditor?: boolean) => void;
   scrollToTopLine: (lineNumber: number) => void;
   openSearch: () => void;
@@ -349,15 +350,18 @@ export const CodeMirrorPane = forwardRef<
       });
       view.focus();
     },
-    insertFootnote: (id: string, definitionText: string) => {
+    insertFootnote: (id: string, definitionText: string): boolean => {
       const view = viewRef.current;
-      if (!view || view.state.readOnly) return;
+      if (!view || view.state.readOnly) return false;
       const cleanId = id.trim().replace(/[\s\]]+/g, "") || "1";
+      const docStr = view.state.doc.toString();
+      if (extractFootnotes(docStr).some((f) => f.id === cleanId)) {
+        return false;
+      }
       const cleanText = definitionText.replace(/\r?\n+/g, " ").trim();
       const inlineRef = `[^${cleanId}]`;
       const defLine = `[^${cleanId}]: ${cleanText}`;
       const { from, to } = view.state.selection.main;
-      const docStr = view.state.doc.toString();
       const docLen = view.state.doc.length;
       const trailingWsMatch = docStr.match(/\s+$/);
       const trimStart = trailingWsMatch
@@ -382,6 +386,7 @@ export const CodeMirrorPane = forwardRef<
         });
       }
       view.focus();
+      return true;
     },
     scrollToLine: (lineNumber: number, focusEditor = true) => {
       const view = viewRef.current;

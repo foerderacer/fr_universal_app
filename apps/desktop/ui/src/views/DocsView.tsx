@@ -86,6 +86,7 @@ import {
   listDocsNotebookTree,
   saveDocsSession,
   setDocsNotebooks,
+  setDocsTemplatesFolder,
 } from "../lib/docsClient";
 import { appendFootnoteDefinition } from "../lib/docsWizards";
 import {
@@ -299,6 +300,7 @@ interface FilesMutatedPayload {
 
 interface DocsViewProps {
   notebooks: string[];
+  templatesFolder?: string | null;
   defaultViewMode: string;
   isNextcloudConnected: boolean;
   pendingOpenPath: string | null;
@@ -379,6 +381,7 @@ function tabDomId(index: number): string {
 
 export function DocsView({
   notebooks,
+  templatesFolder = null,
   defaultViewMode,
   isNextcloudConnected,
   pendingOpenPath,
@@ -425,8 +428,7 @@ export function DocsView({
   const [zoomPercent, setZoomPercent] = useState(100);
 
   // Phase 3: Insert Wizards & Context Menu state
-  const [activeWizard, setActiveWizard] = useState<
-    | null
+  type ActiveWizardPayload =
     | { kind: "table"; targetPath: string }
     | { kind: "formula"; targetPath: string; initialLatex?: string }
     | { kind: "flowchart"; targetPath: string }
@@ -439,8 +441,19 @@ export function DocsView({
         initialText?: string;
         initialImageFile?: File | null;
       }
-    | { kind: "template" }
-  >(null);
+    | { kind: "template" };
+  type ActiveWizardState = ActiveWizardPayload & { instanceId: number };
+  const wizardSeqRef = useRef(0);
+  const [activeWizard, setActiveWizard] = useState<ActiveWizardState | null>(
+    null,
+  );
+  const openWizard = useCallback((payload: ActiveWizardPayload) => {
+    const instanceId = ++wizardSeqRef.current;
+    setActiveWizard({ ...payload, instanceId });
+  }, []);
+  const closeWizardInstance = useCallback((instanceId: number) => {
+    setActiveWizard((cur) => (cur?.instanceId === instanceId ? null : cur));
+  }, []);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -1526,39 +1539,58 @@ export function DocsView({
   );
 
   const handleInsertFootnoteIntoDoc = useCallback(
-    (targetPath: string, id: string, definitionText: string) => {
+    (targetPath: string, id: string, definitionText: string): boolean => {
       const current = tabsRef.current.find((t) => t.path === targetPath);
-      if (!current || !current.loaded || current.loading) return;
+      if (!current || !current.loaded || current.loading) return false;
+      const cleanId = id.trim().replace(/[\s\]]+/g, "") || "1";
       if (
         activePathRef.current === targetPath &&
         (viewMode === "editor" || viewMode === "split") &&
         editorRef.current
       ) {
-        editorRef.current.insertFootnote(id, definitionText);
-      } else {
-        const inlineRef = `[^${id}]`;
-        const withRef = `${current.content}${inlineRef}`;
-        const withDef = appendFootnoteDefinition(withRef, id, definitionText);
-        handleEditorContentChange(targetPath, withDef);
+        return editorRef.current.insertFootnote(cleanId, definitionText);
       }
+      if (extractFootnotes(current.content).some((f) => f.id === cleanId)) {
+        return false;
+      }
+      const inlineRef = `[^${cleanId}]`;
+      const withRef = `${current.content}${inlineRef}`;
+      const withDef = appendFootnoteDefinition(withRef, cleanId, definitionText);
+      handleEditorContentChange(targetPath, withDef);
+      return true;
     },
     [viewMode, handleEditorContentChange],
   );
 
-  const handleEditorImageFile = useCallback((docPath: string, file: File) => {
-    setActiveWizard({
-      kind: "imageLink",
-      mode: "image",
-      targetPath: docPath,
-      initialImageFile: file,
-    });
-  }, []);
+  const handleUpdateTemplatesFolder = useCallback(
+    async (folderPath: string | null) => {
+      const updated = await setDocsTemplatesFolder(folderPath);
+      onOverviewUpdated(updated);
+    },
+    [onOverviewUpdated],
+  );
+
+  const handleEditorImageFile = useCallback(
+    (docPath: string, file: File) => {
+      openWizard({
+        kind: "imageLink",
+        mode: "image",
+        targetPath: docPath,
+        initialImageFile: file,
+      });
+    },
+    [openWizard],
+  );
 
   const openEditorContextMenu = useCallback(
     (e: React.MouseEvent<HTMLDivElement>, docPath: string) => {
       e.preventDefault();
       const selection = editorRef.current?.getSelectionText() ?? "";
       const hasSel = selection.length > 0;
+      const originPath = docPath;
+      const originReloadEpoch =
+        tabsRef.current.find((t) => t.path === docPath)?.reloadEpoch ?? 0;
+      const originEditor = editorRef.current;
       const items: DocsContextMenuItem[] = [
         {
           id: "copy",
@@ -1580,7 +1612,23 @@ export function DocsView({
               void navigator.clipboard
                 .readText()
                 .then((txt) => {
-                  if (txt) editorRef.current?.insertText(txt);
+                  if (!txt) return;
+                  if (activePathRef.current !== originPath) return;
+                  const currentTab = tabsRef.current.find(
+                    (t) => t.path === originPath,
+                  );
+                  if (
+                    !currentTab ||
+                    !currentTab.loaded ||
+                    currentTab.loading ||
+                    currentTab.reloadEpoch !== originReloadEpoch
+                  ) {
+                    return;
+                  }
+                  if (!originEditor || editorRef.current !== originEditor) {
+                    return;
+                  }
+                  originEditor.insertText(txt);
                 })
                 .catch(() => {});
             }
@@ -1606,13 +1654,13 @@ export function DocsView({
           id: "ins-table",
           label: "Insert Table…",
           dividerBefore: true,
-          onSelect: () => setActiveWizard({ kind: "table", targetPath: docPath }),
+          onSelect: () => openWizard({ kind: "table", targetPath: docPath }),
         },
         {
           id: "ins-formula",
           label: "Insert Formula / Library…",
           onSelect: () =>
-            setActiveWizard({
+            openWizard({
               kind: "formula",
               targetPath: docPath,
               initialLatex: selection.trim() || undefined,
@@ -1621,23 +1669,23 @@ export function DocsView({
         {
           id: "ins-flowchart",
           label: "Insert Flowchart…",
-          onSelect: () => setActiveWizard({ kind: "flowchart", targetPath: docPath }),
+          onSelect: () => openWizard({ kind: "flowchart", targetPath: docPath }),
         },
         {
           id: "ins-gantt",
           label: "Insert Gantt Chart…",
-          onSelect: () => setActiveWizard({ kind: "gantt", targetPath: docPath }),
+          onSelect: () => openWizard({ kind: "gantt", targetPath: docPath }),
         },
         {
           id: "ins-footnote",
           label: "Insert Footnote…",
-          onSelect: () => setActiveWizard({ kind: "footnote", targetPath: docPath }),
+          onSelect: () => openWizard({ kind: "footnote", targetPath: docPath }),
         },
         {
           id: "ins-image",
           label: "Insert Image…",
           onSelect: () =>
-            setActiveWizard({
+            openWizard({
               kind: "imageLink",
               mode: "image",
               targetPath: docPath,
@@ -1648,7 +1696,7 @@ export function DocsView({
           id: "ins-link",
           label: "Insert Link…",
           onSelect: () =>
-            setActiveWizard({
+            openWizard({
               kind: "imageLink",
               mode: "link",
               targetPath: docPath,
@@ -1665,7 +1713,7 @@ export function DocsView({
       ];
       setContextMenu({ x: e.clientX, y: e.clientY, items });
     },
-    [],
+    [openWizard],
   );
 
   const openPreviewContextMenu = useCallback(
@@ -1809,7 +1857,7 @@ export function DocsView({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setActiveWizard({ kind: "template" })}
+                    onClick={() => openWizard({ kind: "template" })}
                     className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
                   >
                     <FilePlus2 className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -2159,7 +2207,7 @@ export function DocsView({
                             size="xs"
                             label="Insert Table"
                             onClick={() =>
-                              setActiveWizard({
+                              openWizard({
                                 kind: "table",
                                 targetPath: activeTab.path,
                               })
@@ -2171,7 +2219,7 @@ export function DocsView({
                             size="xs"
                             label="Formula Editor & Library"
                             onClick={() =>
-                              setActiveWizard({
+                              openWizard({
                                 kind: "formula",
                                 targetPath: activeTab.path,
                                 initialLatex:
@@ -2186,7 +2234,7 @@ export function DocsView({
                             size="xs"
                             label="Insert Flowchart"
                             onClick={() =>
-                              setActiveWizard({
+                              openWizard({
                                 kind: "flowchart",
                                 targetPath: activeTab.path,
                               })
@@ -2201,7 +2249,7 @@ export function DocsView({
                             size="xs"
                             label="Insert Gantt Chart"
                             onClick={() =>
-                              setActiveWizard({
+                              openWizard({
                                 kind: "gantt",
                                 targetPath: activeTab.path,
                               })
@@ -2216,7 +2264,7 @@ export function DocsView({
                             size="xs"
                             label="Insert Footnote"
                             onClick={() =>
-                              setActiveWizard({
+                              openWizard({
                                 kind: "footnote",
                                 targetPath: activeTab.path,
                               })
@@ -2231,7 +2279,7 @@ export function DocsView({
                             size="xs"
                             label="Insert Image"
                             onClick={() =>
-                              setActiveWizard({
+                              openWizard({
                                 kind: "imageLink",
                                 mode: "image",
                                 targetPath: activeTab.path,
@@ -2250,7 +2298,7 @@ export function DocsView({
                             size="xs"
                             label="Insert Link"
                             onClick={() =>
-                              setActiveWizard({
+                              openWizard({
                                 kind: "imageLink",
                                 mode: "link",
                                 targetPath: activeTab.path,
@@ -2265,7 +2313,7 @@ export function DocsView({
                           <IconButton
                             size="xs"
                             label="New from Template"
-                            onClick={() => setActiveWizard({ kind: "template" })}
+                            onClick={() => openWizard({ kind: "template" })}
                           >
                             <FilePlus2
                               className="h-3.5 w-3.5"
@@ -2486,64 +2534,72 @@ export function DocsView({
     </WorkspaceLayout>
       {activeWizard?.kind === "table" && (
         <TableWizardModal
+          key={activeWizard.instanceId}
           onInsert={(md) => handleInsertIntoDoc(activeWizard.targetPath, md)}
-          onClose={() => setActiveWizard(null)}
+          onClose={() => closeWizardInstance(activeWizard.instanceId)}
         />
       )}
       {activeWizard?.kind === "formula" && (
         <FormulaWizardModal
+          key={activeWizard.instanceId}
           initialLatex={activeWizard.initialLatex}
           onInsert={(md) => handleInsertIntoDoc(activeWizard.targetPath, md)}
-          onClose={() => setActiveWizard(null)}
+          onClose={() => closeWizardInstance(activeWizard.instanceId)}
         />
       )}
       {activeWizard?.kind === "flowchart" && (
         <FlowchartWizardModal
+          key={activeWizard.instanceId}
           onInsert={(md) => handleInsertIntoDoc(activeWizard.targetPath, md)}
-          onClose={() => setActiveWizard(null)}
+          onClose={() => closeWizardInstance(activeWizard.instanceId)}
         />
       )}
       {activeWizard?.kind === "gantt" && (
         <GanttWizardModal
+          key={activeWizard.instanceId}
           onInsert={(md) => handleInsertIntoDoc(activeWizard.targetPath, md)}
-          onClose={() => setActiveWizard(null)}
+          onClose={() => closeWizardInstance(activeWizard.instanceId)}
         />
       )}
       {activeWizard?.kind === "footnote" && (
         <FootnoteWizardModal
+          key={activeWizard.instanceId}
           markdown={
             tabs.find((t) => t.path === activeWizard.targetPath)?.content ?? ""
           }
-          existingFootnotes={activeFootnotes}
           onInsertFootnote={(id, def) =>
             handleInsertFootnoteIntoDoc(activeWizard.targetPath, id, def)
           }
           onJumpToLine={handleJumpToLine}
-          onClose={() => setActiveWizard(null)}
+          onClose={() => closeWizardInstance(activeWizard.instanceId)}
         />
       )}
       {activeWizard?.kind === "imageLink" && (
         <ImageLinkWizardModal
+          key={activeWizard.instanceId}
           initialMode={activeWizard.mode}
           docPath={activeWizard.targetPath}
           initialText={activeWizard.initialText}
           initialImageFile={activeWizard.initialImageFile}
           onInsert={(md) => handleInsertIntoDoc(activeWizard.targetPath, md)}
-          onClose={() => setActiveWizard(null)}
+          onClose={() => closeWizardInstance(activeWizard.instanceId)}
         />
       )}
       {activeWizard?.kind === "template" && (
         <TemplatePickerModal
+          key={activeWizard.instanceId}
           defaultFolder={
             activeTab
               ? parentDirFromPath(activeTab.path)
               : (notebooks[0] ?? "/Docs")
           }
+          templatesFolder={templatesFolder}
+          onUpdateTemplatesFolder={handleUpdateTemplatesFolder}
           onCreated={(createdPath) => {
             void refreshAllNotebooks();
             openDocument(createdPath);
           }}
-          onClose={() => setActiveWizard(null)}
+          onClose={() => closeWizardInstance(activeWizard.instanceId)}
         />
       )}
       {contextMenu && (

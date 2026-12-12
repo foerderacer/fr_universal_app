@@ -58,17 +58,24 @@ describe("docsWizards Markdown & diagram generators", () => {
         name: "Chassis: Aero",
         tasks: [
           {
-            id: "cad",
+            id: "design-1",
             label: "CAD Freeze",
             status: "done",
             startOrAfter: "2026-01-10",
             duration: "14d",
           },
           {
+            id: "design_1",
+            label: "Stress Check",
+            status: "done",
+            startOrAfter: "after design-1",
+            duration: "4d",
+          },
+          {
             id: "layup",
             label: "Carbon Layup",
             status: "active",
-            startOrAfter: "after cad",
+            startOrAfter: "after design-1 design_1",
             duration: "21d",
           },
         ],
@@ -76,7 +83,9 @@ describe("docsWizards Markdown & diagram generators", () => {
     ]);
     expect(validateMermaidSource(gantt)).toBeNull();
     expect(gantt).toContain("gantt");
-    expect(gantt).toContain("Carbon Layup :active, layup, after cad, 21d");
+    expect(gantt).toContain("CAD Freeze :done, design_1, 2026-01-10, 14d");
+    expect(gantt).toContain("Stress Check :done, design_1_2, after design_1, 4d");
+    expect(gantt).toContain("Carbon Layup :active, layup, after design_1 design_1_2, 21d");
   });
 
   it("computes next footnote number and formats safe citations", () => {
@@ -92,6 +101,28 @@ describe("docsWizards Markdown & diagram generators", () => {
     });
     expect(cite).toBe(
       "Milliken & Milliken (1995). *Race Car Vehicle Dynamics*. <https://example.com/rcvd> Ch. 14",
+    );
+
+    const citeWithSpaces = formatFootnoteCitation({
+      author: "FSG",
+      title: "",
+      year: "2026",
+      url: "https://example.com/rules (2026).pdf",
+      note: "",
+    });
+    expect(citeWithSpaces).toBe(
+      "FSG (2026). <https://example.com/rules%20%282026%29.pdf>",
+    );
+
+    const relCite = formatFootnoteCitation({
+      author: "Team",
+      title: "",
+      year: "",
+      url: "./specs/chassis [rev4].md",
+      note: "",
+    });
+    expect(relCite).toBe(
+      "Team. [./specs/chassis \\[rev4\\].md](./specs/chassis%20[rev4].md)",
     );
 
     // Unsafe javascript: URL is dropped from citation
@@ -118,6 +149,9 @@ describe("docsWizards Markdown & diagram generators", () => {
     expect(
       buildMarkdownLink("Spec [v2]", "https://example.com/spec (2).pdf"),
     ).toBe("[Spec \\[v2\\]](https://example.com/spec%20%282%29.pdf)");
+    expect(
+      buildMarkdownLink("", "https://example.com/spec[2].pdf"),
+    ).toBe("[https://example.com/spec\\[2\\].pdf](https://example.com/spec[2].pdf)");
     expect(buildMarkdownLink("Bad", "javascript:alert(1)")).toBeNull();
   });
 });

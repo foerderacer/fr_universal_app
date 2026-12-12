@@ -603,8 +603,8 @@ impl DocsStore {
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum ImportPayload {
-            List(Vec<RawFormulaItem>),
-            Wrapped { formulas: Vec<RawFormulaItem> },
+            List(Vec<serde_json::Value>),
+            Wrapped { formulas: Vec<serde_json::Value> },
         }
 
         let payload: ImportPayload = serde_json::from_str(json_text)
@@ -642,7 +642,11 @@ impl DocsStore {
         let mut skipped_count = 0u32;
         let now_str = Utc::now().to_rfc3339();
 
-        for item in items {
+        for raw_item in items {
+            let Ok(item) = serde_json::from_value::<RawFormulaItem>(raw_item) else {
+                skipped_count += 1;
+                continue;
+            };
             let name = item.name.as_deref().map(str::trim).unwrap_or("");
             let latex = item.latex.as_deref().map(str::trim).unwrap_or("");
             let category = item
@@ -1058,7 +1062,12 @@ impl DocsService {
                     });
 
                     for entry in md_entries.into_iter().take(MAX_CLOUD_TEMPLATES) {
-                        if let Ok((bytes, _)) = self.storage.read(&entry.path).await
+                        // Fetch at most `MAX_TEMPLATE_FILE_BYTES + 1` bytes using a bounded range
+                        // request so a stale or zero PROPFIND size can never buffer a huge file.
+                        if let Ok(bytes) = self
+                            .storage
+                            .read_range(&entry.path, 0, Some(MAX_TEMPLATE_FILE_BYTES))
+                            .await
                             && bytes.len() as u64 <= MAX_TEMPLATE_FILE_BYTES
                             && let Ok(content) = String::from_utf8(bytes.to_vec())
                         {
@@ -1104,17 +1113,6 @@ impl DocsService {
             ));
         }
 
-        match self.storage.stat(&dest).await {
-            Ok(_) => {
-                return Err(FrError::AlreadyExists(format!(
-                    "A document already exists at '{}'. Choose a different file name.",
-                    dest.as_str()
-                )));
-            }
-            Err(FrError::NotFound(_)) => {}
-            Err(err) => return Err(err),
-        }
-
         if let Some(parent) = dest.parent()
             && parent.as_str() != "/"
         {
@@ -1133,8 +1131,15 @@ impl DocsService {
         let rendered = render_template_content(template_content, &effective_title, &date_str);
 
         self.storage
-            .write(&dest, Bytes::from(rendered.into_bytes()), None)
-            .await?;
+            .create_new(&dest, Bytes::from(rendered.into_bytes()))
+            .await
+            .map_err(|err| match err {
+                FrError::AlreadyExists(_) => FrError::AlreadyExists(format!(
+                    "A document already exists at '{}'. Choose a different file name.",
+                    dest.as_str()
+                )),
+                other => other,
+            })?;
         Ok(dest)
     }
 
@@ -1185,32 +1190,35 @@ impl DocsService {
         let (stem, ext) = sanitize_asset_filename(file_name)?;
         self.ensure_dir_recursive(&assets_dir).await?;
 
-        let mut candidate_name = format!("{stem}.{ext}");
-        let mut dest = assets_dir.join(&candidate_name)?;
-        let mut found_free = false;
-
-        for attempt in 1u32..=99 {
-            match self.storage.stat(&dest).await {
-                Ok(_) => {
-                    candidate_name = format!("{stem}-{}.{}", attempt + 1, ext);
-                    dest = assets_dir.join(&candidate_name)?;
-                }
-                Err(FrError::NotFound(_)) => {
-                    found_free = true;
-                    break;
-                }
+        for attempt in 1u32..=100 {
+            let candidate_name = if attempt == 1 {
+                format!("{stem}.{ext}")
+            } else {
+                format!("{stem}-{attempt}.{ext}")
+            };
+            let dest = assets_dir.join(&candidate_name)?;
+            match self.storage.create_new(&dest, bytes.clone()).await {
+                Ok(_) => return Ok((dest, format!("./assets/{candidate_name}"))),
+                Err(FrError::AlreadyExists(_)) => continue,
                 Err(err) => return Err(err),
             }
         }
 
-        if !found_free {
+        for _ in 0..8 {
             let short_id = &Uuid::new_v4().simple().to_string()[..8];
-            candidate_name = format!("{stem}-{short_id}.{ext}");
-            dest = assets_dir.join(&candidate_name)?;
+            let candidate_name = format!("{stem}-{short_id}.{ext}");
+            let dest = assets_dir.join(&candidate_name)?;
+            match self.storage.create_new(&dest, bytes.clone()).await {
+                Ok(_) => return Ok((dest, format!("./assets/{candidate_name}"))),
+                Err(FrError::AlreadyExists(_)) => continue,
+                Err(err) => return Err(err),
+            }
         }
 
-        self.storage.write(&dest, bytes, None).await?;
-        Ok((dest, format!("./assets/{candidate_name}")))
+        Err(FrError::AlreadyExists(format!(
+            "Could not allocate a unique asset filename for '{stem}.{ext}' in '{}'.",
+            assets_dir.as_str()
+        )))
     }
 
     /// Uploads a raster image asset into `<doc_parent>/assets/` with a sanitized,
@@ -1250,12 +1258,16 @@ pub fn render_template_content(template: &str, title: &str, date_str: &str) -> S
         } else if let Some(after) = rest.strip_prefix("{{date}}") {
             out.push_str(date_str);
             rest = after;
-        } else if let Some(idx) = rest[1..].find("{{") {
-            out.push_str(&rest[..idx + 1]);
-            rest = &rest[idx + 1..];
         } else {
-            out.push_str(rest);
-            break;
+            let first_len = rest.chars().next().map_or(0, char::len_utf8);
+            if let Some(idx) = rest[first_len..].find("{{") {
+                let split_at = first_len + idx;
+                out.push_str(&rest[..split_at]);
+                rest = &rest[split_at..];
+            } else {
+                out.push_str(rest);
+                break;
+            }
         }
     }
     out
@@ -1764,6 +1776,96 @@ mod tests {
                 .upload_doc_asset("/Docs/Aero/spec.md", "empty.png", Bytes::new())
                 .await
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn render_template_content_handles_multibyte_utf8_and_triple_braces() {
+        let rendered = render_template_content(
+            "Übersicht 🚀 {{title}} — äöü {{{title}}} {{unknown}} {{date}} 日本語",
+            "FördeRacer {{date}}",
+            "2026-04-12",
+        );
+        assert_eq!(
+            rendered,
+            "Übersicht 🚀 FördeRacer {{date}} — äöü {FördeRacer {{date}}} {{unknown}} 2026-04-12 日本語"
+        );
+    }
+
+    #[test]
+    fn import_formulas_json_skips_malformed_rows_without_aborting_valid_rows() {
+        let dir = tempdir().expect("tempdir");
+        let store = DocsStore::open(dir.path().join("docs.sqlite")).unwrap();
+        let json = r#"{
+            "formulas": [
+                { "name": "Valid A", "category": "Aero", "latex": "F = m a", "description": "Newton" },
+                { "name": 12345, "category": "Broken", "latex": "x = 1" },
+                "not-an-object",
+                { "name": "Valid B", "category": "Aero", "latex": "P = U I" }
+            ]
+        }"#;
+        let res = store.import_formulas_json("scope-malformed", json).unwrap();
+        assert_eq!(res.imported_count, 2);
+        assert_eq!(res.skipped_count, 2);
+        let all = store
+            .list_formulas("scope-malformed", Some("Aero"), Some("Valid"))
+            .unwrap();
+        assert_eq!(all.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_template_creation_and_asset_uploads_never_clobber() {
+        let dir = tempdir().expect("tempdir");
+        let storage: Arc<dyn StorageBackend> = Arc::new(LocalFsBackend::new(dir.path()));
+        let service = DocsService::new(storage.clone());
+
+        // Two concurrent creates targeting the exact same path: exactly 1 succeeds, 1 gets AlreadyExists
+        let (r1, r2) = tokio::join!(
+            service.create_from_template("/Docs/race.md", "# {{title}} A", "Alpha"),
+            service.create_from_template("/Docs/race.md", "# {{title}} B", "Beta"),
+        );
+        let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+        let exists_count = usize::from(matches!(r1, Err(FrError::AlreadyExists(_))))
+            + usize::from(matches!(r2, Err(FrError::AlreadyExists(_))));
+        assert_eq!(ok_count, 1);
+        assert_eq!(exists_count, 1);
+
+        // Concurrent asset uploads with identical filename produce distinct files without clobbering
+        let (a1, a2, a3) = tokio::join!(
+            service.upload_doc_asset_with_path(
+                "/Docs/spec.md",
+                "plot.png",
+                Bytes::from_static(b"payload-1"),
+            ),
+            service.upload_doc_asset_with_path(
+                "/Docs/spec.md",
+                "plot.png",
+                Bytes::from_static(b"payload-2"),
+            ),
+            service.upload_doc_asset_with_path(
+                "/Docs/spec.md",
+                "plot.png",
+                Bytes::from_static(b"payload-3"),
+            ),
+        );
+        let (p1, rel1) = a1.unwrap();
+        let (p2, rel2) = a2.unwrap();
+        let (p3, rel3) = a3.unwrap();
+        let rels: HashSet<String> = [rel1, rel2, rel3].into_iter().collect();
+        assert_eq!(rels.len(), 3);
+
+        let mut contents: Vec<Vec<u8>> = Vec::new();
+        for p in [p1, p2, p3] {
+            contents.push(storage.read(&p).await.unwrap().0.to_vec());
+        }
+        contents.sort();
+        assert_eq!(
+            contents,
+            vec![
+                b"payload-1".to_vec(),
+                b"payload-2".to_vec(),
+                b"payload-3".to_vec(),
+            ]
         );
     }
 }

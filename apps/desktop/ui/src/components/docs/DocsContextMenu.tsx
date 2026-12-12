@@ -23,6 +23,7 @@ export function DocsContextMenu({
   onClose,
 }: DocsContextMenuProps) {
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const selectedActionRef = useRef(false);
   const [pos, setPos] = useState({ left: x, top: y });
 
   useLayoutEffect(() => {
@@ -38,7 +39,9 @@ export function DocsContextMenu({
   }, [x, y]);
 
   useEffect(() => {
-    const firstBtn = menuRef.current?.querySelector<HTMLButtonElement>(
+    const previouslyFocused = document.activeElement as HTMLElement | null;
+    const menuEl = menuRef.current;
+    const firstBtn = menuEl?.querySelector<HTMLButtonElement>(
       'button[role="menuitem"]:not([disabled])',
     );
     firstBtn?.focus();
@@ -80,6 +83,18 @@ export function DocsContextMenu({
       window.removeEventListener("mousedown", onPointerDown, true);
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("blur", onWindowBlur);
+      const activeEl = document.activeElement;
+      if (
+        !selectedActionRef.current &&
+        previouslyFocused &&
+        previouslyFocused.isConnected &&
+        typeof previouslyFocused.focus === "function" &&
+        (!activeEl ||
+          activeEl === document.body ||
+          (menuEl !== null && menuEl.contains(activeEl)))
+      ) {
+        previouslyFocused.focus();
+      }
     };
   }, [onClose]);
 
@@ -104,6 +119,7 @@ export function DocsContextMenu({
             role="menuitem"
             disabled={item.disabled}
             onClick={() => {
+              selectedActionRef.current = true;
               onClose();
               item.onSelect();
             }}

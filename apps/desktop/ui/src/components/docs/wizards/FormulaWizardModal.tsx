@@ -15,6 +15,7 @@ import {
   deleteFormulaEntry,
   importFormulaLibraryJson,
   listFormulaLibrary,
+  MAX_FORMULA_IMPORT_BYTES,
   upsertFormulaEntry,
 } from "../../../lib/docsClient";
 import {
@@ -63,6 +64,7 @@ export function FormulaWizardModal({
   const [formulaCategory, setFormulaCategory] = useState("Engineering");
   const [formulaDesc, setFormulaDesc] = useState("");
   const [savingToLib, setSavingToLib] = useState(false);
+  const [mutatingLib, setMutatingLib] = useState(false);
 
   // Library state
   const [formulas, setFormulas] = useState<FormulaEntry[]>([]);
@@ -75,19 +77,45 @@ export function FormulaWizardModal({
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+  const mountedRef = useRef(true);
+  const libQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingMutationsRef = useRef(0);
+  const editSessionRef = useRef(0);
+  const editingFormulaIdRef = useRef<string | null>(null);
+  editingFormulaIdRef.current = editingFormulaId;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const enqueueLibraryOp = useCallback((op: () => Promise<void>) => {
+    const next = libQueueRef.current.then(op, op);
+    libQueueRef.current = next.catch(() => {});
+    return next;
+  }, []);
 
   const loadLibrary = useCallback(async () => {
-    setLoadingLib(true);
-    setErrorMessage(null);
-    try {
-      const items = await listFormulaLibrary(null, null);
-      setFormulas(items);
-    } catch (err) {
-      setErrorMessage(toUserFacingError(err).message);
-    } finally {
-      setLoadingLib(false);
-    }
-  }, []);
+    await enqueueLibraryOp(async () => {
+      if (!mountedRef.current) return;
+      setLoadingLib(true);
+      setErrorMessage(null);
+      try {
+        const items = await listFormulaLibrary(null, null);
+        if (!mountedRef.current) return;
+        setFormulas(items);
+      } catch (err) {
+        if (!mountedRef.current) return;
+        setErrorMessage(toUserFacingError(err).message);
+      } finally {
+        if (mountedRef.current) {
+          setLoadingLib(false);
+        }
+      }
+    });
+  }, [enqueueLibraryOp]);
 
   useEffect(() => {
     void loadLibrary();
@@ -144,45 +172,72 @@ export function FormulaWizardModal({
       setErrorMessage("Enter a formula name and LaTeX expression to save.");
       return;
     }
+    const requestEditSession = editSessionRef.current;
+    const payload = {
+      id: editingFormulaId,
+      name: formulaName.trim(),
+      category: formulaCategory.trim() || "Custom",
+      latex: latex.trim(),
+      description: formulaDesc.trim(),
+    };
     setSavingToLib(true);
+    pendingMutationsRef.current += 1;
+    setMutatingLib(true);
     setErrorMessage(null);
     setStatusMessage(null);
-    try {
-      const saved = await upsertFormulaEntry({
-        id: editingFormulaId,
-        name: formulaName.trim(),
-        category: formulaCategory.trim() || "Custom",
-        latex: latex.trim(),
-        description: formulaDesc.trim(),
-      });
-      setFormulas((prev) => {
-        const next = prev.filter((f) => f.id !== saved.id);
-        next.push(saved);
-        return next.sort((a, b) =>
-          a.category.localeCompare(b.category) || a.name.localeCompare(b.name),
-        );
-      });
-      setEditingFormulaId(saved.id);
-      setStatusMessage(`Saved "${saved.name}" to your Formula Library.`);
-    } catch (err) {
-      setErrorMessage(toUserFacingError(err).message);
-    } finally {
-      setSavingToLib(false);
-    }
+    await enqueueLibraryOp(async () => {
+      try {
+        const saved = await upsertFormulaEntry(payload);
+        if (!mountedRef.current) return;
+        setFormulas((prev) => {
+          const next = prev.filter((f) => f.id !== saved.id);
+          next.push(saved);
+          return next.sort(
+            (a, b) =>
+              a.category.localeCompare(b.category) || a.name.localeCompare(b.name),
+          );
+        });
+        if (editSessionRef.current === requestEditSession) {
+          setEditingFormulaId(saved.id);
+        }
+        setStatusMessage(`Saved "${saved.name}" to your Formula Library.`);
+      } catch (err) {
+        if (!mountedRef.current) return;
+        setErrorMessage(toUserFacingError(err).message);
+      } finally {
+        pendingMutationsRef.current = Math.max(0, pendingMutationsRef.current - 1);
+        if (mountedRef.current) {
+          setSavingToLib(false);
+          setMutatingLib(pendingMutationsRef.current > 0);
+        }
+      }
+    });
   }
 
   async function handleDeleteFormula(id: string) {
+    pendingMutationsRef.current += 1;
+    setMutatingLib(true);
     setErrorMessage(null);
     setStatusMessage(null);
-    try {
-      await deleteFormulaEntry(id);
-      setFormulas((prev) => prev.filter((f) => f.id !== id));
-      if (editingFormulaId === id) {
-        setEditingFormulaId(null);
+    await enqueueLibraryOp(async () => {
+      try {
+        await deleteFormulaEntry(id);
+        if (!mountedRef.current) return;
+        setFormulas((prev) => prev.filter((f) => f.id !== id));
+        if (editingFormulaIdRef.current === id) {
+          editSessionRef.current += 1;
+          setEditingFormulaId(null);
+        }
+      } catch (err) {
+        if (!mountedRef.current) return;
+        setErrorMessage(toUserFacingError(err).message);
+      } finally {
+        pendingMutationsRef.current = Math.max(0, pendingMutationsRef.current - 1);
+        if (mountedRef.current) {
+          setMutatingLib(pendingMutationsRef.current > 0);
+        }
       }
-    } catch (err) {
-      setErrorMessage(toUserFacingError(err).message);
-    }
+    });
   }
 
   function handleExportJson() {
@@ -214,18 +269,37 @@ export function FormulaWizardModal({
   async function handleImportJsonFile(file: File) {
     setErrorMessage(null);
     setStatusMessage(null);
-    try {
-      const text = await file.text();
-      const result = await importFormulaLibraryJson(text);
-      setFormulas(result.formulas);
-      setStatusMessage(
-        `Imported ${result.importedCount} formula${result.importedCount === 1 ? "" : "s"}${
-          result.skippedCount > 0 ? ` (${result.skippedCount} skipped)` : ""
-        }.`,
-      );
-    } catch (err) {
-      setErrorMessage(toUserFacingError(err).message);
+    if (file.size === 0) {
+      setErrorMessage("Selected JSON file is empty.");
+      return;
     }
+    if (file.size > MAX_FORMULA_IMPORT_BYTES) {
+      setErrorMessage("Formula import file exceeds the 1 MiB limit.");
+      return;
+    }
+    pendingMutationsRef.current += 1;
+    setMutatingLib(true);
+    await enqueueLibraryOp(async () => {
+      try {
+        const text = await file.text();
+        const result = await importFormulaLibraryJson(text);
+        if (!mountedRef.current) return;
+        setFormulas(result.formulas);
+        setStatusMessage(
+          `Imported ${result.importedCount} formula${result.importedCount === 1 ? "" : "s"}${
+            result.skippedCount > 0 ? ` (${result.skippedCount} skipped)` : ""
+          }.`,
+        );
+      } catch (err) {
+        if (!mountedRef.current) return;
+        setErrorMessage(toUserFacingError(err).message);
+      } finally {
+        pendingMutationsRef.current = Math.max(0, pendingMutationsRef.current - 1);
+        if (mountedRef.current) {
+          setMutatingLib(pendingMutationsRef.current > 0);
+        }
+      }
+    });
   }
 
   return (
@@ -322,6 +396,7 @@ export function FormulaWizardModal({
                 <button
                   type="button"
                   onClick={() => {
+                    editSessionRef.current += 1;
                     setEditingFormulaId(null);
                     setFormulaName("");
                     setFormulaDesc("");
@@ -427,7 +502,7 @@ export function FormulaWizardModal({
               <div className="flex justify-end">
                 <button
                   type="button"
-                  disabled={savingToLib || !formulaName.trim() || !latex.trim()}
+                  disabled={savingToLib || mutatingLib || !formulaName.trim() || !latex.trim()}
                   onClick={() => void handleSaveToLibrary()}
                   className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
                 >
@@ -469,8 +544,9 @@ export function FormulaWizardModal({
                 />
                 <button
                   type="button"
+                  disabled={mutatingLib}
                   onClick={() => importInputRef.current?.click()}
-                  className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
                 >
                   <Upload className="h-3.5 w-3.5" strokeWidth={1.5} />
                   Import JSON
@@ -557,6 +633,7 @@ export function FormulaWizardModal({
                         <IconButton
                           label={`Edit ${entry.name}`}
                           onClick={() => {
+                            editSessionRef.current += 1;
                             setEditingFormulaId(entry.id);
                             setFormulaName(entry.name);
                             setFormulaCategory(entry.category);

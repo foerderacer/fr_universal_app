@@ -367,7 +367,18 @@ export async function importFormulaLibraryJson(
   return commands.importFormulaLibraryJson(jsonText);
 }
 
+export const MAX_DOC_ASSET_BYTES = 15 * 1024 * 1024;
+export const MAX_FORMULA_IMPORT_BYTES = 1024 * 1024;
+
 export function fileToBase64(file: File): Promise<string> {
+  if (file.size === 0) {
+    return Promise.reject(new Error("Image file is empty."));
+  }
+  if (file.size > MAX_DOC_ASSET_BYTES) {
+    return Promise.reject(
+      new Error("Image file exceeds the 15 MiB maximum size."),
+    );
+  }
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {

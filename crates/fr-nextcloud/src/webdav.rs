@@ -187,11 +187,18 @@ impl NextcloudBackend {
         path: &CloudPath,
         data: Bytes,
         expected_etag: Option<&Etag>,
+        create_only: bool,
     ) -> Result<Etag> {
-        // SabreDAV evaluates `If-Match` on `MOVE` against the temporary `.file` source node,
-        // not the destination file. Perform a pre-flight ETag check against the destination
-        // before starting the chunked upload (note: a narrow TOCTOU window remains during upload).
-        if let Some(expected) = expected_etag {
+        if create_only {
+            match self.stat(path).await {
+                Ok(_) => return Err(FrError::AlreadyExists(path.to_string())),
+                Err(FrError::NotFound(_)) => {}
+                Err(err) => return Err(err),
+            }
+        } else if let Some(expected) = expected_etag {
+            // SabreDAV evaluates `If-Match` on `MOVE` against the temporary `.file` source node,
+            // not the destination file. Perform a pre-flight ETag check against the destination
+            // before starting the chunked upload (note: a narrow TOCTOU window remains during upload).
             let remote = self.stat(path).await?;
             let actual = remote.etag.as_ref().map(Etag::as_str).unwrap_or_default();
             if actual != expected.as_str() {
@@ -266,17 +273,18 @@ impl NextcloudBackend {
             .map_err(|err| FrError::Other(format!("invalid MOVE method: {err}")))?;
         let assemble_url = format!("{upload_dir_url}/.file");
 
-        let move_resp = self
+        let mut move_req = self
             .client
             .request(move_method, &assemble_url)
             .basic_auth(&self.creds.login_name, Some(&self.creds.app_password))
             .header("Destination", &dest_url)
-            .header("OC-Total-Length", total_len.to_string())
-            .send()
-            .await
-            .map_err(|err| {
-                FrError::Network(format!("chunked upload assemble MOVE failed: {err}"))
-            })?;
+            .header("OC-Total-Length", total_len.to_string());
+        if create_only {
+            move_req = move_req.header("Overwrite", "F");
+        }
+        let move_resp = move_req.send().await.map_err(|err| {
+            FrError::Network(format!("chunked upload assemble MOVE failed: {err}"))
+        })?;
 
         if !move_resp.status().is_success() {
             let status = move_resp.status();
@@ -362,13 +370,19 @@ impl StorageBackend for NextcloudBackend {
     }
 
     async fn read_range(&self, path: &CloudPath, start: u64, end: Option<u64>) -> Result<Bytes> {
+        if let Some(inclusive_end) = end
+            && inclusive_end < start
+        {
+            return Ok(Bytes::new());
+        }
+
         let url = self.dav_url(path);
         let range_header = match end {
             Some(inclusive_end) => format!("bytes={start}-{inclusive_end}"),
             None => format!("bytes={start}-"),
         };
 
-        let resp = self
+        let mut resp = self
             .client
             .get(&url)
             .basic_auth(&self.creds.login_name, Some(&self.creds.app_password))
@@ -385,22 +399,69 @@ impl StorageBackend for NextcloudBackend {
         }
 
         let status = resp.status();
+        if let Some(inclusive_end) = end {
+            let max_needed = usize::try_from(inclusive_end - start + 1).map_err(|_| {
+                FrError::InvalidInput("requested range exceeds addressable memory".into())
+            })?;
+            let mut out = Vec::with_capacity(max_needed.min(64 * 1024));
+
+            if status == StatusCode::OK {
+                // Server ignored Range and sent the full body; stream and stop as soon as we pass `inclusive_end`.
+                let mut offset: u64 = 0;
+                while let Some(chunk) = resp
+                    .chunk()
+                    .await
+                    .map_err(|err| FrError::Network(format!("failed reading range body: {err}")))?
+                {
+                    let chunk_len = chunk.len() as u64;
+                    let chunk_end = offset.saturating_add(chunk_len);
+                    if chunk_end > start && offset <= inclusive_end {
+                        let slice_start = start.saturating_sub(offset) as usize;
+                        let slice_end =
+                            ((inclusive_end.saturating_add(1)).min(chunk_end) - offset) as usize;
+                        if slice_start < slice_end && slice_end <= chunk.len() {
+                            out.extend_from_slice(&chunk[slice_start..slice_end]);
+                        }
+                    }
+                    offset = chunk_end;
+                    if offset > inclusive_end {
+                        break;
+                    }
+                }
+                return Ok(Bytes::from(out));
+            }
+
+            // 206 Partial Content: still cap at `max_needed` bytes in case the server sends extra data.
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|err| FrError::Network(format!("failed reading range body: {err}")))?
+            {
+                let remaining = max_needed.saturating_sub(out.len());
+                if remaining == 0 {
+                    break;
+                }
+                let take = chunk.len().min(remaining);
+                out.extend_from_slice(&chunk[..take]);
+                if out.len() >= max_needed {
+                    break;
+                }
+            }
+            return Ok(Bytes::from(out));
+        }
+
         let bytes = resp
             .bytes()
             .await
             .map_err(|err| FrError::Network(format!("failed reading range body: {err}")))?;
 
-        // If the server returned 200 OK (ignored Range), slice locally to honor the contract.
+        // If the server returned 200 OK (ignored open-ended Range), slice from `start`.
         if status == StatusCode::OK {
             let len = bytes.len() as u64;
             if start >= len {
                 return Ok(Bytes::new());
             }
-            let inclusive_end = end.unwrap_or(len - 1).min(len - 1);
-            if inclusive_end < start {
-                return Ok(Bytes::new());
-            }
-            return Ok(bytes.slice((start as usize)..=(inclusive_end as usize)));
+            return Ok(bytes.slice((start as usize)..));
         }
 
         Ok(bytes)
@@ -417,7 +478,7 @@ impl StorageBackend for NextcloudBackend {
         }
 
         if data.len() > self.chunk_threshold {
-            return self.write_chunked(path, data, expected_etag).await;
+            return self.write_chunked(path, data, expected_etag, false).await;
         }
 
         let url = self.dav_url(path);
@@ -438,6 +499,43 @@ impl StorageBackend for NextcloudBackend {
 
         if !resp.status().is_success() {
             return Err(Self::map_status_error(resp.status(), path, expected_etag));
+        }
+
+        if let Some(etag) = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(Self::normalize_etag)
+        {
+            Ok(etag)
+        } else {
+            let entry = self.stat(path).await?;
+            Ok(entry.etag.unwrap_or_else(|| Etag::new("")))
+        }
+    }
+
+    async fn create_new(&self, path: &CloudPath, data: Bytes) -> Result<Etag> {
+        if path.is_root() {
+            return Err(FrError::InvalidPath("cannot write directly to root".into()));
+        }
+
+        if data.len() > self.chunk_threshold {
+            return self.write_chunked(path, data, None, true).await;
+        }
+
+        let url = self.dav_url(path);
+        let resp = self
+            .client
+            .put(&url)
+            .basic_auth(&self.creds.login_name, Some(&self.creds.app_password))
+            .header("If-None-Match", "*")
+            .body(data)
+            .send()
+            .await
+            .map_err(|err| FrError::Network(format!("WebDAV create-only PUT failed: {err}")))?;
+
+        if !resp.status().is_success() {
+            return Err(Self::map_status_error(resp.status(), path, None));
         }
 
         if let Some(etag) = resp
@@ -1016,5 +1114,96 @@ mod tests {
         let backend = test_backend(server.uri());
         let err = backend.list(&CloudPath::root()).await.unwrap_err();
         assert!(matches!(err, FrError::Network(_)));
+    }
+
+    #[tokio::test]
+    async fn webdav_create_new_uses_if_none_match_and_maps_412() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/remote.php/dav/files/alice/new.md"))
+            .and(header("If-None-Match", "*"))
+            .respond_with(ResponseTemplate::new(412))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let backend = test_backend(server.uri());
+        let err = backend
+            .create_new(
+                &CloudPath::parse("/new.md").unwrap(),
+                Bytes::from_static(b"# Hi"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FrError::AlreadyExists(_)));
+    }
+
+    #[tokio::test]
+    async fn webdav_create_new_chunked_sets_overwrite_f_and_aborts_on_412() {
+        let server = MockServer::start().await;
+        let expected_dest = format!("{}/remote.php/dav/files/alice/big-new.bin", server.uri());
+
+        Mock::given(method("PROPFIND"))
+            .and(path("/remote.php/dav/files/alice/big-new.bin"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("MKCOL"))
+            .and(header("Destination", expected_dest.as_str()))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("PUT"))
+            .and(header("Destination", expected_dest.as_str()))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("MOVE"))
+            .and(header("Destination", expected_dest.as_str()))
+            .and(header("Overwrite", "F"))
+            .respond_with(ResponseTemplate::new(412))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let backend = test_backend(server.uri()).with_chunk_config(5, 4);
+        let err = backend
+            .create_new(
+                &CloudPath::parse("/big-new.bin").unwrap(),
+                Bytes::from_static(b"0123456789"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FrError::AlreadyExists(_)));
+    }
+
+    #[tokio::test]
+    async fn webdav_range_read_200_slices_bounded_window() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/remote.php/dav/files/alice/huge.md"))
+            .and(header("Range", "bytes=2-5"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"0123456789abcdef".as_slice()))
+            .mount(&server)
+            .await;
+
+        let backend = test_backend(server.uri());
+        let bytes = backend
+            .read_range(&CloudPath::parse("/huge.md").unwrap(), 2, Some(5))
+            .await
+            .unwrap();
+        assert_eq!(bytes, Bytes::from_static(b"2345"));
     }
 }

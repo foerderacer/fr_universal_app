@@ -1,5 +1,5 @@
-import { FilePlus2, FileText, Sparkles, X } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { FilePlus2, FileText, FolderCog, Sparkles, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DocTemplateItem_Serialize } from "../../../bindings/tauri";
 import {
   createDocFromTemplate,
@@ -11,6 +11,8 @@ import { Modal } from "../../ui/Modal";
 
 interface TemplatePickerModalProps {
   defaultFolder: string;
+  templatesFolder: string | null;
+  onUpdateTemplatesFolder?: (folderPath: string | null) => Promise<void>;
   onCreated: (createdPath: string) => void;
   onClose: () => void;
 }
@@ -28,6 +30,8 @@ function slugifyFileStem(title: string): string {
 
 export function TemplatePickerModal({
   defaultFolder,
+  templatesFolder,
+  onUpdateTemplatesFolder,
   onCreated,
   onClose,
 }: TemplatePickerModalProps) {
@@ -39,27 +43,74 @@ export function TemplatePickerModal({
   const [fileName, setFileName] = useState("new-engineering-note.md");
   const [fileNameEdited, setFileNameEdited] = useState(false);
   const [creating, setCreating] = useState(false);
+  const [templatesFolderInput, setTemplatesFolderInput] = useState(
+    templatesFolder ?? "",
+  );
+  const [savingTemplatesFolder, setSavingTemplatesFolder] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
 
   useEffect(() => {
-    let active = true;
-    void listDocsTemplates()
-      .then((items) => {
-        if (!active) return;
-        setTemplates(items);
-        if (items[0]) setSelectedId(items[0].id);
-      })
-      .catch((err) => {
-        if (!active) return;
-        setError(toUserFacingError(err).message);
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
+    mountedRef.current = true;
     return () => {
-      active = false;
+      mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    setTemplatesFolderInput(templatesFolder ?? "");
+  }, [templatesFolder]);
+
+  const reloadTemplates = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    setLoading(true);
+    try {
+      const items = await listDocsTemplates();
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
+      setTemplates(items);
+      setSelectedId((prev) =>
+        items.some((t) => t.id === prev) ? prev : (items[0]?.id ?? ""),
+      );
+    } catch (err) {
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
+      setError(toUserFacingError(err).message);
+    } finally {
+      if (mountedRef.current && seq === loadSeqRef.current) {
+        setLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void reloadTemplates();
+  }, [reloadTemplates]);
+
+  const busy = creating || savingTemplatesFolder;
+  const handleSafeClose = () => {
+    if (busy) return;
+    onClose();
+  };
+
+  async function handleSaveTemplatesFolder(nextValue: string | null) {
+    if (!onUpdateTemplatesFolder || busy) return;
+    setSavingTemplatesFolder(true);
+    setError(null);
+    try {
+      const normalized = nextValue?.trim() ? nextValue.trim() : null;
+      await onUpdateTemplatesFolder(normalized);
+      if (!mountedRef.current) return;
+      setTemplatesFolderInput(normalized ?? "");
+      await reloadTemplates();
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setError(toUserFacingError(err).message);
+    } finally {
+      if (mountedRef.current) {
+        setSavingTemplatesFolder(false);
+      }
+    }
+  }
 
   const selectedTemplate = useMemo(
     () => templates.find((t) => t.id === selectedId) ?? templates[0] ?? null,
@@ -74,7 +125,7 @@ export function TemplatePickerModal({
   }
 
   async function handleCreate() {
-    if (!selectedTemplate) return;
+    if (!selectedTemplate || busy) return;
     const trimmedFolder = folder.trim().replace(/\/+$/, "") || "";
     let trimmedName = fileName.trim().replace(/^\/+/, "");
     if (!trimmedName) {
@@ -97,17 +148,26 @@ export function TemplatePickerModal({
         selectedTemplate.content,
         title.trim() || trimmedName.replace(/\.(md|markdown)$/i, ""),
       );
+      if (!mountedRef.current) return;
       onCreated(created);
       onClose();
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(toUserFacingError(err).message);
     } finally {
-      setCreating(false);
+      if (mountedRef.current) {
+        setCreating(false);
+      }
     }
   }
 
   return (
-    <Modal ariaLabel="New Document from Template" onClose={onClose}>
+    <Modal
+      ariaLabel="New Document from Template"
+      closeOnScrim={!busy}
+      closeOnEscape={!busy}
+      onClose={handleSafeClose}
+    >
       <div className="flex max-h-[86vh] w-full max-w-4xl flex-col overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-xl">
         {/* Header */}
         <div className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-sidebar)] px-4">
@@ -118,7 +178,11 @@ export function TemplatePickerModal({
             />
             New Document from Template
           </div>
-          <IconButton label="Close dialog" onClick={onClose}>
+          <IconButton
+            label="Close dialog"
+            disabled={busy}
+            onClick={handleSafeClose}
+          >
             <X className="h-4 w-4" strokeWidth={1.5} />
           </IconButton>
         </div>
@@ -180,6 +244,42 @@ export function TemplatePickerModal({
                     </button>
                   );
                 })}
+              </div>
+            )}
+
+            {onUpdateTemplatesFolder && (
+              <div className="mt-3 space-y-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-sidebar)] p-2.5">
+                <label
+                  htmlFor="fr-tpl-team-folder"
+                  className="flex items-center gap-1.5 text-[10px] font-medium tracking-wider text-[var(--text-muted)] uppercase"
+                >
+                  <FolderCog className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  Team Templates Folder
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    id="fr-tpl-team-folder"
+                    type="text"
+                    disabled={busy}
+                    value={templatesFolderInput}
+                    onChange={(e) => setTemplatesFolderInput(e.target.value)}
+                    placeholder="/Templates"
+                    className="mono-num h-7 min-w-0 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
+                  />
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      void handleSaveTemplatesFolder(templatesFolderInput)
+                    }
+                    className="h-7 shrink-0 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                  >
+                    {savingTemplatesFolder ? "Saving…" : "Save"}
+                  </button>
+                </div>
+                <p className="text-[10px] text-[var(--text-muted)]">
+                  Loads `.md` templates from this Nextcloud folder (leave blank for built-ins only).
+                </p>
               </div>
             )}
           </div>
@@ -252,15 +352,15 @@ export function TemplatePickerModal({
         <div className="flex shrink-0 items-center justify-end gap-2 border-t border-[var(--border-hairline)] bg-[var(--bg-sidebar)] px-4 py-2.5">
           <button
             type="button"
-            disabled={creating}
-            onClick={onClose}
-            className="h-7 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            disabled={busy}
+            onClick={handleSafeClose}
+            className="h-7 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
           >
             Cancel
           </button>
           <button
             type="button"
-            disabled={creating || !selectedTemplate || !fileName.trim()}
+            disabled={busy || !selectedTemplate || !fileName.trim()}
             onClick={() => void handleCreate()}
             className="h-7 rounded-md bg-[var(--accent)] px-3 text-xs font-medium text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
           >

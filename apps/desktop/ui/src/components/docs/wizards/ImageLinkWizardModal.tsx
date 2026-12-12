@@ -1,6 +1,10 @@
 import { Image as ImageIcon, Link2, Upload, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { fileToBase64, uploadDocAssetBase64 } from "../../../lib/docsClient";
+import {
+  fileToBase64,
+  MAX_DOC_ASSET_BYTES,
+  uploadDocAssetBase64,
+} from "../../../lib/docsClient";
 import { buildMarkdownImage, buildMarkdownLink } from "../../../lib/docsWizards";
 import { toUserFacingError } from "../../../lib/workspaceClient";
 import { IconButton } from "../../ui/Tooltip";
@@ -31,12 +35,31 @@ export function ImageLinkWizardModal({
         : ""),
   );
   const [url, setUrl] = useState("");
-  const [selectedFile, setSelectedFile] = useState<File | null>(
-    initialImageFile,
+  const [selectedFile, setSelectedFile] = useState<File | null>(() =>
+    initialImageFile && initialImageFile.size <= MAX_DOC_ASSET_BYTES
+      ? initialImageFile
+      : null,
   );
   const [uploading, setUploading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(() =>
+    initialImageFile && initialImageFile.size > MAX_DOC_ASSET_BYTES
+      ? "Image file exceeds the 15 MiB maximum size."
+      : null,
+  );
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const handleSafeClose = () => {
+    if (uploading) return;
+    onClose();
+  };
 
   const [previewObjectUrl, setPreviewObjectUrl] = useState<string | null>(null);
 
@@ -51,6 +74,7 @@ export function ImageLinkWizardModal({
   }, [selectedFile]);
 
   async function handleConfirm() {
+    if (uploading) return;
     setError(null);
     if (mode === "link") {
       const md = buildMarkdownLink(altOrLabel, url);
@@ -66,6 +90,14 @@ export function ImageLinkWizardModal({
     // Image mode: either upload selected local/pasted File to `./assets/` or use entered URL
     let finalSrc = url.trim();
     if (selectedFile) {
+      if (selectedFile.size === 0) {
+        setError("Selected image file is empty.");
+        return;
+      }
+      if (selectedFile.size > MAX_DOC_ASSET_BYTES) {
+        setError("Image file exceeds the 15 MiB maximum size.");
+        return;
+      }
       setUploading(true);
       try {
         const b64 = await fileToBase64(selectedFile);
@@ -75,12 +107,13 @@ export function ImageLinkWizardModal({
           b64,
         );
       } catch (err) {
+        if (!mountedRef.current) return;
         setError(toUserFacingError(err).message);
         setUploading(false);
         return;
-      } finally {
-        setUploading(false);
       }
+      if (!mountedRef.current) return;
+      setUploading(false);
     }
 
     const md = buildMarkdownImage(altOrLabel || "image", finalSrc);
@@ -97,7 +130,7 @@ export function ImageLinkWizardModal({
       ariaLabel={mode === "image" ? "Insert Image" : "Insert Link"}
       closeOnScrim={!uploading}
       closeOnEscape={!uploading}
-      onClose={onClose}
+      onClose={handleSafeClose}
     >
       <div className="flex w-full max-w-lg flex-col overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-xl">
         {/* Header */}
@@ -120,11 +153,12 @@ export function ImageLinkWizardModal({
             <div className="inline-flex rounded-md border border-[var(--border-hairline)] bg-[var(--bg-app)] p-0.5 text-[11px]">
               <button
                 type="button"
+                disabled={uploading}
                 onClick={() => {
                   setMode("image");
                   setError(null);
                 }}
-                className={`rounded px-2 py-0.5 font-medium ${
+                className={`rounded px-2 py-0.5 font-medium disabled:opacity-50 ${
                   mode === "image"
                     ? "bg-[var(--bg-surface)] text-[var(--text-primary)]"
                     : "text-[var(--text-secondary)]"
@@ -134,11 +168,12 @@ export function ImageLinkWizardModal({
               </button>
               <button
                 type="button"
+                disabled={uploading}
                 onClick={() => {
                   setMode("link");
                   setError(null);
                 }}
-                className={`rounded px-2 py-0.5 font-medium ${
+                className={`rounded px-2 py-0.5 font-medium disabled:opacity-50 ${
                   mode === "link"
                     ? "bg-[var(--bg-surface)] text-[var(--text-primary)]"
                     : "text-[var(--text-secondary)]"
@@ -148,7 +183,11 @@ export function ImageLinkWizardModal({
               </button>
             </div>
           </div>
-          <IconButton label="Close dialog" onClick={onClose}>
+          <IconButton
+            label="Close dialog"
+            disabled={uploading}
+            onClick={handleSafeClose}
+          >
             <X className="h-4 w-4" strokeWidth={1.5} />
           </IconButton>
         </div>
@@ -181,6 +220,15 @@ export function ImageLinkWizardModal({
                     const file = e.target.files?.[0] ?? null;
                     e.target.value = "";
                     if (file) {
+                      if (file.size === 0) {
+                        setError("Selected image file is empty.");
+                        return;
+                      }
+                      if (file.size > MAX_DOC_ASSET_BYTES) {
+                        setError("Image file exceeds the 15 MiB maximum size.");
+                        return;
+                      }
+                      setError(null);
                       setSelectedFile(file);
                       setUrl("");
                       if (!altOrLabel.trim()) {
@@ -191,8 +239,9 @@ export function ImageLinkWizardModal({
                 />
                 <button
                   type="button"
+                  disabled={uploading}
                   onClick={() => fileInputRef.current?.click()}
-                  className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
                 >
                   <Upload className="h-3.5 w-3.5" strokeWidth={1.5} />
                   Choose Image
@@ -217,8 +266,9 @@ export function ImageLinkWizardModal({
                   </div>
                   <button
                     type="button"
+                    disabled={uploading}
                     onClick={() => setSelectedFile(null)}
-                    className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-50"
                   >
                     Clear
                   </button>
@@ -275,8 +325,8 @@ export function ImageLinkWizardModal({
           <button
             type="button"
             disabled={uploading}
-            onClick={onClose}
-            className="h-7 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            onClick={handleSafeClose}
+            className="h-7 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
           >
             Cancel
           </button>
