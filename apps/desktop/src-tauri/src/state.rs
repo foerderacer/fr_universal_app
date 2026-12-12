@@ -7,6 +7,7 @@ use fr_mcp::{
     register_files_tools,
 };
 use fr_mod_automation::{AutomationModule, register_automation_tools};
+use fr_mod_docs::{DocsModule, DocsStore};
 use fr_mod_files::FilesModule;
 use fr_mod_finance::{FinanceLedger, FinanceModule, register_finance_tools};
 use fr_mod_slicer::{SlicerModule, register_slicer_tools};
@@ -42,6 +43,7 @@ pub struct AppState {
     pub mcp_server: tokio::sync::Mutex<Option<LocalMcpServer>>,
     pub mcp_client: Arc<McpClientManager>,
     pub workflow_runner: Arc<WorkflowRunner>,
+    pub docs_store: Option<Arc<DocsStore>>,
     pub finance_ledger: Arc<FinanceLedger>,
     pub talk_cache: Arc<TalkCacheStore>,
     pub talk_capabilities: Mutex<Option<TalkCapabilities>>,
@@ -97,6 +99,7 @@ impl AppState {
 
         let mut modules = ModuleRegistry::new();
         modules.register(FilesModule);
+        modules.register(DocsModule);
         modules.register(TalkModule);
         modules.register(SlicerModule);
         modules.register(FinanceModule);
@@ -168,6 +171,33 @@ impl AppState {
             events.clone(),
         ));
         register_automation_tools(&mcp_registry, workflow_runner.clone(), storage.clone());
+
+        let docs_db = DocsStore::default_db_path()
+            .unwrap_or_else(|_| std::env::temp_dir().join("fr-universal-app-docs.sqlite"));
+        let docs_store = match DocsStore::open(&docs_db) {
+            Ok(store) => Some(Arc::new(store)),
+            Err(err) => {
+                tracing::warn!("Falling back to temp Docs store: {err}");
+                if startup_error.is_none() {
+                    startup_error = Some(UserFacingError {
+                        code: "docs_db_load_error".into(),
+                        title: "Docs workspace database couldn't be opened".into(),
+                        message: "We started with a temporary Docs store without overwriting your existing database file.".into(),
+                        recovery_hint: Some("Check permissions or disk space in your app data folder, then restart FR Universal App.".into()),
+                        technical_details: Some(format!("{err} (path: {})", docs_db.display())),
+                    });
+                }
+                DocsStore::open(std::env::temp_dir().join("fr-universal-app-docs-fallback.sqlite"))
+                    .or_else(|fallback_err| {
+                        tracing::warn!(
+                            "Falling back to in-memory Docs store after temp failure: {fallback_err}"
+                        );
+                        DocsStore::open_in_memory()
+                    })
+                    .map(Arc::new)
+                    .ok()
+            }
+        };
 
         let finance_db = FinanceLedger::default_db_path()
             .unwrap_or_else(|_| std::env::temp_dir().join("fr-universal-app-finance.sqlite"));
@@ -266,6 +296,7 @@ impl AppState {
             mcp_server: tokio::sync::Mutex::new(None),
             mcp_client,
             workflow_runner,
+            docs_store,
             finance_ledger,
             talk_cache,
             talk_capabilities: Mutex::new(None),
@@ -328,6 +359,33 @@ impl AppState {
         ))
     }
 
+    /// Atomically snapshots the active storage backend and authenticated account scope
+    /// under a single consistent lock ordering (`active_credentials` -> `storage`).
+    pub fn authenticated_storage_session(
+        &self,
+    ) -> fr_core::Result<(Arc<dyn StorageBackend>, String)> {
+        let creds_guard = self
+            .active_credentials
+            .lock()
+            .map_err(|_| fr_core::FrError::Other("active_credentials mutex poisoned".into()))?;
+        let Some(ref creds) = *creds_guard else {
+            return Err(fr_core::FrError::AuthRequired(
+                "Please sign in to Nextcloud to continue.".into(),
+            ));
+        };
+        let storage_guard = self
+            .storage
+            .read()
+            .map_err(|_| fr_core::FrError::Other("storage lock poisoned".into()))?;
+        let Some(ref backend) = *storage_guard else {
+            return Err(fr_core::FrError::AuthRequired(
+                "Sign in to Nextcloud before browsing files".into(),
+            ));
+        };
+        let scope = format!("{}|{}", creds.server_url, creds.login_name);
+        Ok((backend.clone(), scope))
+    }
+
     pub fn talk_client(&self) -> fr_core::Result<TalkClient> {
         let creds = self
             .active_credentials
@@ -379,11 +437,11 @@ impl AppState {
             None => Arc::new(nc),
         };
 
-        if let Ok(mut guard) = self.storage.write() {
-            *guard = Some(backend);
-        }
-        if let Ok(mut guard) = self.active_credentials.lock() {
-            *guard = Some(creds);
+        if let Ok(mut creds_guard) = self.active_credentials.lock()
+            && let Ok(mut storage_guard) = self.storage.write()
+        {
+            *storage_guard = Some(backend);
+            *creds_guard = Some(creds);
         }
         Ok(())
     }
@@ -393,16 +451,21 @@ impl AppState {
         if let Ok(mut guard) = self.talk_capabilities.lock() {
             *guard = None;
         }
-        let prev_scope = self.active_credentials.lock().ok().and_then(|g| {
-            g.as_ref()
-                .map(|c| format!("{}|{}", c.server_url, c.login_name))
-        });
-        if let Ok(mut guard) = self.storage.write() {
-            *guard = None;
-        }
-        if let Ok(mut guard) = self.active_credentials.lock() {
-            *guard = None;
-        }
+        let prev_scope = if let Ok(mut creds_guard) = self.active_credentials.lock() {
+            let scope = creds_guard
+                .as_ref()
+                .map(|c| format!("{}|{}", c.server_url, c.login_name));
+            if let Ok(mut storage_guard) = self.storage.write() {
+                *storage_guard = None;
+            }
+            *creds_guard = None;
+            scope
+        } else {
+            if let Ok(mut storage_guard) = self.storage.write() {
+                *storage_guard = None;
+            }
+            None
+        };
         if let Ok(mut guard) = self.active_login.lock() {
             *guard = None;
         }

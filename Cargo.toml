@@ -10,6 +10,7 @@ members = [
   "crates/fr-talk",
   "crates/fr-slicer",
   "crates/modules/fr-mod-files",
+  "crates/modules/fr-mod-docs",
   "crates/modules/fr-mod-finance",
   "crates/modules/fr-mod-automation",
   "crates/modules/fr-mod-talk",
@@ -68,6 +69,7 @@ fr-workflows = { path = "crates/fr-workflows" }
 fr-talk = { path = "crates/fr-talk" }
 fr-slicer = { path = "crates/fr-slicer" }
 fr-mod-files = { path = "crates/modules/fr-mod-files" }
+fr-mod-docs = { path = "crates/modules/fr-mod-docs" }
 fr-mod-finance = { path = "crates/modules/fr-mod-finance" }
 fr-mod-automation = { path = "crates/modules/fr-mod-automation" }
 fr-mod-talk = { path = "crates/modules/fr-mod-talk" }

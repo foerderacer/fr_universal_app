@@ -26,6 +26,9 @@ function createBrowserPreviewOverview(): WorkspaceOverview_Serialize {
     mcpServerPort: 38420,
     mcpRequireWriteApproval: true,
     financeFolder: "/Finance",
+    docsNotebooks: ["/Docs", "/Engineering"] as string[],
+    docsTemplatesFolder: null as string | null,
+    docsDefaultViewMode: "split",
     skippedUpdateVersion: null as string | null,
     lastUpdateCheckAt: null as string | null,
     prusaslicerPath: "/usr/bin/prusa-slicer" as string | null,
@@ -79,6 +82,16 @@ function createBrowserPreviewOverview(): WorkspaceOverview_Serialize {
         description:
           "Browse Nextcloud folders, preview media & CAD files, and edit Markdown.",
         icon: "folder",
+        version: "0.1.0",
+        status: "active",
+        capabilities: ["storage", "preview", "mcpServerTools"],
+      },
+      {
+        id: "docs",
+        name: "Docs",
+        description:
+          "Author Markdown documentation, engineering notes, math, and diagrams synced to Nextcloud.",
+        icon: "book-open",
         version: "0.1.0",
         status: "active",
         capabilities: ["storage", "preview", "mcpServerTools"],

@@ -12,6 +12,7 @@ use fr_mcp::{
     ExternalMcpServer, ExternalMcpServerView, ExternalMcpTool, McpAuditEntry, McpServerConfig,
     McpServerStatus, McpToolCallOutput, PendingWriteApproval, build_client_config_snippet,
 };
+use fr_mod_docs::{DocsService, DocsSessionState, NotebookNode};
 use fr_mod_files::{FileItemView, FilePreviewPayload, FilesService, MarkdownDocument};
 use fr_mod_finance::{FinanceCurrencySummary, FinanceEntry, UpsertFinanceEntryRequest};
 use fr_nextcloud::{
@@ -107,6 +108,34 @@ fn require_files_service(state: &AppState) -> Result<FilesService, UserFacingErr
         ))
     })?;
     Ok(FilesService::new(storage))
+}
+
+/// Captures the active storage backend and authenticated account scope atomically
+/// before any remote `.await`, preventing cross-account draft leakage on account switch.
+fn require_authenticated_files_service(
+    state: &AppState,
+) -> Result<(FilesService, String), UserFacingError> {
+    let (storage, scope) = state
+        .authenticated_storage_session()
+        .map_err(UserFacingError::from)?;
+    Ok((FilesService::new(storage), scope))
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FilesMutatedEvent {
+    kind: &'static str,
+    path: String,
+    new_path: Option<String>,
+}
+
+fn require_docs_service(state: &AppState) -> Result<DocsService, UserFacingError> {
+    let storage = state.current_storage().ok_or_else(|| {
+        UserFacingError::from(FrError::AuthRequired(
+            "Sign in to Nextcloud before opening Docs notebooks".into(),
+        ))
+    })?;
+    Ok(DocsService::new(storage))
 }
 
 fn build_overview(state: &AppState) -> WorkspaceOverview {
@@ -523,18 +552,48 @@ pub async fn create_folder(
 #[tauri::command]
 #[specta::specta]
 pub async fn rename_file(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     from: String,
     to: String,
 ) -> Result<(), UserFacingError> {
-    let service = require_files_service(&state)?;
+    let (service, account_scope) = require_authenticated_files_service(&state)?;
+    let from_path = CloudPath::parse(&from).map_err(UserFacingError::from)?;
+    let to_path = CloudPath::parse(&to).map_err(UserFacingError::from)?;
     service
-        .rename_item(&from, &to)
+        .rename_item(from_path.as_str(), to_path.as_str())
         .await
         .map_err(UserFacingError::from)?;
+
+    if let Some(ref cache) = state.cache {
+        let cache = cache.clone();
+        let scope = account_scope.clone();
+        let fp = from_path.clone();
+        let tp = to_path.clone();
+        let _ = tokio::task::spawn_blocking(move || cache.rekey_markdown_drafts(&scope, &fp, &tp))
+            .await;
+    }
+
+    if let Some(ref docs_store) = state.docs_store {
+        let docs_store = docs_store.clone();
+        let scope = account_scope;
+        let fp = from_path.clone();
+        let tp = to_path.clone();
+        let _ = tokio::task::spawn_blocking(move || docs_store.reconcile_rename(&scope, &fp, &tp))
+            .await;
+    }
+
+    let _ = app.emit(
+        "fr:files-mutated",
+        FilesMutatedEvent {
+            kind: "renamed",
+            path: from_path.as_str().to_owned(),
+            new_path: Some(to_path.as_str().to_owned()),
+        },
+    );
     state.events.publish(AppEvent::FileRenamed {
-        from,
-        to,
+        from: from_path.as_str().to_owned(),
+        to: to_path.as_str().to_owned(),
         timestamp: Utc::now(),
     });
     Ok(())
@@ -542,14 +601,34 @@ pub async fn rename_file(
 
 #[tauri::command]
 #[specta::specta]
-pub async fn delete_file(state: State<'_, AppState>, path: String) -> Result<(), UserFacingError> {
-    let service = require_files_service(&state)?;
+pub async fn delete_file(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<(), UserFacingError> {
+    let (service, account_scope) = require_authenticated_files_service(&state)?;
+    let parsed = CloudPath::parse(&path).map_err(UserFacingError::from)?;
     service
-        .delete_item(&path)
+        .delete_item(parsed.as_str())
         .await
         .map_err(UserFacingError::from)?;
+    if let Some(ref docs_store) = state.docs_store {
+        let docs_store = docs_store.clone();
+        let p = parsed.clone();
+        let _ =
+            tokio::task::spawn_blocking(move || docs_store.reconcile_delete(&account_scope, &p))
+                .await;
+    }
+    let _ = app.emit(
+        "fr:files-mutated",
+        FilesMutatedEvent {
+            kind: "deleted",
+            path: parsed.as_str().to_owned(),
+            new_path: None,
+        },
+    );
     state.events.publish(AppEvent::FileDeleted {
-        path,
+        path: parsed.as_str().to_owned(),
         timestamp: Utc::now(),
     });
     Ok(())
@@ -641,13 +720,12 @@ pub async fn read_markdown_file(
     state: State<'_, AppState>,
     path: String,
 ) -> Result<MarkdownDocument, UserFacingError> {
-    let service = require_files_service(&state)?;
+    let (service, account_scope) = require_authenticated_files_service(&state)?;
     let (cloud_path, content, etag) = service
         .read_markdown(&path)
         .await
         .map_err(UserFacingError::from)?;
 
-    let account_scope = state.active_account_scope();
     let draft = if let Some(ref cache) = state.cache {
         let cache = cache.clone();
         let p = cloud_path.clone();
@@ -679,14 +757,21 @@ pub async fn save_markdown_file(
     expected_etag: Option<Etag>,
     force_overwrite: bool,
 ) -> Result<SaveMarkdownResponse, UserFacingError> {
-    let service = require_files_service(&state)?;
+    let (service, account_scope) = require_authenticated_files_service(&state)?;
     let cloud_path = CloudPath::parse(&path).map_err(UserFacingError::from)?;
+    if !force_overwrite && expected_etag.is_none() {
+        return Err(UserFacingError::from(FrError::InvalidInput(
+            "Missing server revision (ETag). Reload the file before saving, or confirm overwrite."
+                .into(),
+        )));
+    }
     let etag_arg = if force_overwrite {
         None
     } else {
         expected_etag.as_ref()
     };
 
+    let save_started_at_ms = Utc::now().timestamp_millis();
     let new_etag = service
         .write_markdown(cloud_path.as_str(), &content, etag_arg)
         .await
@@ -694,11 +779,17 @@ pub async fn save_markdown_file(
 
     if let Some(ref cache) = state.cache {
         let cache = cache.clone();
-        let account_scope = state.active_account_scope();
         let p = cloud_path.clone();
-        let _ =
-            tokio::task::spawn_blocking(move || cache.delete_markdown_draft(&account_scope, &p))
-                .await;
+        let saved_snapshot = content.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            cache.delete_markdown_draft_if_not_newer(
+                &account_scope,
+                &p,
+                &saved_snapshot,
+                save_started_at_ms,
+            )
+        })
+        .await;
     }
 
     state.events.publish(AppEvent::FileUpdated {
@@ -720,7 +811,8 @@ pub async fn save_markdown_copy(
     original_path: String,
     content: String,
 ) -> Result<SaveMarkdownResponse, UserFacingError> {
-    let service = require_files_service(&state)?;
+    let (service, account_scope) = require_authenticated_files_service(&state)?;
+    let save_started_at_ms = Utc::now().timestamp_millis();
     let (copy_path, etag) = service
         .save_markdown_as_copy(&original_path, &content)
         .await
@@ -730,10 +822,16 @@ pub async fn save_markdown_copy(
         && let Ok(orig) = CloudPath::parse(&original_path)
     {
         let cache = cache.clone();
-        let account_scope = state.active_account_scope();
-        let _ =
-            tokio::task::spawn_blocking(move || cache.delete_markdown_draft(&account_scope, &orig))
-                .await;
+        let saved_snapshot = content.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            cache.delete_markdown_draft_if_not_newer(
+                &account_scope,
+                &orig,
+                &saved_snapshot,
+                save_started_at_ms,
+            )
+        })
+        .await;
     }
 
     state.events.publish(AppEvent::FileCreated {
@@ -755,12 +853,14 @@ pub async fn save_markdown_draft(
     content: String,
     base_etag: Option<Etag>,
 ) -> Result<(), UserFacingError> {
+    let account_scope = state
+        .require_active_account_scope()
+        .map_err(UserFacingError::from)?;
     let cloud_path = CloudPath::parse(&path).map_err(UserFacingError::from)?;
     let Some(ref cache) = state.cache else {
         return Ok(());
     };
     let cache = cache.clone();
-    let account_scope = state.active_account_scope();
     tokio::task::spawn_blocking(move || {
         cache.save_markdown_draft(&account_scope, &cloud_path, &content, base_etag.as_ref())
     })
@@ -775,12 +875,14 @@ pub async fn discard_markdown_draft(
     state: State<'_, AppState>,
     path: String,
 ) -> Result<(), UserFacingError> {
+    let account_scope = state
+        .require_active_account_scope()
+        .map_err(UserFacingError::from)?;
     let cloud_path = CloudPath::parse(&path).map_err(UserFacingError::from)?;
     let Some(ref cache) = state.cache else {
         return Ok(());
     };
     let cache = cache.clone();
-    let account_scope = state.active_account_scope();
     tokio::task::spawn_blocking(move || cache.delete_markdown_draft(&account_scope, &cloud_path))
         .await
         .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
@@ -3120,6 +3222,98 @@ pub async fn save_slice_job_to_nextcloud(
                 "Slice job '{job_id}' was not found."
             )))
         })
+}
+
+// ---------------------------------------------------------------------------
+// Docs (Markdown) Module commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_docs_notebook_tree(
+    state: State<'_, AppState>,
+    root_path: String,
+) -> Result<Vec<NotebookNode>, UserFacingError> {
+    let service = require_docs_service(&state)?;
+    service
+        .list_notebook_tree(&root_path, 4)
+        .await
+        .map_err(UserFacingError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn set_docs_notebooks(
+    state: State<'_, AppState>,
+    folders: Vec<String>,
+) -> Result<WorkspaceOverview, UserFacingError> {
+    let mut normalized = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in folders {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed = CloudPath::parse(trimmed).map_err(UserFacingError::from)?;
+        let path_str = parsed.as_str().to_owned();
+        if seen.insert(path_str.clone()) {
+            normalized.push(path_str);
+        }
+    }
+
+    {
+        let mut guard = state
+            .config
+            .lock()
+            .map_err(|_| lock_error("Mutex poisoned while saving Docs notebooks"))?;
+        let mut candidate = guard.clone();
+        candidate.docs_notebooks = normalized;
+        state
+            .config_store
+            .save(&candidate)
+            .map_err(UserFacingError::from)?;
+        *guard = candidate;
+    }
+
+    state.events.publish(AppEvent::ConfigUpdated {
+        timestamp: Utc::now(),
+    });
+    Ok(build_overview(&state))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_docs_session(
+    state: State<'_, AppState>,
+) -> Result<DocsSessionState, UserFacingError> {
+    let scope = state
+        .require_active_account_scope()
+        .map_err(UserFacingError::from)?;
+    let Some(store) = state.docs_store.clone() else {
+        return Ok(DocsSessionState::default());
+    };
+    tokio::task::spawn_blocking(move || store.get_session(&scope))
+        .await
+        .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
+        .map_err(UserFacingError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn save_docs_session(
+    state: State<'_, AppState>,
+    session: DocsSessionState,
+) -> Result<(), UserFacingError> {
+    let scope = state
+        .require_active_account_scope()
+        .map_err(UserFacingError::from)?;
+    let Some(store) = state.docs_store.clone() else {
+        return Ok(());
+    };
+    tokio::task::spawn_blocking(move || store.save_session(&scope, &session))
+        .await
+        .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
+        .map_err(UserFacingError::from)
 }
 
 #[cfg(test)]

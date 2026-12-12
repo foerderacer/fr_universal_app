@@ -46,6 +46,15 @@ pub struct AppConfig {
     /// Nextcloud folder scoped for the Finance module (default `"/Finance"`).
     #[serde(default = "default_finance_folder")]
     pub finance_folder: String,
+    /// Pinned Nextcloud notebook root folders shown in the Docs sidebar (default `["/Docs"]`).
+    #[serde(default = "default_docs_notebooks")]
+    pub docs_notebooks: Vec<String>,
+    /// Optional Nextcloud folder containing `.md` templates for "New from Template" in Docs.
+    #[serde(default)]
+    pub docs_templates_folder: Option<String>,
+    /// Default Docs workspace view mode (`"split"`, `"editor"`, `"preview"`, or `"rich"`).
+    #[serde(default = "default_docs_view_mode")]
+    pub docs_default_view_mode: String,
     /// Optional app version string that the user chose to skip in update prompts.
     #[serde(default)]
     pub skipped_update_version: Option<String>,
@@ -76,6 +85,14 @@ fn default_finance_folder() -> String {
     "/Finance".to_owned()
 }
 
+fn default_docs_notebooks() -> Vec<String> {
+    vec!["/Docs".to_owned()]
+}
+
+fn default_docs_view_mode() -> String {
+    "split".to_owned()
+}
+
 fn default_theme() -> String {
     "dark".to_owned()
 }
@@ -91,6 +108,9 @@ impl Default for AppConfig {
             mcp_server_port: default_mcp_server_port(),
             mcp_require_write_approval: default_mcp_require_write_approval(),
             finance_folder: default_finance_folder(),
+            docs_notebooks: default_docs_notebooks(),
+            docs_templates_folder: None,
+            docs_default_view_mode: default_docs_view_mode(),
             skipped_update_version: None,
             last_update_check_at: None,
             prusaslicer_path: None,
@@ -192,6 +212,9 @@ mod tests {
             mcp_server_port: 38420,
             mcp_require_write_approval: true,
             finance_folder: "/Finance".into(),
+            docs_notebooks: vec!["/Docs".into(), "/Engineering".into()],
+            docs_templates_folder: Some("/Templates".into()),
+            docs_default_view_mode: "split".into(),
             skipped_update_version: Some("0.2.0".into()),
             last_update_check_at: Some("2026-11-26T10:00:00Z".into()),
             prusaslicer_path: None,
@@ -210,5 +233,21 @@ mod tests {
         fs::write(&path, "{ not valid json").expect("write corrupt config");
         let store = ConfigStore::from_path(&path);
         assert!(store.load().is_err());
+    }
+
+    #[test]
+    fn load_applies_docs_defaults_for_legacy_config() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("config.json");
+        fs::write(
+            &path,
+            r#"{"nextcloudUrl":"https://cloud.example.com","theme":"dark"}"#,
+        )
+        .expect("write legacy config");
+        let store = ConfigStore::from_path(&path);
+        let loaded = store.load().expect("load legacy config");
+        assert_eq!(loaded.docs_notebooks, vec!["/Docs".to_owned()]);
+        assert_eq!(loaded.docs_templates_folder, None);
+        assert_eq!(loaded.docs_default_view_mode, "split");
     }
 }

@@ -1326,6 +1326,7 @@ dependencies = [
  "fr-core",
  "fr-mcp",
  "fr-mod-automation",
+ "fr-mod-docs",
  "fr-mod-files",
  "fr-mod-finance",
  "fr-mod-slicer",
@@ -1387,6 +1388,23 @@ dependencies = [
  "fr-preview",
  "fr-workflows",
  "serde_json",
+]
+
+[[package]]
+name = "fr-mod-docs"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "chrono",
+ "directories",
+ "fr-core",
+ "fr-storage",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "specta",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

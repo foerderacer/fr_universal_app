@@ -102,6 +102,10 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::get_slice_job_status,
         commands::read_slice_job_gcode_base64,
         commands::save_slice_job_to_nextcloud,
+        commands::list_docs_notebook_tree,
+        commands::set_docs_notebooks,
+        commands::get_docs_session,
+        commands::save_docs_session,
     ])
 }
 

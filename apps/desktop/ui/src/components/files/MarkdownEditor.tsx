@@ -357,6 +357,10 @@ export function MarkdownEditor({
 
   const handleSave = useCallback(
     async (forceOverwrite = false) => {
+      if (!forceOverwrite && !etag) {
+        setConflictOpen(true);
+        return;
+      }
       setSaving(true);
       setError(null);
       setSavedNotice(null);
@@ -406,14 +410,14 @@ export function MarkdownEditor({
           return;
         }
         e.preventDefault();
-        if (!saving && !loading) {
+        if (!saving && !loading && etag) {
           void handleSave(false);
         }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleSave, saving, loading]);
+  }, [handleSave, saving, loading, etag]);
 
   async function handleSaveCopy() {
     setSaving(true);
@@ -434,10 +438,19 @@ export function MarkdownEditor({
 
   async function handleRestoreDraft() {
     if (!doc?.draft) return;
-    setMarkdown(doc.draft.content);
-    await applyMarkdownToEditor(doc.draft.content);
+    const draft = doc.draft;
+    const unknownBase = !draft.baseEtag;
+    const diverged = Boolean(
+      draft.baseEtag && doc.etag && draft.baseEtag !== doc.etag,
+    );
+    setMarkdown(draft.content);
+    setEtag(draft.baseEtag ?? null);
+    await applyMarkdownToEditor(draft.content);
     setDirty(true);
     setDoc({ ...doc, draft: null });
+    if (unknownBase || diverged) {
+      setConflictOpen(true);
+    }
   }
 
   async function handleDiscardDraft() {
@@ -811,8 +824,8 @@ export function MarkdownEditor({
             size="xs"
             label="Save note"
             shortcut={`${MOD_KEY}S`}
-            tone={dirty ? "accent" : "default"}
-            disabled={saving || !dirty}
+            tone={dirty && Boolean(etag) ? "accent" : "default"}
+            disabled={saving || !dirty || !etag}
             onClick={() => void handleSave(false)}
           >
             <Save className="h-3.5 w-3.5" strokeWidth={1.5} />

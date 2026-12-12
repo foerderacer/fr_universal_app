@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  BookOpen,
   Box,
   ExternalLink,
   File as FileIcon,
@@ -61,6 +62,7 @@ interface FilePreviewPaneProps {
   onRefreshFolder: () => void;
   onDirtyChange?: (dirty: boolean) => void;
   onPreviewError?: (error: UserFacingError) => void;
+  onOpenInDocs?: (path: string) => void;
 }
 
 export function FilePreviewPane({
@@ -71,6 +73,7 @@ export function FilePreviewPane({
   onRefreshFolder,
   onDirtyChange,
   onPreviewError,
+  onOpenInDocs,
 }: FilePreviewPaneProps) {
   const [payload, setPayload] = useState<FilePreviewPayload_Serialize | null>(
     null,
@@ -181,6 +184,16 @@ export function FilePreviewPane({
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
+          {isMarkdown && onOpenInDocs && (
+            <button
+              type="button"
+              onClick={() => onOpenInDocs(item.entry.path)}
+              className="mr-1 inline-flex h-6 items-center gap-1 rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 text-[11px] font-medium text-[var(--accent-text)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <BookOpen className="h-3 w-3" strokeWidth={1.5} />
+              Open in Docs
+            </button>
+          )}
           <IconButton
             label={
               item.previewKind === "solidWorks"

@@ -53,6 +53,9 @@ import { ModuleComingSoonView } from "./views/ModuleComingSoonView";
 import { SettingsView } from "./views/SettingsView";
 import { TalkView } from "./views/TalkView";
 
+const DocsView = lazy(() =>
+  import("./views/DocsView").then((m) => ({ default: m.DocsView })),
+);
 const SlicerView = lazy(() =>
   import("./views/SlicerView").then((m) => ({ default: m.SlicerView })),
 );
@@ -113,6 +116,8 @@ export function App() {
     null,
   );
   const [activeNav, setActiveNav] = useState<ActiveNavItem>("files");
+  const [pendingDocPath, setPendingDocPath] = useState<string | null>(null);
+  const [pendingRevealPath, setPendingRevealPath] = useState<string | null>(null);
   const [paneStateByModule, setPaneStateByModule] = useState<
     Record<string, ModulePaneState>
   >(() => readPaneStateMap());
@@ -236,26 +241,31 @@ export function App() {
         }
         if (e.code === "Digit2" || e.code === "Numpad2" || e.key === "2") {
           e.preventDefault();
-          setActiveNav("finance");
+          setActiveNav("docs");
           return;
         }
         if (e.code === "Digit3" || e.code === "Numpad3" || e.key === "3") {
           e.preventDefault();
-          setActiveNav("slicer");
+          setActiveNav("finance");
           return;
         }
         if (e.code === "Digit4" || e.code === "Numpad4" || e.key === "4") {
+          e.preventDefault();
+          setActiveNav("slicer");
+          return;
+        }
+        if (e.code === "Digit5" || e.code === "Numpad5" || e.key === "5") {
           e.preventDefault();
           setActiveNav("talk");
           setQuickChatOpen(false);
           return;
         }
-        if (e.code === "Digit5" || e.code === "Numpad5" || e.key === "5") {
+        if (e.code === "Digit6" || e.code === "Numpad6" || e.key === "6") {
           e.preventDefault();
           setActiveNav("automation");
           return;
         }
-        if (e.code === "Digit6" || e.code === "Numpad6" || e.key === "6") {
+        if (e.code === "Digit7" || e.code === "Numpad7" || e.key === "7") {
           e.preventDefault();
           setActiveNav("mcp");
           return;
@@ -750,6 +760,12 @@ export function App() {
           onStartLogin={handleStartLogin}
           onCancelLogin={handleCancelLogin}
           onOpenSettings={() => setActiveNav("settings")}
+          onOpenInDocs={(path) => {
+            setPendingDocPath(path);
+            setActiveNav("docs");
+          }}
+          initialRevealPath={pendingRevealPath}
+          onConsumeRevealPath={() => setPendingRevealPath(null)}
           onOverviewUpdated={setOverview}
           sidebarOpen={sidebarOpen}
           onToggleSidebar={() => setSidebarOpen((p) => !p)}
@@ -762,6 +778,36 @@ export function App() {
           quickChatInspector={quickChatDrawerNode}
           banners={globalBanners}
         />
+      ) : activeModule?.id === "docs" ? (
+        <Suspense
+          fallback={
+            <div className="flex flex-1 items-center justify-center gap-2 bg-[var(--bg-surface)] text-xs text-[var(--text-muted)]">
+              <h1 className="sr-only">Docs</h1>
+              <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.5} />
+              Loading Docs…
+            </div>
+          }
+        >
+          <DocsView
+            notebooks={overview.config.docsNotebooks}
+            defaultViewMode={overview.config.docsDefaultViewMode}
+            isNextcloudConnected={isNextcloudConnected}
+            pendingOpenPath={pendingDocPath}
+            onConsumePendingOpenPath={() => setPendingDocPath(null)}
+            onOpenSettings={() => setActiveNav("settings")}
+            onRevealInFiles={(cloudPath) => {
+              setPendingRevealPath(cloudPath);
+              setActiveNav("files");
+            }}
+            onOverviewUpdated={setOverview}
+            sidebarOpen={sidebarOpen}
+            onToggleSidebar={() => setSidebarOpen((p) => !p)}
+            inspectorOpen={inspectorOpen}
+            onToggleInspector={handleToggleInspector}
+            quickChatInspector={quickChatDrawerNode}
+            banners={globalBanners}
+          />
+        </Suspense>
       ) : activeModule?.id === "finance" ? (
         <FinanceView
           financeFolder={overview.config.financeFolder}

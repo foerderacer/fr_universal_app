@@ -491,6 +491,123 @@ impl CacheStore {
         Ok(())
     }
 
+    /// Deletes a saved draft if it was written at or before `saved_at_ms`, or if its
+    /// stored content matches `expected_content`. Any newer edits written after the save
+    /// began with different content are preserved.
+    pub fn delete_markdown_draft_if_not_newer(
+        &self,
+        server_scope: &str,
+        path: &CloudPath,
+        expected_content: &str,
+        saved_at_ms: i64,
+    ) -> Result<bool> {
+        let draft_key = hash_key(&format!("draft:{server_scope}:{}", path.as_str()));
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let deleted = conn
+            .execute(
+                "DELETE FROM markdown_drafts
+                 WHERE draft_key = ?1 AND (content = ?2 OR updated_at_ms <= ?3)",
+                params![draft_key, expected_content, saved_at_ms],
+            )
+            .map_err(sqlite_err)?;
+        Ok(deleted > 0)
+    }
+
+    /// Rekeys any saved Markdown drafts matching `from` (or located under folder `from/`)
+    /// to their new paths under `to` within the same account scope.
+    pub fn rekey_markdown_drafts(
+        &self,
+        server_scope: &str,
+        from: &CloudPath,
+        to: &CloudPath,
+    ) -> Result<usize> {
+        let from_str = from.as_str();
+        let to_str = to.as_str();
+        if from_str == to_str {
+            return Ok(0);
+        }
+        let prefix = if from_str == "/" {
+            "/".to_owned()
+        } else {
+            format!("{from_str}/")
+        };
+
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let rows: Vec<(String, String, String, Option<String>, i64)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT draft_key, cloud_path, content, base_etag, updated_at_ms
+                     FROM markdown_drafts
+                     WHERE server_scope = ?1",
+                )
+                .map_err(sqlite_err)?;
+            let mapped = stmt
+                .query_map(params![server_scope], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .map_err(sqlite_err)?;
+            mapped
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(sqlite_err)?
+        };
+
+        let mut updates = Vec::new();
+        for (old_key, old_path, content, base_etag, updated_at_ms) in rows {
+            let new_path = if old_path == from_str {
+                to_str.to_owned()
+            } else if let Some(rest) = old_path.strip_prefix(&prefix) {
+                if to_str == "/" {
+                    format!("/{rest}")
+                } else {
+                    format!("{to_str}/{rest}")
+                }
+            } else {
+                continue;
+            };
+            let new_key = hash_key(&format!("draft:{server_scope}:{new_path}"));
+            updates.push((
+                old_key,
+                new_key,
+                new_path,
+                content,
+                base_etag,
+                updated_at_ms,
+            ));
+        }
+
+        if updates.is_empty() {
+            return Ok(0);
+        }
+
+        let tx = conn.transaction().map_err(sqlite_err)?;
+        for (old_key, new_key, new_path, content, base_etag, updated_at_ms) in &updates {
+            tx.execute(
+                "DELETE FROM markdown_drafts WHERE draft_key = ?1",
+                params![old_key],
+            )
+            .map_err(sqlite_err)?;
+            tx.execute(
+                "INSERT INTO markdown_drafts (draft_key, server_scope, cloud_path, content, base_etag, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(draft_key) DO UPDATE SET
+                   cloud_path = excluded.cloud_path,
+                   content = excluded.content,
+                   base_etag = excluded.base_etag,
+                   updated_at_ms = excluded.updated_at_ms",
+                params![new_key, server_scope, new_path, content, base_etag, updated_at_ms],
+            )
+            .map_err(sqlite_err)?;
+        }
+        tx.commit().map_err(sqlite_err)?;
+        Ok(updates.len())
+    }
+
     /// Counts unsaved local Markdown drafts (optionally filtered to one account scope).
     pub fn count_markdown_drafts(&self, server_scope: Option<&str>) -> Result<u32> {
         let conn = self
@@ -977,6 +1094,126 @@ mod tests {
         assert_eq!(
             cache.get_blob(&path, &etag2).unwrap(),
             Some(Bytes::from_static(b"updated"))
+        );
+    }
+
+    #[test]
+    fn delete_markdown_draft_if_not_newer_cleans_stale_and_preserves_newer_edits() {
+        let dir = tempdir().expect("tempdir");
+        let cache = CacheStore::open(dir.path(), 64).unwrap();
+        let scope = "https://cloud.example|alice";
+        let path = CloudPath::parse("/Docs/spec.md").unwrap();
+
+        // Older draft written before save began (different text) MUST be cleaned up
+        cache
+            .save_markdown_draft(scope, &path, "v0 older draft", Some(&Etag::new("e1")))
+            .unwrap();
+        let after_old_draft_ms = Utc::now().timestamp_millis() + 10;
+        assert!(
+            cache
+                .delete_markdown_draft_if_not_newer(
+                    scope,
+                    &path,
+                    "v1 uploaded snapshot",
+                    after_old_draft_ms,
+                )
+                .unwrap()
+        );
+        assert!(cache.get_markdown_draft(scope, &path).unwrap().is_none());
+
+        // Newer draft written AFTER save began (different text) MUST be preserved
+        let save_started_ms = Utc::now().timestamp_millis() - 10_000;
+        cache
+            .save_markdown_draft(scope, &path, "v2 newer edits", Some(&Etag::new("e1")))
+            .unwrap();
+        assert!(
+            !cache
+                .delete_markdown_draft_if_not_newer(
+                    scope,
+                    &path,
+                    "v1 uploaded snapshot",
+                    save_started_ms,
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            cache
+                .get_markdown_draft(scope, &path)
+                .unwrap()
+                .unwrap()
+                .content,
+            "v2 newer edits"
+        );
+
+        // Matching content cleans up even if updated_at_ms > save_started_ms
+        assert!(
+            cache
+                .delete_markdown_draft_if_not_newer(
+                    scope,
+                    &path,
+                    "v2 newer edits",
+                    save_started_ms,
+                )
+                .unwrap()
+        );
+        assert!(cache.get_markdown_draft(scope, &path).unwrap().is_none());
+    }
+
+    #[test]
+    fn rekey_markdown_drafts_moves_file_and_folder_descendants_scoped() {
+        let dir = tempdir().expect("tempdir");
+        let cache = CacheStore::open(dir.path(), 64).unwrap();
+        let scope_a = "https://cloud.example|alice";
+        let scope_b = "https://cloud.example|bob";
+
+        let old_file = CloudPath::parse("/Docs/Aero/wing.md").unwrap();
+        let other_file = CloudPath::parse("/Docs/AeroNotes/keep.md").unwrap();
+        cache
+            .save_markdown_draft(scope_a, &old_file, "alice draft", Some(&Etag::new("e1")))
+            .unwrap();
+        cache
+            .save_markdown_draft(scope_a, &other_file, "unrelated", None)
+            .unwrap();
+        cache
+            .save_markdown_draft(scope_b, &old_file, "bob draft", None)
+            .unwrap();
+
+        let moved = cache
+            .rekey_markdown_drafts(
+                scope_a,
+                &CloudPath::parse("/Docs/Aero").unwrap(),
+                &CloudPath::parse("/Docs/Aerodynamics").unwrap(),
+            )
+            .unwrap();
+        assert_eq!(moved, 1);
+
+        assert!(
+            cache
+                .get_markdown_draft(scope_a, &old_file)
+                .unwrap()
+                .is_none()
+        );
+        let renamed = CloudPath::parse("/Docs/Aerodynamics/wing.md").unwrap();
+        assert_eq!(
+            cache
+                .get_markdown_draft(scope_a, &renamed)
+                .unwrap()
+                .unwrap()
+                .content,
+            "alice draft"
+        );
+        // Unrelated sibling prefix and other account scope stay untouched
+        assert!(
+            cache
+                .get_markdown_draft(scope_a, &other_file)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            cache
+                .get_markdown_draft(scope_b, &old_file)
+                .unwrap()
+                .is_some()
         );
     }
 }
