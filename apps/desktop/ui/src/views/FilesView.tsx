@@ -1,6 +1,7 @@
 import {
   ArrowDown,
   ArrowUp,
+  BookOpen,
   Box,
   ChevronRight,
   Cloud,
@@ -81,6 +82,9 @@ interface FilesViewProps {
   onStartLogin: () => Promise<void>;
   onCancelLogin: () => Promise<void>;
   onOpenSettings: () => void;
+  onOpenInDocs?: (path: string) => void;
+  initialRevealPath?: string | null;
+  onConsumeRevealPath?: () => void;
   onOverviewUpdated: (overview: WorkspaceOverview_Serialize) => void;
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
@@ -217,6 +221,9 @@ export function FilesView({
   onStartLogin,
   onCancelLogin,
   onOpenSettings,
+  onOpenInDocs,
+  initialRevealPath,
+  onConsumeRevealPath,
   onOverviewUpdated,
   sidebarOpen,
   onToggleSidebar,
@@ -290,6 +297,15 @@ export function FilesView({
     },
     [guardUnsavedEditor],
   );
+
+  useEffect(() => {
+    if (!initialRevealPath || !isConnected) return;
+    const idx = initialRevealPath.lastIndexOf("/");
+    const parent = idx <= 0 ? "/" : initialRevealPath.slice(0, idx);
+    setCategoryFilter("all");
+    setCurrentPath(parent);
+    onConsumeRevealPath?.();
+  }, [initialRevealPath, isConnected, onConsumeRevealPath]);
 
   const selectFileSafely = useCallback(
     (item: FileItemView_Serialize) => {
@@ -989,6 +1005,7 @@ export function FilesView({
       }
       onRefreshFolder={() => void loadDirectory(currentPath)}
       onDirtyChange={setEditorDirty}
+      onOpenInDocs={onOpenInDocs}
     />
   ) : (
     <InspectorEmptyPane
@@ -1567,6 +1584,16 @@ export function FilesView({
                                   }
                                 >
                                   <Pin className="h-3.5 w-3.5" strokeWidth={1.5} />
+                                </IconButton>
+                              )}
+                              {item.previewKind === "markdown" && onOpenInDocs && (
+                                <IconButton
+                                  size="xs"
+                                  tabIndex={isTabStop ? 0 : -1}
+                                  label="Open in Docs"
+                                  onClick={() => onOpenInDocs(item.entry.path)}
+                                >
+                                  <BookOpen className="h-3.5 w-3.5" strokeWidth={1.5} />
                                 </IconButton>
                               )}
                               <IconButton

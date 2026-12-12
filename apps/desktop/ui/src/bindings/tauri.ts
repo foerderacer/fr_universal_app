@@ -98,6 +98,10 @@ export const commands = {
 	getSliceJobStatus: (jobId: string, options?: InvokeOptions) => __TAURI_INVOKE<SliceJobRecord_Serialize>("get_slice_job_status", { jobId }, options),
 	readSliceJobGcodeBase64: (jobId: string, options?: InvokeOptions) => __TAURI_INVOKE<SliceGcodeDownload>("read_slice_job_gcode_base64", { jobId }, options),
 	saveSliceJobToNextcloud: (jobId: string, folderPath: string, options?: InvokeOptions) => __TAURI_INVOKE<SliceJobRecord_Serialize>("save_slice_job_to_nextcloud", { jobId, folderPath }, options),
+	listDocsNotebookTree: (rootPath: string, options?: InvokeOptions) => __TAURI_INVOKE<NotebookNode_Serialize[]>("list_docs_notebook_tree", { rootPath }, options),
+	setDocsNotebooks: (folders: string[], options?: InvokeOptions) => __TAURI_INVOKE<WorkspaceOverview_Serialize>("set_docs_notebooks", { folders }, options),
+	getDocsSession: (options?: InvokeOptions) => __TAURI_INVOKE<DocsSessionState_Serialize>("get_docs_session", undefined, options),
+	saveDocsSession: (session: DocsSessionState_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<null>("save_docs_session", { session }, options),
 };
 
 /* Types */
@@ -122,6 +126,12 @@ export type AppConfig_Deserialize = {
 	mcpRequireWriteApproval?: boolean,
 	/**  Nextcloud folder scoped for the Finance module (default `"/Finance"`). */
 	financeFolder?: string,
+	/**  Pinned Nextcloud notebook root folders shown in the Docs sidebar (default `["/Docs"]`). */
+	docsNotebooks?: string[],
+	/**  Optional Nextcloud folder containing `.md` templates for "New from Template" in Docs. */
+	docsTemplatesFolder?: string | null,
+	/**  Default Docs workspace view mode (`"split"`, `"editor"`, `"preview"`, or `"rich"`). */
+	docsDefaultViewMode?: string,
 	/**  Optional app version string that the user chose to skip in update prompts. */
 	skippedUpdateVersion?: string | null,
 	/**  RFC 3339 timestamp of the last completed update check. */
@@ -150,6 +160,12 @@ export type AppConfig_Serialize = {
 	mcpRequireWriteApproval: boolean,
 	/**  Nextcloud folder scoped for the Finance module (default `"/Finance"`). */
 	financeFolder: string,
+	/**  Pinned Nextcloud notebook root folders shown in the Docs sidebar (default `["/Docs"]`). */
+	docsNotebooks: string[],
+	/**  Optional Nextcloud folder containing `.md` templates for "New from Template" in Docs. */
+	docsTemplatesFolder: string | null,
+	/**  Default Docs workspace view mode (`"split"`, `"editor"`, `"preview"`, or `"rich"`). */
+	docsDefaultViewMode: string,
 	/**  Optional app version string that the user chose to skip in update prompts. */
 	skippedUpdateVersion: string | null,
 	/**  RFC 3339 timestamp of the last completed update check. */
@@ -235,6 +251,23 @@ export type CreateTalkRoomRequest_Serialize = {
 	roomType: TalkRoomType,
 	roomName: string | null,
 	invite: string | null,
+};
+
+/**  Account-scoped workspace session for the Docs module. */
+export type DocsSessionState = DocsSessionState_Serialize | DocsSessionState_Deserialize;
+
+/**  Account-scoped workspace session for the Docs module. */
+export type DocsSessionState_Deserialize = {
+	openTabs?: CloudPath[],
+	activeTab?: CloudPath | null,
+	recentFiles?: RecentDoc[],
+};
+
+/**  Account-scoped workspace session for the Docs module. */
+export type DocsSessionState_Serialize = {
+	openTabs: CloudPath[],
+	activeTab: CloudPath | null,
+	recentFiles: RecentDoc[],
 };
 
 /**  Opaque entity tag used for optimistic concurrency (`If-Match` / HTTP 412 conflict detection). */
@@ -611,6 +644,32 @@ export type ModuleStatus = "active" | "preview" | "planned";
 /**  Connection state displayed in the desktop shell status bar and Settings view. */
 export type NextcloudConnectionStatus = { state: "notConfigured" } | { state: "signedOut"; serverUrl: string } | { state: "connected"; serverUrl: string; loginName: string };
 
+/**  Tree node representing a folder or Markdown file inside a Nextcloud notebook root. */
+export type NotebookNode = NotebookNode_Serialize | NotebookNode_Deserialize;
+
+/**  Distinguishes folders from Markdown documents in a notebook tree. */
+export type NotebookNodeKind = "directory" | "markdown";
+
+/**  Tree node representing a folder or Markdown file inside a Nextcloud notebook root. */
+export type NotebookNode_Deserialize = {
+	path: CloudPath,
+	name: string,
+	kind: NotebookNodeKind,
+	children: NotebookNode_Deserialize[],
+	modifiedAt?: string | null,
+	size?: number | null,
+};
+
+/**  Tree node representing a folder or Markdown file inside a Nextcloud notebook root. */
+export type NotebookNode_Serialize = {
+	path: CloudPath,
+	name: string,
+	kind: NotebookNodeKind,
+	children: NotebookNode_Serialize[],
+	modifiedAt: string | null,
+	size: number | null,
+};
+
 /**  A mutating MCP tool call awaiting explicit Allow/Deny confirmation from the desktop user. */
 export type PendingWriteApproval = {
 	id: string,
@@ -653,6 +712,13 @@ export type QualityPresetInfo = {
 	label: string,
 	subtitle: string,
 	layerHeightMm: number | null,
+};
+
+/**  Entry tracking a recently opened Markdown document. */
+export type RecentDoc = {
+	path: CloudPath,
+	name: string,
+	lastOpenedAt: string,
 };
 
 /**  Headline structural preset controlling walls, infill, and shell thickness. */

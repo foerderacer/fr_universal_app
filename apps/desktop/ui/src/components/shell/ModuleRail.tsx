@@ -1,5 +1,6 @@
 import {
   Blocks,
+  BookOpen,
   Box,
   Cloud,
   CloudOff,
@@ -33,18 +34,19 @@ interface ModuleRailProps {
   onToggleQuickChat: () => void;
 }
 
-const PRIMARY_ORDER = ["files", "finance", "slicer", "talk"] as const;
+const PRIMARY_ORDER = ["files", "docs", "finance", "slicer", "talk"] as const;
 
 const MODULE_META: Record<
   string,
   { label: string; shortcut?: string; icon: React.ComponentType<{ className?: string; strokeWidth?: number }> }
 > = {
   files: { label: "Files", shortcut: `${NAV_MOD_KEY}1`, icon: Folder },
-  finance: { label: "Finance", shortcut: `${NAV_MOD_KEY}2`, icon: Landmark },
-  slicer: { label: "3D Printing", shortcut: `${NAV_MOD_KEY}3`, icon: Box },
-  talk: { label: "Chat", shortcut: `${NAV_MOD_KEY}4`, icon: MessageSquare },
-  automation: { label: "Automations", shortcut: `${NAV_MOD_KEY}5`, icon: Workflow },
-  mcp: { label: "MCP / AI", shortcut: `${NAV_MOD_KEY}6`, icon: Cpu },
+  docs: { label: "Docs", shortcut: `${NAV_MOD_KEY}2`, icon: BookOpen },
+  finance: { label: "Finance", shortcut: `${NAV_MOD_KEY}3`, icon: Landmark },
+  slicer: { label: "3D Printing", shortcut: `${NAV_MOD_KEY}4`, icon: Box },
+  talk: { label: "Chat", shortcut: `${NAV_MOD_KEY}5`, icon: MessageSquare },
+  automation: { label: "Automations", shortcut: `${NAV_MOD_KEY}6`, icon: Workflow },
+  mcp: { label: "MCP / AI", shortcut: `${NAV_MOD_KEY}7`, icon: Cpu },
 };
 
 function getModuleIcon(mod: ModuleDescriptor) {
@@ -53,6 +55,8 @@ function getModuleIcon(mod: ModuleDescriptor) {
   switch (mod.icon) {
     case "folder":
       return Folder;
+    case "book-open":
+      return BookOpen;
     case "wallet":
       return Landmark;
     case "printer":

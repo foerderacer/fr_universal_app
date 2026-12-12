@@ -18,6 +18,7 @@ chrono.workspace = true
 fr-core.workspace = true
 fr-mcp.workspace = true
 fr-mod-automation.workspace = true
+fr-mod-docs.workspace = true
 fr-mod-files.workspace = true
 fr-mod-finance.workspace = true
 fr-mod-slicer.workspace = true

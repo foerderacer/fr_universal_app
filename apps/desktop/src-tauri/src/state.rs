@@ -7,6 +7,7 @@ use fr_mcp::{
     register_files_tools,
 };
 use fr_mod_automation::{AutomationModule, register_automation_tools};
+use fr_mod_docs::{DocsModule, DocsStore};
 use fr_mod_files::FilesModule;
 use fr_mod_finance::{FinanceLedger, FinanceModule, register_finance_tools};
 use fr_mod_slicer::{SlicerModule, register_slicer_tools};
@@ -42,6 +43,7 @@ pub struct AppState {
     pub mcp_server: tokio::sync::Mutex<Option<LocalMcpServer>>,
     pub mcp_client: Arc<McpClientManager>,
     pub workflow_runner: Arc<WorkflowRunner>,
+    pub docs_store: Arc<DocsStore>,
     pub finance_ledger: Arc<FinanceLedger>,
     pub talk_cache: Arc<TalkCacheStore>,
     pub talk_capabilities: Mutex<Option<TalkCapabilities>>,
@@ -97,6 +99,7 @@ impl AppState {
 
         let mut modules = ModuleRegistry::new();
         modules.register(FilesModule);
+        modules.register(DocsModule);
         modules.register(TalkModule);
         modules.register(SlicerModule);
         modules.register(FinanceModule);
@@ -168,6 +171,26 @@ impl AppState {
             events.clone(),
         ));
         register_automation_tools(&mcp_registry, workflow_runner.clone(), storage.clone());
+
+        let docs_db = DocsStore::default_db_path()
+            .unwrap_or_else(|_| std::env::temp_dir().join("fr-universal-app-docs.sqlite"));
+        let docs_store = Arc::new(match DocsStore::open(&docs_db) {
+            Ok(store) => store,
+            Err(err) => {
+                tracing::warn!("Falling back to temp Docs store: {err}");
+                if startup_error.is_none() {
+                    startup_error = Some(UserFacingError {
+                        code: "docs_db_load_error".into(),
+                        title: "Docs workspace database couldn't be opened".into(),
+                        message: "We started with a temporary Docs store without overwriting your existing database file.".into(),
+                        recovery_hint: Some("Check permissions or disk space in your app data folder, then restart FR Universal App.".into()),
+                        technical_details: Some(format!("{err} (path: {})", docs_db.display())),
+                    });
+                }
+                DocsStore::open(std::env::temp_dir().join("fr-universal-app-docs-fallback.sqlite"))
+                    .expect("fallback Docs store")
+            }
+        });
 
         let finance_db = FinanceLedger::default_db_path()
             .unwrap_or_else(|_| std::env::temp_dir().join("fr-universal-app-finance.sqlite"));
@@ -266,6 +289,7 @@ impl AppState {
             mcp_server: tokio::sync::Mutex::new(None),
             mcp_client,
             workflow_runner,
+            docs_store,
             finance_ledger,
             talk_cache,
             talk_capabilities: Mutex::new(None),

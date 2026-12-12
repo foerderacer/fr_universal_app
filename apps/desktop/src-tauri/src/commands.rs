@@ -12,6 +12,7 @@ use fr_mcp::{
     ExternalMcpServer, ExternalMcpServerView, ExternalMcpTool, McpAuditEntry, McpServerConfig,
     McpServerStatus, McpToolCallOutput, PendingWriteApproval, build_client_config_snippet,
 };
+use fr_mod_docs::{DocsService, DocsSessionState, NotebookNode};
 use fr_mod_files::{FileItemView, FilePreviewPayload, FilesService, MarkdownDocument};
 use fr_mod_finance::{FinanceCurrencySummary, FinanceEntry, UpsertFinanceEntryRequest};
 use fr_nextcloud::{
@@ -107,6 +108,15 @@ fn require_files_service(state: &AppState) -> Result<FilesService, UserFacingErr
         ))
     })?;
     Ok(FilesService::new(storage))
+}
+
+fn require_docs_service(state: &AppState) -> Result<DocsService, UserFacingError> {
+    let storage = state.current_storage().ok_or_else(|| {
+        UserFacingError::from(FrError::AuthRequired(
+            "Sign in to Nextcloud before opening Docs notebooks".into(),
+        ))
+    })?;
+    Ok(DocsService::new(storage))
 }
 
 fn build_overview(state: &AppState) -> WorkspaceOverview {
@@ -3120,6 +3130,90 @@ pub async fn save_slice_job_to_nextcloud(
                 "Slice job '{job_id}' was not found."
             )))
         })
+}
+
+// ---------------------------------------------------------------------------
+// Docs (Markdown) Module commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_docs_notebook_tree(
+    state: State<'_, AppState>,
+    root_path: String,
+) -> Result<Vec<NotebookNode>, UserFacingError> {
+    let service = require_docs_service(&state)?;
+    service
+        .list_notebook_tree(&root_path, 4)
+        .await
+        .map_err(UserFacingError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn set_docs_notebooks(
+    state: State<'_, AppState>,
+    folders: Vec<String>,
+) -> Result<WorkspaceOverview, UserFacingError> {
+    let mut normalized = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in folders {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed = CloudPath::parse(trimmed).map_err(UserFacingError::from)?;
+        let path_str = parsed.as_str().to_owned();
+        if seen.insert(path_str.clone()) {
+            normalized.push(path_str);
+        }
+    }
+
+    {
+        let mut guard = state
+            .config
+            .lock()
+            .map_err(|_| lock_error("Mutex poisoned while saving Docs notebooks"))?;
+        let mut candidate = guard.clone();
+        candidate.docs_notebooks = normalized;
+        state
+            .config_store
+            .save(&candidate)
+            .map_err(UserFacingError::from)?;
+        *guard = candidate;
+    }
+
+    state.events.publish(AppEvent::ConfigUpdated {
+        timestamp: Utc::now(),
+    });
+    Ok(build_overview(&state))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_docs_session(
+    state: State<'_, AppState>,
+) -> Result<DocsSessionState, UserFacingError> {
+    let store = state.docs_store.clone();
+    let scope = state.active_account_scope();
+    tokio::task::spawn_blocking(move || store.get_session(&scope))
+        .await
+        .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
+        .map_err(UserFacingError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn save_docs_session(
+    state: State<'_, AppState>,
+    session: DocsSessionState,
+) -> Result<(), UserFacingError> {
+    let store = state.docs_store.clone();
+    let scope = state.active_account_scope();
+    tokio::task::spawn_blocking(move || store.save_session(&scope, &session))
+        .await
+        .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
+        .map_err(UserFacingError::from)
 }
 
 #[cfg(test)]
