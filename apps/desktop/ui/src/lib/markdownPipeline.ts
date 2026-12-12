@@ -206,7 +206,11 @@ export function validateMermaidSource(source: string): string | null {
 }
 
 function hasUnsafeCssUrl(value: string): boolean {
-  const matches = value.matchAll(/url\s*\([^)]*\)/gi);
+  // Match both complete `url(...)` and unterminated `url(...` at end-of-input
+  const matches = Array.from(value.matchAll(/url\s*\([^)]*\)?/gi));
+  if (matches.length === 0) {
+    return /url\s*\(/i.test(value);
+  }
   for (const m of matches) {
     if (!SAFE_CSS_LOCAL_URL_RE.test(m[0])) {
       return true;
@@ -377,7 +381,9 @@ function sanitizeScopedSvgStylesheet(css: string, svgId: string): string {
     const scopedSelectors = rawSelectors
       .split(",")
       .map((s) => s.trim())
-      .filter((s) => isSelectorStrictlyScopedToRoot(s, svgId));
+      .filter((s) => isSelectorStrictlyScopedToRoot(s, svgId))
+      // Anchor every selector to `svg#<id>` so it can never match non-SVG HTML elements (e.g. headings)
+      .map((s) => `svg${s}`);
     if (scopedSelectors.length === 0) continue;
     const cleanBody = sanitizeSvgCssDeclarations(rawBody);
     if (!cleanBody) continue;
@@ -504,7 +510,9 @@ export function slugifyHeading(text: string): string {
 }
 
 function allocateUniqueSlug(rawText: string, usedIds: Set<string>): string {
-  const base = slugifyHeading(rawText);
+  const rawBase = slugifyHeading(rawText);
+  // Reserve internal `fr-` prefix so headings can never collide with Mermaid/code/task IDs
+  const base = rawBase.startsWith("fr-") ? `heading-${rawBase}` : rawBase;
   let candidate = base;
   let suffix = 1;
   while (usedIds.has(candidate)) {

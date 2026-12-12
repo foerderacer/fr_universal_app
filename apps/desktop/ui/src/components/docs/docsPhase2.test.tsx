@@ -17,6 +17,17 @@ let host: HTMLDivElement;
 let root: Root;
 
 beforeEach(() => {
+  if (typeof Range !== "undefined" && !Range.prototype.getClientRects) {
+    Range.prototype.getClientRects = () =>
+      ({
+        length: 0,
+        item: () => null,
+        [Symbol.iterator]: function* () {},
+      }) as unknown as DOMRectList;
+  }
+  if (typeof Range !== "undefined" && !Range.prototype.getBoundingClientRect) {
+    Range.prototype.getBoundingClientRect = () => new DOMRect(0, 0, 0, 0);
+  }
   host = document.createElement("div");
   document.body.appendChild(host);
   root = createRoot(host);
@@ -172,6 +183,21 @@ describe("Phase 2 Docs component guards", () => {
     });
     const indentedContent = host.querySelector<HTMLElement>(".cm-content")!;
     const indentedView = EditorView.findFromDOM(indentedContent)!;
+    // Tab at column 0 of the first line of an indented code block must NOT renumber to 1.1.
+    await act(async () => {
+      const line3 = indentedView.state.doc.line(3);
+      indentedView.dispatch({ selection: { anchor: line3.from } });
+      indentedContent.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Tab",
+          code: "Tab",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(indentedDoc).not.toContain("1.1.");
+
     await act(async () => {
       const line3 = indentedView.state.doc.line(3);
       indentedView.dispatch({ selection: { anchor: line3.to } });

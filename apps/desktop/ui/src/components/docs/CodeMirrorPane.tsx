@@ -185,10 +185,13 @@ const CODE_BLOCK_NODE_NAMES = new Set([
   "CodeMark",
 ]);
 
-function isInsideCodeBlock(state: EditorState, pos: number): boolean {
-  const tree = ensureSyntaxTree(state, pos, 50) ?? syntaxTree(state);
+function hasCodeBlockAncestor(
+  tree: ReturnType<typeof syntaxTree>,
+  pos: number,
+  side: -1 | 1,
+): boolean {
   let node: { type: { name: string }; parent: unknown } | null =
-    tree.resolveInner(pos, -1);
+    tree.resolveInner(pos, side);
   while (node) {
     if (CODE_BLOCK_NODE_NAMES.has(node.type.name)) {
       return true;
@@ -196,6 +199,16 @@ function isInsideCodeBlock(state: EditorState, pos: number): boolean {
     node = node.parent as typeof node;
   }
   return false;
+}
+
+function isInsideCodeBlock(state: EditorState, pos: number): boolean {
+  const line = state.doc.lineAt(pos);
+  const tree = ensureSyntaxTree(state, line.to, 50) ?? syntaxTree(state);
+  return (
+    hasCodeBlockAncestor(tree, pos, -1) ||
+    hasCodeBlockAncestor(tree, pos, 1) ||
+    hasCodeBlockAncestor(tree, line.to, -1)
+  );
 }
 
 const appHighlightStyle = HighlightStyle.define([

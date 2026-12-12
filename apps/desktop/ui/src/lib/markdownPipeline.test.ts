@@ -105,6 +105,7 @@ describe("markdownPipeline sanitization & rendering", () => {
       "  #fr-mmd-7\\2b div { opacity: 0; }",
       "  #fr-mmd-7:has(~ div) { opacity: 0; }",
       '  #fr-mmd-7 .node rect { fill: #5562cc; background: image-set("http://127.0.0.1/img"); cursor: url("http://127.0.0.1/cur"), auto; border-image: url("http://127.0.0.1/b"); position: fixed; }',
+      "  #fr-mmd-7 .unterminated { fill: url(/leak-relative; stroke: url(#unfinished; }",
       "  #fr-mmd-7 .edge { marker-end: url(#fr-mmd-7_arrow); cursor: pointer; }",
       "</style>",
       '<image href="http://127.0.0.1:9999/secret.png" width="10" height="10"/>',
@@ -125,11 +126,13 @@ describe("markdownPipeline sanitization & rendering", () => {
     expect(safeSvg).not.toContain(":has(");
     expect(safeSvg).not.toContain("image-set");
     expect(safeSvg).not.toContain("border-image");
+    expect(safeSvg).not.toContain("leak-relative");
+    expect(safeSvg).not.toContain("unfinished");
     expect(safeSvg).not.toContain("position:fixed");
     expect(safeSvg).not.toContain("background-image");
-    // Root safe style, scoped node styles, keyword cursor, local marker fragment, and safe external link survive
+    // Root safe style, svg-anchored scoped node styles, keyword cursor, local marker fragment, and safe external link survive
     expect(safeSvg).toContain("max-width:100%");
-    expect(safeSvg).toContain("#fr-mmd-7 .node rect");
+    expect(safeSvg).toContain("svg#fr-mmd-7 .node rect");
     expect(safeSvg).toContain("cursor:pointer");
     expect(safeSvg).toContain("url(#fr-mmd-7_arrow)");
     expect(safeSvg).toContain('href="https://example.com/docs"');
@@ -344,6 +347,7 @@ describe("extractHeadings & computeDocStats", () => {
       "## A",
       "## A-1",
       "## fn1",
+      "## fr-mmd-1",
       "",
       "See note[^1].",
       "",
@@ -361,6 +365,7 @@ describe("extractHeadings & computeDocStats", () => {
       { level: 2, text: "A", slug: "a-1" },
       { level: 2, text: "A-1", slug: "a-1-1" },
       { level: 2, text: "fn1", slug: "fn1-1" },
+      { level: 2, text: "fr-mmd-1", slug: "heading-fr-mmd-1" },
     ]);
 
     const doc = new DOMParser().parseFromString(rendered.html, "text/html");
@@ -374,9 +379,11 @@ describe("extractHeadings & computeDocStats", () => {
     // #fn1 must resolve to the footnote <li>, NOT the heading
     expect(doc.getElementById("fn1")?.tagName.toLowerCase()).toBe("li");
     expect(doc.getElementById("fn1-1")?.tagName.toLowerCase()).toBe("h2");
+    expect(doc.getElementById("fr-mmd-1")).toBeNull();
+    expect(doc.getElementById("heading-fr-mmd-1")?.tagName.toLowerCase()).toBe("h2");
 
     const stats = computeDocStats(md);
-    expect(stats.lines).toBe(23);
+    expect(stats.lines).toBe(24);
     expect(stats.words).toBeGreaterThan(10);
     expect(stats.readingMinutes).toBe(1);
   });
