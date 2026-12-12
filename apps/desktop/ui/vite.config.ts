@@ -1,9 +1,38 @@
-import { defineConfig } from "vite";
-import react from "@vitejs/plugin-react";
+import { copyFileSync, createReadStream, mkdirSync } from "node:fs";
+import { createRequire } from "node:module";
+import { resolve } from "node:path";
 import tailwindcss from "@tailwindcss/vite";
+import react from "@vitejs/plugin-react";
+import { defineConfig, type Plugin } from "vite";
+
+const require = createRequire(import.meta.url);
+
+function mermaidVendorPlugin(): Plugin {
+  const mermaidBundlePath = require.resolve("mermaid/dist/mermaid.min.js");
+  let outDir = resolve(__dirname, "dist");
+
+  return {
+    name: "fr-mermaid-vendor-sandbox-bundle",
+    configResolved(config) {
+      outDir = resolve(config.root, config.build.outDir);
+    },
+    configureServer(server) {
+      server.middlewares.use("/vendor/mermaid.min.js", (_req, res) => {
+        res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+        res.setHeader("Cache-Control", "public, max-age=3600");
+        createReadStream(mermaidBundlePath).pipe(res);
+      });
+    },
+    closeBundle() {
+      const targetDir = resolve(outDir, "vendor");
+      mkdirSync(targetDir, { recursive: true });
+      copyFileSync(mermaidBundlePath, resolve(targetDir, "mermaid.min.js"));
+    },
+  };
+}
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), mermaidVendorPlugin()],
   clearScreen: false,
   server: {
     port: 1420,
@@ -27,8 +56,14 @@ export default defineConfig({
           if (id.includes("@tiptap") || id.includes("prosemirror")) {
             return "vendor-tiptap";
           }
+          if (id.includes("@codemirror") || id.includes("@lezer")) {
+            return "vendor-codemirror";
+          }
+          if (id.includes("katex")) return "vendor-katex";
+          if (id.includes("highlight.js")) return "vendor-hljs";
           if (
             id.includes("marked") ||
+            id.includes("markdown-it") ||
             id.includes("turndown") ||
             id.includes("dompurify") ||
             id.includes("dxf-parser")
