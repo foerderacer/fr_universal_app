@@ -120,6 +120,12 @@ export function App() {
   const [overview, setOverview] = useState<WorkspaceOverview_Serialize | null>(
     null,
   );
+  const handleOverviewUpdated = useCallback(
+    (next: WorkspaceOverview_Serialize) => {
+      commitWorkspaceOverview(next, setOverview);
+    },
+    [],
+  );
   const [activeNav, setActiveNav] = useState<ActiveNavItem>("files");
   const [pendingDocPath, setPendingDocPath] = useState<string | null>(null);
   const [pendingRevealPath, setPendingRevealPath] = useState<string | null>(null);
@@ -429,9 +435,12 @@ export function App() {
           void refreshAccountInfo()
             .then((info) => {
               if (!cancelled && info) {
-                setOverview((prev) =>
-                  prev ? { ...prev, accountInfo: info } : prev,
-                );
+                setOverview((prev) => {
+                  if (!prev) return prev;
+                  const merged = { ...prev, accountInfo: info };
+                  commitWorkspaceOverview(merged, () => {});
+                  return merged;
+                });
               }
             })
             .catch(() => {});
@@ -743,7 +752,7 @@ export function App() {
           onSave={handleSaveSettings}
           onResetUrl={handleResetUrl}
           onSignOut={handleSignOut}
-          onOverviewUpdated={setOverview}
+          onOverviewUpdated={handleOverviewUpdated}
           onOpenUpdateDialog={(upd) => {
             setAvailableUpdate(upd);
             setUpdateDialogOpen(true);
@@ -774,7 +783,7 @@ export function App() {
           }}
           initialRevealPath={pendingRevealPath}
           onConsumeRevealPath={() => setPendingRevealPath(null)}
-          onOverviewUpdated={setOverview}
+          onOverviewUpdated={handleOverviewUpdated}
           sidebarOpen={sidebarOpen}
           onToggleSidebar={() => setSidebarOpen((p) => !p)}
           inspectorOpen={inspectorOpen}
@@ -808,7 +817,7 @@ export function App() {
               setPendingRevealPath(cloudPath);
               setActiveNav("files");
             }}
-            onOverviewUpdated={setOverview}
+            onOverviewUpdated={handleOverviewUpdated}
             sidebarOpen={sidebarOpen}
             onToggleSidebar={() => setSidebarOpen((p) => !p)}
             inspectorOpen={inspectorOpen}
@@ -821,7 +830,7 @@ export function App() {
         <FinanceView
           financeFolder={overview.config.financeFolder}
           isNextcloudConnected={isNextcloudConnected}
-          onOverviewUpdated={setOverview}
+          onOverviewUpdated={handleOverviewUpdated}
           sidebarOpen={sidebarOpen}
           onToggleSidebar={() => setSidebarOpen((p) => !p)}
           inspectorOpen={inspectorOpen}

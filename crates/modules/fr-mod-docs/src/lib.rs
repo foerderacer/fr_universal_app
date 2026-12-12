@@ -1326,10 +1326,9 @@ impl DocsService {
         let standalone = build_standalone_html(&effective_title, rendered_body_html, theme, toc)?;
         let bytes = Bytes::from(standalone.into_bytes());
 
-        if parent.as_str() != "/" {
-            self.ensure_dir_recursive(&parent).await?;
-        }
-
+        // Never call `ensure_dir_recursive(&parent)` here: since `src` must already exist,
+        // `parent` already exists unless the folder was renamed/moved concurrently, in which
+        // case writing must fail rather than recreating the old folder.
         if overwrite {
             self.storage.write(&dest, bytes, None).await?;
         } else {
@@ -1343,6 +1342,16 @@ impl DocsService {
                     )),
                     other => other,
                 })?;
+
+            // Re-verify source still exists after non-overwriting creation so a concurrent
+            // same-folder rename/delete does not leave behind a freshly created orphan `.html`.
+            if matches!(self.storage.stat(&src).await, Err(FrError::NotFound(_))) {
+                let _ = self.storage.delete(&dest).await;
+                return Err(FrError::NotFound(format!(
+                    "Source document '{}' was renamed or deleted during export.",
+                    src.as_str()
+                )));
+            }
         }
 
         Ok(dest)
@@ -1981,12 +1990,37 @@ body {{
 .fr-md-preview .fr-mermaid-block svg .relation,
 .fr-md-preview .fr-mermaid-block svg .divider,
 .fr-md-preview .fr-mermaid-block svg .messageLine0,
-.fr-md-preview .fr-mermaid-block svg .messageLine1,
 .fr-md-preview .fr-mermaid-block svg .loopLine,
 .fr-md-preview .fr-mermaid-block svg .actor-line,
 .fr-md-preview .fr-mermaid-block svg .classGroup line {{ stroke: var(--text-secondary); fill: none; stroke-width: 1.5px; }}
-.fr-md-preview .fr-mermaid-block svg marker path,
+.fr-md-preview .fr-mermaid-block svg .messageLine1 {{ stroke: var(--text-secondary); fill: none; stroke-width: 1.5px; stroke-dasharray: 2, 2; }}
+.fr-md-preview .fr-mermaid-block svg .dashed-line,
+.fr-md-preview .fr-mermaid-block svg .edge-pattern-dashed {{ stroke-dasharray: 5, 5; }}
+.fr-md-preview .fr-mermaid-block svg .dotted-line,
+.fr-md-preview .fr-mermaid-block svg .edge-pattern-dotted {{ stroke-dasharray: 2, 2; }}
+.fr-md-preview .fr-mermaid-block svg [id$="-arrowhead"] path,
+.fr-md-preview .fr-mermaid-block svg [id$="-pointEnd"] path,
+.fr-md-preview .fr-mermaid-block svg [id$="-pointStart"] path,
+.fr-md-preview .fr-mermaid-block svg [id$="-compositionStart"] path,
+.fr-md-preview .fr-mermaid-block svg [id$="-compositionEnd"] path,
+.fr-md-preview .fr-mermaid-block svg .composition,
+.fr-md-preview .fr-mermaid-block svg [id$="-dependencyStart"] path,
+.fr-md-preview .fr-mermaid-block svg [id$="-dependencyEnd"] path,
+.fr-md-preview .fr-mermaid-block svg .dependency,
 .fr-md-preview .fr-mermaid-block svg .arrowheadPath {{ fill: var(--text-secondary); stroke: var(--text-secondary); }}
+.fr-md-preview .fr-mermaid-block svg [id$="-aggregationStart"] path,
+.fr-md-preview .fr-mermaid-block svg [id$="-aggregationEnd"] path,
+.fr-md-preview .fr-mermaid-block svg .aggregation,
+.fr-md-preview .fr-mermaid-block svg [id$="-extensionStart"] path,
+.fr-md-preview .fr-mermaid-block svg [id$="-extensionEnd"] path,
+.fr-md-preview .fr-mermaid-block svg .extension,
+.fr-md-preview .fr-mermaid-block svg [id$="-lollipopStart"] circle,
+.fr-md-preview .fr-mermaid-block svg [id$="-lollipopEnd"] circle,
+.fr-md-preview .fr-mermaid-block svg .lollipop,
+.fr-md-preview .fr-mermaid-block svg [id$="-crossEnd"] path,
+.fr-md-preview .fr-mermaid-block svg [id$="-crossStart"] path,
+.fr-md-preview .fr-mermaid-block svg [id$="-circleEnd"] circle,
+.fr-md-preview .fr-mermaid-block svg [id$="-circleStart"] circle {{ fill: transparent; stroke: var(--text-secondary); stroke-width: 1.5px; }}
 .fr-md-preview .fr-mermaid-block svg text {{ fill: var(--text-primary); }}
 .fr-md-preview .fr-mermaid-block svg .cluster rect {{ fill: var(--bg-app); stroke: var(--border-hairline); }}
 .fr-md-preview .fr-mermaid-block svg .task {{ fill: var(--accent); stroke: var(--accent-text); }}
@@ -3123,10 +3157,14 @@ mod tests {
         assert!(html.contains("fill=\"rgb(236, 236, 255)\""));
         assert!(html.contains("stroke=\"hsl(240, 100%, 76%)\""));
         assert!(html.contains("fill=\"url(#grad-1)\""));
-        // CSS-escaped url() paint exfiltration stripped and class diagram .relation styled
+        // CSS-escaped url() paint exfiltration stripped; Mermaid class & sequence distinctions preserved
         assert!(!html.contains("fill.svg"));
         assert!(!html.contains("stroke.svg"));
         assert!(html.contains(".fr-mermaid-block svg .relation"));
+        assert!(html.contains(".fr-mermaid-block svg .messageLine1 { stroke: var(--text-secondary); fill: none; stroke-width: 1.5px; stroke-dasharray: 2, 2; }"));
+        assert!(html.contains(".fr-mermaid-block svg .aggregation,"));
+        assert!(html.contains("fill: transparent; stroke: var(--text-secondary);"));
+        assert!(!html.contains(".fr-mermaid-block svg marker path,"));
         // Dark theme matches app tokens & print palette overrides dark text tokens
         assert!(html.contains("--accent: #5e6ad2;"));
         assert!(html.contains(":root, html.dark {"));
@@ -3138,10 +3176,11 @@ mod tests {
         let storage: Arc<dyn StorageBackend> = Arc::new(LocalFsBackend::new(dir.path()));
         let service = DocsService::new(storage.clone());
 
-        // Missing/renamed source document must be rejected without writing an orphaned .html
+        // Missing/renamed source document (including in a missing folder) must be rejected without
+        // recreating the old parent directory or writing an orphaned .html
         let missing_err = service
             .export_doc_html_to_cloud(
-                "/Docs/renamed-away.md",
+                "/MovedFolder/renamed-away.md",
                 "Missing",
                 "<h1>Missing</h1>",
                 "light",
@@ -3153,7 +3192,13 @@ mod tests {
         assert!(matches!(missing_err, FrError::NotFound(_)));
         assert!(
             storage
-                .stat(&CloudPath::parse("/Docs/renamed-away.html").unwrap())
+                .stat(&CloudPath::parse("/MovedFolder").unwrap())
+                .await
+                .is_err()
+        );
+        assert!(
+            storage
+                .stat(&CloudPath::parse("/MovedFolder/renamed-away.html").unwrap())
                 .await
                 .is_err()
         );

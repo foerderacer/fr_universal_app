@@ -514,7 +514,9 @@ export function printRenderedDocument(
       };
 
       const onWindowFocus = () => {
-        if (isPrintMediaActive()) return;
+        if (isPrintMediaActive() || (!sawPrintLifecycle && !sawWindowBlur)) {
+          return;
+        }
         scheduleFocusFinish(150);
       };
 
@@ -531,7 +533,11 @@ export function printRenderedDocument(
 
       const onUserReturn = () => {
         if (isPrintMediaActive()) return;
-        finish("completed");
+        finish(
+          sawPrintLifecycle || sawWindowBlur
+            ? "completed"
+            : "no_dialog_detected",
+        );
       };
 
       window.addEventListener("beforeprint", onBeforePrint);

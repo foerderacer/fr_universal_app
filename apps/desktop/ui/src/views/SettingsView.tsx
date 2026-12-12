@@ -227,17 +227,20 @@ export function SettingsView({
       const res = await checkForAppUpdate();
       if (mountedRef.current) setUpdateResult(res);
       if (res.lastCheckedAt) {
-        const base = getLatestWorkspaceOverview() ?? overview;
-        commitWorkspaceOverview(
-          {
-            ...base,
-            config: {
-              ...base.config,
-              lastUpdateCheckAt: res.lastCheckedAt,
+        const lastCheckedAt = res.lastCheckedAt;
+        await enqueueWorkspaceConfigMutation(async () => {
+          const base = getLatestWorkspaceOverview() ?? overview;
+          commitWorkspaceOverview(
+            {
+              ...base,
+              config: {
+                ...base.config,
+                lastUpdateCheckAt: lastCheckedAt,
+              },
             },
-          },
-          onOverviewUpdated,
-        );
+            onOverviewUpdated,
+          );
+        });
       }
     } catch (err) {
       if (mountedRef.current) setUpdateError(toUserFacingError(err));

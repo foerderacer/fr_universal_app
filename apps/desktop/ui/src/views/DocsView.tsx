@@ -2702,7 +2702,7 @@ export function DocsView({
                 if (stale) {
                   setExportNotice({
                     path: savedPath,
-                    message: `Standalone HTML was saved to ${savedPath} before the document was renamed or closed.`,
+                    message: `Standalone HTML was saved to ${savedPath} while the document was being renamed or closed.`,
                   });
                 }
               }}

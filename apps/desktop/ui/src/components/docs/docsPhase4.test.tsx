@@ -174,16 +174,29 @@ describe("Phase 4 Docs export & print helpers", () => {
       .spyOn(commands, "printActiveWindow")
       .mockResolvedValue(null);
 
-    // Case A: Tauri returns Ok(()) without opening a sheet or firing any DOM print event -> no_dialog_detected
-    const noDialogOutcome = await printRenderedDocument(
-      "Native Doc",
+    // Case A: Tauri returns Ok(()) without opening a sheet -> focus/keydown before watchdog must NEVER report "completed"
+    const focusNoopJob = printRenderedDocument(
+      "Noop Focus Doc",
       "<p>Body</p>",
       [],
       false,
-      { fallbackCleanupMs: 40 },
+      { fallbackCleanupMs: 80 },
     );
-    expect(noDialogOutcome).toBe("no_dialog_detected");
-    expect(printCmdSpy).toHaveBeenCalledTimes(1);
+    await Promise.resolve();
+    window.dispatchEvent(new Event("focus"));
+    expect(await focusNoopJob).toBe("no_dialog_detected");
+
+    const keyNoopJob = printRenderedDocument(
+      "Noop Keydown Doc",
+      "<p>Body</p>",
+      [],
+      false,
+      { fallbackCleanupMs: 250 },
+    );
+    await Promise.resolve();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    expect(await keyNoopJob).toBe("no_dialog_detected");
+    expect(printCmdSpy).toHaveBeenCalledTimes(2);
     expect(document.getElementById("fr-docs-print-root")).toBeNull();
     expect(document.body.classList.contains("fr-printing-doc")).toBe(false);
     expect(document.title).toBe("Workspace Title");
@@ -621,5 +634,91 @@ describe("Phase 4 Docs export & print helpers", () => {
       "/Work",
       "/Personal",
     ]);
+
+    // Case 2: Settings update check resolving after Files pinned a folder via App's commitWorkspaceOverview
+    // must preserve the pinned folder instead of rolling it back.
+    let resolveUpdate!: (res: {
+      configured: boolean;
+      available: boolean;
+      skipped: boolean;
+      currentVersion: string;
+      latestVersion: string | null;
+      notes: string | null;
+      releaseUrl: string;
+      lastCheckedAt: string | null;
+      message: string;
+    }) => void;
+    vi.spyOn(commands, "checkForAppUpdate").mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveUpdate = resolve;
+        }),
+    );
+
+    const baseOv = makeOverview(["/Docs"]);
+    let currentAppOverview = baseOv;
+    const appCommit = (next: WorkspaceOverview_Serialize) => {
+      commitWorkspaceOverview(next, (ov) => {
+        currentAppOverview = ov;
+      });
+    };
+    appCommit(baseOv);
+
+    const settingsRoot = createRoot(host);
+    await act(async () => {
+      settingsRoot.render(
+        <SettingsView
+          overview={baseOv}
+          onSave={async () => {}}
+          onResetUrl={async () => "https://cloud.example.com"}
+          onSignOut={async () => {}}
+          onOverviewUpdated={appCommit}
+          onOpenUpdateDialog={() => {}}
+          error={null}
+          onClearError={() => {}}
+          sidebarOpen={true}
+          onToggleSidebar={() => {}}
+          quickChatInspector={null}
+          onToggleInspector={() => {}}
+        />,
+      );
+    });
+
+    const checkBtn = Array.from(document.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Check Updates"),
+    ) as HTMLButtonElement;
+    expect(checkBtn).toBeDefined();
+    await act(async () => {
+      checkBtn.click();
+    });
+
+    // Switch to Files (Settings unmounts) and pin /Team via App's shared commit handler
+    await act(async () => {
+      settingsRoot.unmount();
+    });
+    appCommit({
+      ...baseOv,
+      config: { ...baseOv.config, pinnedFolders: ["/Team"] },
+    });
+
+    // Now the in-flight Settings update check resolves
+    await act(async () => {
+      resolveUpdate({
+        configured: true,
+        available: false,
+        skipped: false,
+        currentVersion: "0.1.0",
+        latestVersion: "0.1.0",
+        notes: null,
+        releaseUrl: "https://github.com/foerderacer/fr_universal_app/releases",
+        lastCheckedAt: "2026-12-13T00:00:00Z",
+        message: "Up to date",
+      });
+    });
+
+    expect(currentAppOverview.config.pinnedFolders).toEqual(["/Team"]);
+    expect(currentAppOverview.config.lastUpdateCheckAt).toBe(
+      "2026-12-13T00:00:00Z",
+    );
   });
 });
