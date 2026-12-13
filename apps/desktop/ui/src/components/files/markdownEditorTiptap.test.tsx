@@ -1,0 +1,99 @@
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const mocks = vi.hoisted(() => ({
+  readMarkdownFile: vi.fn(),
+  saveMarkdownFile: vi.fn(),
+  saveMarkdownCopy: vi.fn(),
+  saveMarkdownDraft: vi.fn(),
+  discardMarkdownDraft: vi.fn(),
+  getMediaProxyUrl: vi.fn(),
+  uploadFileBytes: vi.fn(),
+}));
+
+vi.mock("../../lib/filesClient", () => ({
+  readMarkdownFile: mocks.readMarkdownFile,
+  saveMarkdownFile: mocks.saveMarkdownFile,
+  saveMarkdownCopy: mocks.saveMarkdownCopy,
+  saveMarkdownDraft: mocks.saveMarkdownDraft,
+  discardMarkdownDraft: mocks.discardMarkdownDraft,
+  getMediaProxyUrl: mocks.getMediaProxyUrl,
+  uploadFileBytes: mocks.uploadFileBytes,
+  joinCloudPath: (dir: string, name: string) =>
+    `${dir === "/" ? "" : dir.replace(/\/+$/, "")}/${name.replace(/^\/+/, "")}`,
+}));
+
+import { MarkdownEditor } from "./MarkdownEditor";
+
+(
+  globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }
+).IS_REACT_ACT_ENVIRONMENT = true;
+
+let host: HTMLDivElement;
+let root: Root;
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  mocks.saveMarkdownDraft.mockResolvedValue(undefined);
+  mocks.discardMarkdownDraft.mockResolvedValue(undefined);
+  mocks.getMediaProxyUrl.mockResolvedValue(null);
+  host = document.createElement("div");
+  document.body.appendChild(host);
+  root = createRoot(host);
+});
+
+afterEach(async () => {
+  vi.useRealTimers();
+  await act(async () => {
+    root.unmount();
+  });
+  host.remove();
+});
+
+describe("MarkdownEditor with real TipTap instance", () => {
+  it("does not mark untouched document dirty or overwrite recoverable draft when transitioning editable after load", async () => {
+    vi.useFakeTimers();
+    mocks.readMarkdownFile.mockResolvedValue({
+      path: "/Projects/spec.md",
+      name: "spec.md",
+      content: "# Server version\n\nOriginal server content.",
+      etag: "etag-1",
+      draft: {
+        path: "/Projects/spec.md",
+        content: "# Unsaved local draft\n\nDo not overwrite me.",
+        baseEtag: "etag-1",
+        updatedAtMs: 1700000000000,
+      },
+    });
+
+    const dirtyStates: boolean[] = [];
+    await act(async () => {
+      root.render(
+        <MarkdownEditor
+          path="/Projects/spec.md"
+          expectedFileId="9981"
+          onDirtyChange={(d) => dirtyStates.push(d)}
+        />,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Wait well past the 800ms draft autosave debounce.
+    await act(async () => {
+      vi.advanceTimersByTime(1500);
+    });
+
+    // Real TipTap editor MUST be mounted and editable, yet untouched document MUST NOT
+    // emit an update, become dirty, or overwrite the recoverable draft.
+    const proseMirror = host.querySelector<HTMLElement>(".ProseMirror");
+    expect(proseMirror).not.toBeNull();
+    expect(proseMirror!.getAttribute("contenteditable")).toBe("true");
+    expect(dirtyStates.includes(true)).toBe(false);
+    expect(mocks.saveMarkdownDraft).not.toHaveBeenCalled();
+    expect(host.textContent).toContain("Unsaved local draft");
+  });
+});

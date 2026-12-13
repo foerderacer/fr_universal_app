@@ -492,5 +492,48 @@ describe("TalkView expanded preview and navigation draft guards", () => {
       '[role="alert"][aria-label="Confirm leaving unsaved note"]',
     );
     expect(confirmBanner).not.toBeNull();
+
+    // Dismiss banner, refresh to an empty room list, and confirm leaving:
+    // confirming navigation with zero rooms MUST flush the draft AND unmount the old preview.
+    const stayAfterDisabled = Array.from(
+      confirmBanner!.querySelectorAll("button"),
+    ).find((b) => b.textContent?.includes("Stay"));
+    expect(stayAfterDisabled).toBeDefined();
+    await act(async () => {
+      stayAfterDisabled!.click();
+    });
+
+    mocks.listTalkRooms.mockResolvedValueOnce({
+      rooms: [],
+      fromCache: false,
+    });
+    await act(async () => {
+      refreshBtn!.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    confirmBanner = host.querySelector<HTMLElement>(
+      '[role="alert"][aria-label="Confirm leaving unsaved note"]',
+    );
+    expect(confirmBanner).not.toBeNull();
+    const leaveEmptyBtn = Array.from(
+      confirmBanner!.querySelectorAll("button"),
+    ).find((b) => b.textContent?.includes("Leave & keep draft"));
+    expect(leaveEmptyBtn).toBeDefined();
+    await act(async () => {
+      leaveEmptyBtn!.click();
+    });
+
+    expect(mocks.saveMarkdownDraft).toHaveBeenCalledWith(
+      "/Projects/spec.md",
+      "# Unsaved chat doc edit",
+      "etag-1",
+      "9981",
+    );
+    expect(
+      host.querySelector('textarea[aria-label="Raw Markdown source"]'),
+    ).toBeNull();
   });
 });

@@ -519,6 +519,14 @@ export function TalkView({
           setCapabilities(caps);
           setRooms([]);
           setSelectedToken(null);
+          resolveFileReqSeqRef.current += 1;
+          setPreviewItem(null);
+          setPreviewFileRef(null);
+          setResolvingFileRef(null);
+          setPreviewExpanded(false);
+          setPreviewEditorDirty(false);
+          setPreviewDraftPersistFailed(false);
+          setAccessDeniedFile(null);
         });
         return;
       }
@@ -534,7 +542,17 @@ export function TalkView({
         const nextToken = page.rooms[0].token;
         guardUnsavedPreviewEditor(() => setSelectedToken(nextToken));
       } else if (page.rooms.length === 0 && selectedTokenRef.current !== null) {
-        guardUnsavedPreviewEditor(() => setSelectedToken(null));
+        guardUnsavedPreviewEditor(() => {
+          setSelectedToken(null);
+          resolveFileReqSeqRef.current += 1;
+          setPreviewItem(null);
+          setPreviewFileRef(null);
+          setResolvingFileRef(null);
+          setPreviewExpanded(false);
+          setPreviewEditorDirty(false);
+          setPreviewDraftPersistFailed(false);
+          setAccessDeniedFile(null);
+        });
       }
     } catch (err) {
       setError(toUserFacingError(err));
@@ -578,17 +596,6 @@ export function TalkView({
   }, []);
 
   useEffect(() => {
-    if (!isNextcloudConnected || !selectedToken) {
-      void stopTalkPolling().catch(() => {});
-      return;
-    }
-    let cancelled = false;
-    const token = selectedToken;
-    userTypedInRoomRef.current.delete(token);
-    setLoadingMessages(true);
-    setLoadingOlder(false);
-    setMessages([]);
-    setMessagesFromCache(false);
     resolveFileReqSeqRef.current += 1;
     setPreviewItem(null);
     setPreviewFileRef(null);
@@ -600,6 +607,19 @@ export function TalkView({
     setAccessDeniedFile(null);
     setReplyTo(null);
     setEditingMsg(null);
+    if (!isNextcloudConnected || !selectedToken) {
+      setMessages([]);
+      setMessagesFromCache(false);
+      void stopTalkPolling().catch(() => {});
+      return;
+    }
+    let cancelled = false;
+    const token = selectedToken;
+    userTypedInRoomRef.current.delete(token);
+    setLoadingMessages(true);
+    setLoadingOlder(false);
+    setMessages([]);
+    setMessagesFromCache(false);
     setHasOlder(true);
     setComposerText(pendingDraftsRef.current.get(token) ?? "");
 

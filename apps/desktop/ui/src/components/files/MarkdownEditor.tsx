@@ -391,7 +391,12 @@ export function MarkdownEditor({
 
   useEffect(() => {
     if (!editor || editor.isDestroyed) return;
-    editor.setEditable(canEdit);
+    syncingFromExternal.current = true;
+    try {
+      editor.setEditable(canEdit, false);
+    } finally {
+      syncingFromExternal.current = false;
+    }
   }, [editor, canEdit]);
 
   const applyMarkdownToEditor = useCallback(
