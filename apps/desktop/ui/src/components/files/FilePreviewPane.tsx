@@ -12,7 +12,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import type {
   FileItemView_Serialize,
   FilePreviewPayload_Serialize,
@@ -63,6 +63,7 @@ interface FilePreviewPaneProps {
   onRefreshFolder: () => void;
   onDirtyChange?: (dirty: boolean) => void;
   onDraftPersistFailedChange?: (failed: boolean) => void;
+  onRegisterFlushDraft?: (flush: (() => Promise<boolean>) | null) => void;
   onPreviewError?: (
     error: UserFacingError,
     sourceFileId?: string | null,
@@ -79,6 +80,7 @@ export function FilePreviewPane({
   onRefreshFolder,
   onDirtyChange,
   onDraftPersistFailedChange,
+  onRegisterFlushDraft,
   onPreviewError,
   onOpenInDocs,
 }: FilePreviewPaneProps) {
@@ -97,6 +99,7 @@ export function FilePreviewPane({
   const [markdownDraftPersistFailed, setMarkdownDraftPersistFailed] =
     useState(false);
   const [confirmDiscardClose, setConfirmDiscardClose] = useState(false);
+  const [flushingCloseDraft, setFlushingCloseDraft] = useState(false);
 
   const isMarkdown = item.previewKind === "markdown";
   const onPreviewErrorRef = useRef(onPreviewError);
@@ -107,32 +110,49 @@ export function FilePreviewPane({
   onDirtyChangeRef.current = onDirtyChange;
   const onDraftPersistFailedChangeRef = useRef(onDraftPersistFailedChange);
   onDraftPersistFailedChangeRef.current = onDraftPersistFailedChange;
+  const onRegisterFlushDraftRef = useRef(onRegisterFlushDraft);
+  onRegisterFlushDraftRef.current = onRegisterFlushDraft;
+  const flushDraftRef = useRef<(() => Promise<boolean>) | null>(null);
   const markdownDirtyRef = useRef(false);
   const markdownDraftPersistFailedRef = useRef(false);
   const confirmDiscardCloseRef = useRef(false);
   confirmDiscardCloseRef.current = confirmDiscardClose;
   const nativeOpenSeqRef = useRef(0);
 
-  const handleMarkdownDirtyChange = (dirty: boolean) => {
+  const handleMarkdownDirtyChange = useCallback((dirty: boolean) => {
     markdownDirtyRef.current = dirty;
     setMarkdownDirty(dirty);
     if (!dirty) {
       setConfirmDiscardClose(false);
     }
     onDirtyChangeRef.current?.(dirty);
-  };
+  }, []);
 
-  const handleMarkdownDraftPersistFailedChange = (failed: boolean) => {
-    markdownDraftPersistFailedRef.current = failed;
-    setMarkdownDraftPersistFailed(failed);
-    onDraftPersistFailedChangeRef.current?.(failed);
-  };
+  const handleMarkdownDraftPersistFailedChange = useCallback(
+    (failed: boolean) => {
+      markdownDraftPersistFailedRef.current = failed;
+      setMarkdownDraftPersistFailed(failed);
+      onDraftPersistFailedChangeRef.current?.(failed);
+    },
+    [],
+  );
+
+  const handleRegisterFlushDraft = useCallback(
+    (flush: (() => Promise<boolean>) | null) => {
+      flushDraftRef.current = flush;
+      onRegisterFlushDraftRef.current?.(flush);
+    },
+    [],
+  );
 
   const requestClose = () => {
+    const hostManagesCloseGuard = Boolean(
+      onDirtyChangeRef.current && onRegisterFlushDraftRef.current,
+    );
     if (
       isMarkdown &&
       markdownDirtyRef.current &&
-      (markdownDraftPersistFailedRef.current || !onDirtyChangeRef.current)
+      !hostManagesCloseGuard
     ) {
       setConfirmDiscardClose(true);
       return;
@@ -141,6 +161,29 @@ export function FilePreviewPane({
   };
   const requestCloseRef = useRef(requestClose);
   requestCloseRef.current = requestClose;
+
+  const handleConfirmClose = async () => {
+    if (markdownDraftPersistFailedRef.current) {
+      setConfirmDiscardClose(false);
+      onCloseRef.current();
+      return;
+    }
+    const flush = flushDraftRef.current;
+    if (!flush) {
+      handleMarkdownDraftPersistFailedChange(true);
+      return;
+    }
+    setFlushingCloseDraft(true);
+    try {
+      const persisted = await flush();
+      if (persisted) {
+        setConfirmDiscardClose(false);
+        onCloseRef.current();
+      }
+    } finally {
+      setFlushingCloseDraft(false);
+    }
+  };
 
   // Consistently honor the advertised Esc shortcut in every module hosting FilePreviewPane (Files, Finance, Chat)
   useEffect(() => {
@@ -350,15 +393,15 @@ export function FilePreviewPane({
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      setConfirmDiscardClose(false);
-                      onClose();
-                    }}
-                    className="rounded-md bg-[var(--status-warning)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-warning-fg)]"
+                    disabled={flushingCloseDraft}
+                    onClick={() => void handleConfirmClose()}
+                    className="rounded-md bg-[var(--status-warning)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-warning-fg)] disabled:opacity-50"
                   >
-                    {markdownDraftPersistFailed
-                      ? "Discard & close"
-                      : "Close & keep draft"}
+                    {flushingCloseDraft
+                      ? "Saving draft…"
+                      : markdownDraftPersistFailed
+                        ? "Discard & close"
+                        : "Close & keep draft"}
                   </button>
                 </div>
               </div>
@@ -418,6 +461,7 @@ export function FilePreviewPane({
               onSaved={() => onRefreshFolder()}
               onDirtyChange={handleMarkdownDirtyChange}
               onDraftPersistFailedChange={handleMarkdownDraftPersistFailedChange}
+              onRegisterFlushDraft={handleRegisterFlushDraft}
               onIdentityError={onPreviewError}
             />
           </Suspense>

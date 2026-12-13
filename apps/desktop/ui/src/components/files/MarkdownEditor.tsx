@@ -60,6 +60,7 @@ interface MarkdownEditorProps {
   onSaved?: (newPath: string) => void;
   onDirtyChange?: (dirty: boolean) => void;
   onDraftPersistFailedChange?: (failed: boolean) => void;
+  onRegisterFlushDraft?: (flush: (() => Promise<boolean>) | null) => void;
   onIdentityError?: (
     error: UserFacingError,
     sourceFileId?: string | null,
@@ -166,6 +167,7 @@ export function MarkdownEditor({
   onSaved,
   onDirtyChange,
   onDraftPersistFailedChange,
+  onRegisterFlushDraft,
   onIdentityError,
 }: MarkdownEditorProps) {
   const [doc, setDoc] = useState<MarkdownDocument_Serialize | null>(null);
@@ -251,6 +253,7 @@ export function MarkdownEditor({
   const syncingFromExternal = useRef(false);
   const renderSeqRef = useRef(0);
   const editVersionRef = useRef(0);
+  const lastFlushedVersionRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
   const loadedTargetKeyRef = useRef<string | null>(null);
   const latestDraftRef = useRef<{
@@ -285,6 +288,73 @@ export function MarkdownEditor({
   useEffect(() => {
     onDraftPersistFailedChange?.(draftPersistFailed);
   }, [draftPersistFailed, onDraftPersistFailedChange]);
+
+  const flushDraftNow = useCallback(async (): Promise<boolean> => {
+    const cur = latestDraftRef.current;
+    if (!cur.dirty || !cur.hasDoc) return true;
+    const targetKey = `${cur.path}\0${cur.expectedFileId ?? ""}`;
+    const submittedVersion = editVersionRef.current;
+    try {
+      await saveMarkdownDraft(
+        cur.path,
+        cur.markdown,
+        cur.etag,
+        cur.expectedFileId,
+      );
+      if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) {
+        return true;
+      }
+      if (editVersionRef.current !== submittedVersion) {
+        // Newer edits arrived while the flush was in flight; persist them and keep the editor open.
+        void saveMarkdownDraft(
+          cur.path,
+          latestDraftRef.current.markdown,
+          latestDraftRef.current.etag,
+          cur.expectedFileId,
+        )
+          .then(() => {
+            if (
+              mountedRef.current &&
+              activeTargetKeyRef.current === targetKey
+            ) {
+              latestDraftRef.current.draftPersistFailed = false;
+              setDraftPersistFailed(false);
+              setDraftNotice("Draft saved");
+            }
+          })
+          .catch(() => {
+            if (
+              mountedRef.current &&
+              activeTargetKeyRef.current === targetKey
+            ) {
+              latestDraftRef.current.draftPersistFailed = true;
+              setDraftPersistFailed(true);
+              setDraftNotice(null);
+            }
+          });
+        return false;
+      }
+      lastFlushedVersionRef.current = submittedVersion;
+      latestDraftRef.current.draftPersistFailed = false;
+      setDraftPersistFailed(false);
+      setDraftNotice("Draft saved");
+      return true;
+    } catch {
+      if (mountedRef.current && activeTargetKeyRef.current === targetKey) {
+        latestDraftRef.current.draftPersistFailed = true;
+        setDraftPersistFailed(true);
+        setDraftNotice(null);
+      }
+      return false;
+    }
+  }, []);
+
+  useEffect(() => {
+    onRegisterFlushDraft?.(flushDraftNow);
+    return () => {
+      onRegisterFlushDraft?.(null);
+    };
+  }, [onRegisterFlushDraft, flushDraftNow]);
 
   const editor = useEditor({
     extensions: [
@@ -345,6 +415,7 @@ export function MarkdownEditor({
     const reqExpectedFileId = expectedFileId;
     const targetKey = `${path}\0${reqExpectedFileId ?? ""}`;
     editVersionRef.current = 0;
+    lastFlushedVersionRef.current = null;
     loadedTargetKeyRef.current = null;
     latestDraftRef.current = {
       dirty: false,
@@ -465,7 +536,9 @@ export function MarkdownEditor({
         cur.dirty &&
         cur.hasDoc &&
         cur.path === path &&
-        cur.expectedFileId === expectedFileId
+        cur.expectedFileId === expectedFileId &&
+        (lastFlushedVersionRef.current !== editVersionRef.current ||
+          cur.draftPersistFailed)
       ) {
         void saveMarkdownDraft(
           cur.path,
@@ -656,6 +729,7 @@ export function MarkdownEditor({
 
   const handleReloadAfterConflict = useCallback(async () => {
     const targetKey = `${path}\0${expectedFileId ?? ""}`;
+    const submittedVersion = editVersionRef.current;
     if (dirty && doc) {
       try {
         await saveMarkdownDraft(
@@ -678,6 +752,37 @@ export function MarkdownEditor({
         setDraftPersistFailed(true);
         setDraftNotice(null);
         setError(toUserFacingError(err));
+        return;
+      }
+      if (editVersionRef.current !== submittedVersion) {
+        // User typed newer edits while the pre-reload draft save was pending;
+        // abort the reload and persist the newer text so edits are never lost.
+        void saveMarkdownDraft(
+          path,
+          latestDraftRef.current.markdown,
+          etag,
+          expectedFileId,
+        )
+          .then(() => {
+            if (
+              mountedRef.current &&
+              activeTargetKeyRef.current === targetKey
+            ) {
+              latestDraftRef.current.draftPersistFailed = false;
+              setDraftPersistFailed(false);
+              setDraftNotice("Draft saved");
+            }
+          })
+          .catch(() => {
+            if (
+              mountedRef.current &&
+              activeTargetKeyRef.current === targetKey
+            ) {
+              latestDraftRef.current.draftPersistFailed = true;
+              setDraftPersistFailed(true);
+              setDraftNotice(null);
+            }
+          });
         return;
       }
     }

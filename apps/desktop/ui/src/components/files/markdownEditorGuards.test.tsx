@@ -542,4 +542,187 @@ describe("File identity, draft recovery, and stale-request guards", () => {
     });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("awaits confirmed draft flush before closing when leaving before the 800ms debounce", async () => {
+    mocks.readMarkdownFile.mockResolvedValue({
+      path: "/Projects/spec.md",
+      name: "spec.md",
+      content: "# Initial",
+      etag: "etag-1",
+      draft: null,
+    });
+    mocks.saveMarkdownDraft.mockRejectedValueOnce({
+      code: "draft_storage_unavailable",
+      title: "Local draft storage unavailable",
+      message: "Draft failed",
+      recoveryHint: null,
+      technicalDetails: null,
+    });
+
+    const mdItem: FileItemView_Serialize = {
+      ...makeItem("9981", "/Projects/spec.md"),
+      previewKind: "markdown",
+      editable: true,
+    };
+    const onClose = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <FilePreviewPane
+          item={mdItem}
+          expectedFileId="9981"
+          expanded={false}
+          onToggleExpand={() => {}}
+          onClose={onClose}
+          onRefreshFolder={() => {}}
+        />,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const rawBtn = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Raw Markdown mode"]',
+    );
+    await act(async () => {
+      rawBtn!.click();
+    });
+    const textarea = host.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="Raw Markdown source"]',
+    );
+    await act(async () => {
+      setNativeTextareaValue(textarea!, "# Quick unsaved edit before debounce");
+    });
+
+    // Click Close immediately (before the 800ms debounce has ever attempted draft persistence).
+    const closeBtn = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Close preview"]',
+    );
+    await act(async () => {
+      closeBtn!.click();
+    });
+    expect(onClose).not.toHaveBeenCalled();
+
+    const confirmBanner = host.querySelector<HTMLElement>(
+      '[role="alert"][aria-label="Confirm closing unsaved note"]',
+    );
+    expect(confirmBanner).not.toBeNull();
+    const keepDraftCloseBtn = Array.from(
+      confirmBanner!.querySelectorAll("button"),
+    ).find((b) => b.textContent?.includes("Close & keep draft"));
+    expect(keepDraftCloseBtn).toBeDefined();
+
+    // Clicking "Close & keep draft" must await saveMarkdownDraft; when it fails,
+    // close is aborted and the banner switches to explicit Discard & close.
+    await act(async () => {
+      keepDraftCloseBtn!.click();
+    });
+    expect(mocks.saveMarkdownDraft).toHaveBeenCalledWith(
+      "/Projects/spec.md",
+      "# Quick unsaved edit before debounce",
+      "etag-1",
+      "9981",
+    );
+    expect(onClose).not.toHaveBeenCalled();
+    expect(confirmBanner!.textContent).toContain("Local draft storage failed");
+
+    const discardBtn = Array.from(confirmBanner!.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("Discard & close"),
+    );
+    expect(discardBtn).toBeDefined();
+    await act(async () => {
+      discardBtn!.click();
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("aborts conflict reload and preserves newer edits typed while pre-reload draft save is pending", async () => {
+    let resolveReloadDraft!: () => void;
+    mocks.readMarkdownFile.mockResolvedValue({
+      path: "/Projects/spec.md",
+      name: "spec.md",
+      content: "# Initial",
+      etag: "etag-1",
+      draft: null,
+    });
+    mocks.saveMarkdownFile.mockRejectedValue({
+      code: "conflict",
+      title: "Conflict",
+      message: "Remote file changed",
+      recoveryHint: null,
+      technicalDetails: null,
+    });
+    // First draft save (on conflict) resolves immediately; second (pre-reload) stays pending.
+    mocks.saveMarkdownDraft
+      .mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveReloadDraft = resolve;
+          }),
+      )
+      .mockResolvedValue(undefined);
+
+    await act(async () => {
+      root.render(
+        <MarkdownEditor path="/Projects/spec.md" expectedFileId="9981" />,
+      );
+    });
+
+    const rawBtn = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Raw Markdown mode"]',
+    );
+    await act(async () => {
+      rawBtn!.click();
+    });
+    const textarea = host.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="Raw Markdown source"]',
+    );
+    await act(async () => {
+      setNativeTextareaValue(textarea!, "# Conflict edit 1");
+    });
+
+    // Trigger HTTP 412 conflict banner.
+    const saveBtn = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Save note"]',
+    );
+    await act(async () => {
+      saveBtn!.click();
+    });
+    expect(mocks.readMarkdownFile).toHaveBeenCalledTimes(1);
+
+    const conflictAlert = host.querySelector<HTMLElement>(
+      '[role="alert"][aria-label="Remote file conflict"]',
+    );
+    expect(conflictAlert).not.toBeNull();
+    const reloadBtn = Array.from(conflictAlert!.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("Reload"),
+    );
+    expect(reloadBtn).toBeDefined();
+
+    // Start Reload latest (pre-reload saveMarkdownDraft is now pending).
+    await act(async () => {
+      reloadBtn!.click();
+    });
+
+    // User types newer text while pre-reload draft save is still pending.
+    await act(async () => {
+      setNativeTextareaValue(textarea!, "# Conflict edit 1 + concurrent edit 2");
+    });
+
+    // Resolve pre-reload draft save; reload MUST abort instead of wiping concurrent edit 2.
+    await act(async () => {
+      resolveReloadDraft();
+    });
+
+    expect(mocks.readMarkdownFile).toHaveBeenCalledTimes(1);
+    expect(textarea!.value).toBe("# Conflict edit 1 + concurrent edit 2");
+    expect(mocks.saveMarkdownDraft).toHaveBeenLastCalledWith(
+      "/Projects/spec.md",
+      "# Conflict edit 1 + concurrent edit 2",
+      "etag-1",
+      "9981",
+    );
+  });
 });

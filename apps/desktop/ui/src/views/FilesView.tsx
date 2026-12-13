@@ -271,6 +271,14 @@ export function FilesView({
   const [pendingNavAction, setPendingNavAction] = useState<(() => void) | null>(
     null,
   );
+  const [flushingEditorDraft, setFlushingEditorDraft] = useState(false);
+  const editorFlushDraftRef = useRef<(() => Promise<boolean>) | null>(null);
+  const handleRegisterEditorFlushDraft = useCallback(
+    (flush: (() => Promise<boolean>) | null) => {
+      editorFlushDraftRef.current = flush;
+    },
+    [],
+  );
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const singleKeyEnabled = useSingleKeyShortcutsEnabled();
@@ -287,6 +295,31 @@ export function FilesView({
     },
     [editorDirty, selectedFile],
   );
+
+  const handleConfirmPendingNav = useCallback(async () => {
+    const fn = pendingNavAction;
+    if (!fn) return;
+    if (editorDraftPersistFailed) {
+      setPendingNavAction(null);
+      fn();
+      return;
+    }
+    const flush = editorFlushDraftRef.current;
+    if (!flush) {
+      setEditorDraftPersistFailed(true);
+      return;
+    }
+    setFlushingEditorDraft(true);
+    try {
+      const persisted = await flush();
+      if (persisted) {
+        setPendingNavAction(null);
+        fn();
+      }
+    } finally {
+      setFlushingEditorDraft(false);
+    }
+  }, [pendingNavAction, editorDraftPersistFailed]);
 
   const navigateToFolder = useCallback(
     (targetPath: string) => {
@@ -365,7 +398,9 @@ export function FilesView({
           e.preventDefault();
           e.stopPropagation();
           e.stopImmediatePropagation();
-          setPendingNavAction(null);
+          if (!flushingEditorDraft) {
+            setPendingNavAction(null);
+          }
           return;
         }
         if (renamingItem) {
@@ -473,6 +508,7 @@ export function FilesView({
     return () => window.removeEventListener("keydown", onKey);
   }, [
     pendingNavAction,
+    flushingEditorDraft,
     renamingItem,
     newItemMode,
     pendingDelete,
@@ -1015,6 +1051,7 @@ export function FilesView({
       onRefreshFolder={() => void loadDirectory(currentPath)}
       onDirtyChange={setEditorDirty}
       onDraftPersistFailedChange={setEditorDraftPersistFailed}
+      onRegisterFlushDraft={handleRegisterEditorFlushDraft}
       onOpenInDocs={onOpenInDocs}
     />
   ) : (
@@ -1225,7 +1262,47 @@ export function FilesView({
       inspectorToggleLabel={quickChatInspector ? "Close quick chat" : undefined}
       inspectorToggleShortcut={quickChatInspector ? QUICK_CHAT_SHORTCUT : undefined}
       inspectorExpanded={Boolean(selectedFile && previewExpanded && !quickChatInspector)}
-      banners={banners}
+      banners={
+        <>
+          {banners}
+          {pendingNavAction && (
+            <div
+              role="alert"
+              aria-label="Confirm leaving unsaved note"
+              className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] px-4 py-2 text-xs text-[var(--text-primary)]"
+            >
+              <span>
+                {editorDraftPersistFailed
+                  ? "Local draft storage failed — leaving now will permanently discard your unsaved Markdown edits."
+                  : "Unsaved edits in Markdown note. A local draft will be kept."}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={flushingEditorDraft}
+                  onClick={() => void handleConfirmPendingNav()}
+                  className="rounded bg-[var(--status-warning)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-warning-fg)] disabled:opacity-50"
+                >
+                  {flushingEditorDraft
+                    ? "Saving draft…"
+                    : editorDraftPersistFailed
+                      ? "Discard & leave"
+                      : "Leave & keep draft"}
+                </button>
+                <button
+                  type="button"
+                  autoFocus
+                  disabled={flushingEditorDraft}
+                  onClick={() => setPendingNavAction(null)}
+                  className="rounded border border-[var(--border-strong)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                >
+                  Stay
+                </button>
+              </div>
+            </div>
+          )}
+        </>
+      }
     >
       <div
         onDragOver={(e) => {
@@ -1254,42 +1331,6 @@ export function FilesView({
                 onClearError();
               }}
             />
-          </div>
-        )}
-
-        {pendingNavAction && (
-          <div
-            role="alert"
-            className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] px-4 py-2 text-xs text-[var(--text-primary)]"
-          >
-            <span>
-              {editorDraftPersistFailed
-                ? "Local draft storage failed — leaving now will permanently discard your unsaved Markdown edits."
-                : "Unsaved edits in Markdown note. A local draft will be kept."}
-            </span>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => {
-                  const fn = pendingNavAction;
-                  setPendingNavAction(null);
-                  fn();
-                }}
-                className="rounded bg-[var(--status-warning)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-warning-fg)]"
-              >
-                {editorDraftPersistFailed
-                  ? "Discard & leave"
-                  : "Leave & keep draft"}
-              </button>
-              <button
-                type="button"
-                autoFocus
-                onClick={() => setPendingNavAction(null)}
-                className="rounded border border-[var(--border-strong)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-              >
-                Stay
-              </button>
-            </div>
           </div>
         )}
 
