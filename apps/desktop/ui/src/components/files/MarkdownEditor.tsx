@@ -291,7 +291,8 @@ export function MarkdownEditor({
 
   const flushDraftNow = useCallback(async (): Promise<boolean> => {
     const cur = latestDraftRef.current;
-    if (!cur.dirty || !cur.hasDoc) return true;
+    if (!cur.dirty) return true;
+    if (!cur.hasDoc) return false;
     const targetKey = `${cur.path}\0${cur.expectedFileId ?? ""}`;
     const submittedVersion = editVersionRef.current;
     try {
@@ -356,7 +357,10 @@ export function MarkdownEditor({
     };
   }, [onRegisterFlushDraft, flushDraftNow]);
 
+  const canEdit = Boolean(doc) && !loading;
+
   const editor = useEditor({
+    editable: false,
     extensions: [
       StarterKit.configure({
         link: { openOnClick: false },
@@ -372,7 +376,7 @@ export function MarkdownEditor({
     ],
     content: "",
     onUpdate: ({ editor: ed }) => {
-      if (syncingFromExternal.current) return;
+      if (syncingFromExternal.current || !latestDraftRef.current.hasDoc) return;
       const md = turndown.turndown(ed.getHTML());
       editVersionRef.current += 1;
       latestDraftRef.current = {
@@ -384,6 +388,11 @@ export function MarkdownEditor({
       setDirty(true);
     },
   });
+
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) return;
+    editor.setEditable(canEdit);
+  }, [editor, canEdit]);
 
   const applyMarkdownToEditor = useCallback(
     async (mdText: string) => {
@@ -580,16 +589,9 @@ export function MarkdownEditor({
           mountedRef.current && activeTargetKeyRef.current === targetKey;
 
         if (!isActive) {
-          // Even if the editor unmounted mid-save, re-persist newer edits against the
-          // updated ETag so nothing can be lost to backend draft-cleanup races.
-          if (editedDuringSave) {
-            void saveMarkdownDraft(
-              path,
-              latestDraftRef.current.markdown,
-              res.etag,
-              reqExpectedFileId,
-            ).catch(() => {});
-          }
+          // Do not unconditionally overwrite the draft store from an unmounted editor;
+          // the leaving/unmount flush already persisted B and backend reconciliation
+          // preserves newer drafts (including a reopened session's C) and rebases ETag.
           return;
         }
 
@@ -649,18 +651,7 @@ export function MarkdownEditor({
           : submittedText;
 
         if (!isActive) {
-          if (
-            uf.code === "conflict" ||
-            (reqExpectedFileId &&
-              (uf.code === "not_found" || uf.code === "permission_denied"))
-          ) {
-            void saveMarkdownDraft(
-              path,
-              fallbackText,
-              etag,
-              reqExpectedFileId,
-            ).catch(() => {});
-          }
+          // Unmounted editor must not overwrite a potentially newer reopened session's draft.
           return;
         }
 
@@ -823,14 +814,7 @@ export function MarkdownEditor({
         mountedRef.current && activeTargetKeyRef.current === targetKey;
 
       if (!isActive) {
-        if (editedDuringSave) {
-          void saveMarkdownDraft(
-            path,
-            latestDraftRef.current.markdown,
-            etag,
-            reqExpectedFileId,
-          ).catch(() => {});
-        }
+        // Unmounted editor must not overwrite a potentially newer reopened session's draft.
         return;
       }
 
@@ -914,6 +898,7 @@ export function MarkdownEditor({
   }
 
   async function handleInsertImage(file: File) {
+    if (!latestDraftRef.current.hasDoc) return;
     try {
       const parent = path.includes("/")
         ? path.slice(0, path.lastIndexOf("/")) || "/"
@@ -1256,11 +1241,12 @@ export function MarkdownEditor({
                 <button
                   type="button"
                   role="menuitem"
+                  disabled={!canEdit}
                   onClick={() => {
                     setMoreMenuOpen(false);
                     fileInputRef.current?.click();
                   }}
-                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
                 >
                   <ImagePlus className="h-3.5 w-3.5" strokeWidth={1.5} />
                   Insert image…
@@ -1333,13 +1319,34 @@ export function MarkdownEditor({
 
       {/* Editor Surface */}
       <div className="min-h-0 flex-1 overflow-auto rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] p-4 focus-within:border-[var(--accent)]">
-        {mode === "rich" ? (
+        {!canEdit ? (
+          <div className="flex h-full min-h-[240px] flex-col items-center justify-center gap-2 text-center text-xs text-[var(--text-muted)]">
+            <p>
+              {loading
+                ? "Loading Markdown document…"
+                : "Editing is disabled until this document loads successfully."}
+            </p>
+            {!loading && (
+              <button
+                type="button"
+                onClick={() => void loadDocument()}
+                className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <RotateCcw className="h-3 w-3" strokeWidth={1.5} />
+                Retry loading
+              </button>
+            )}
+          </div>
+        ) : mode === "rich" ? (
           <EditorContent editor={editor} className="fr-prose min-h-[340px]" />
         ) : (
           <textarea
             aria-label="Raw Markdown source"
             value={markdown}
+            readOnly={!canEdit}
+            disabled={!canEdit}
             onChange={(e) => {
+              if (!canEdit) return;
               const next = e.target.value;
               editVersionRef.current += 1;
               latestDraftRef.current = {

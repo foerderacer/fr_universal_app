@@ -382,7 +382,7 @@ describe("File identity, draft recovery, and stale-request guards", () => {
     }
   });
 
-  it("re-persists mid-save edits with updated ETag even if editor unmounts before save resolves", async () => {
+  it("does not overwrite a newer draft when a stale save resolves after unmount", async () => {
     let resolveSave!: (res: { path: string; etag: string }) => void;
     mocks.readMarkdownFile.mockResolvedValue({
       path: "/Projects/spec.md",
@@ -414,7 +414,7 @@ describe("File identity, draft recovery, and stale-request guards", () => {
       'textarea[aria-label="Raw Markdown source"]',
     );
     await act(async () => {
-      setNativeTextareaValue(textarea!, "# Edit 1");
+      setNativeTextareaValue(textarea!, "# Edit A");
     });
 
     const saveBtn = host.querySelector<HTMLButtonElement>(
@@ -424,25 +424,60 @@ describe("File identity, draft recovery, and stale-request guards", () => {
       saveBtn!.click();
     });
 
-    // Type Edit 2 while save is in flight, then unmount before save resolves.
+    // Type Edit B while save(A) is in flight, then unmount (flushes B once on unmount).
     await act(async () => {
-      setNativeTextareaValue(textarea!, "# Edit 1 + Edit 2");
+      setNativeTextareaValue(textarea!, "# Edit B");
     });
     mocks.saveMarkdownDraft.mockClear();
     await act(async () => {
       root.render(<div />);
     });
+    expect(mocks.saveMarkdownDraft).toHaveBeenCalledTimes(1);
+    expect(mocks.saveMarkdownDraft).toHaveBeenCalledWith(
+      "/Projects/spec.md",
+      "# Edit B",
+      "etag-1",
+      "9981",
+    );
 
-    // Resolving the earlier save after unmount must still persist Edit 2 with etag-2.
+    // Suppose the user reopened the note and saved newer draft C before save(A) resolved.
+    // Resolving the stale unmounted save(A) must NOT overwrite C with B.
+    mocks.saveMarkdownDraft.mockClear();
     await act(async () => {
       resolveSave({ path: "/Projects/spec.md", etag: "etag-2" });
     });
 
-    expect(mocks.saveMarkdownDraft).toHaveBeenCalledWith(
-      "/Projects/spec.md",
-      "# Edit 1 + Edit 2",
-      "etag-2",
-      "9981",
+    expect(mocks.saveMarkdownDraft).not.toHaveBeenCalled();
+  });
+
+  it("disables editing after a failed document load so edits cannot be silently discarded", async () => {
+    mocks.readMarkdownFile.mockRejectedValue({
+      code: "network",
+      title: "Connection error",
+      message: "Could not load document",
+      recoveryHint: null,
+      technicalDetails: null,
+    });
+
+    await act(async () => {
+      root.render(
+        <MarkdownEditor path="/Projects/spec.md" expectedFileId="9981" />,
+      );
+    });
+
+    const rawBtn = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Raw Markdown mode"]',
+    );
+    await act(async () => {
+      rawBtn!.click();
+    });
+
+    // Editable textarea must NOT be rendered when the document failed to load.
+    expect(
+      host.querySelector('textarea[aria-label="Raw Markdown source"]'),
+    ).toBeNull();
+    expect(host.textContent).toContain(
+      "Editing is disabled until this document loads successfully.",
     );
   });
 

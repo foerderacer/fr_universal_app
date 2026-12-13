@@ -805,12 +805,17 @@ pub async fn save_markdown_file(
         let p = cloud_path.clone();
         let saved_snapshot = content.clone();
         let file_id_scope = expected_file_id.clone();
+        let prev_etag_for_rebase = etag_arg.cloned();
+        let next_etag_for_rebase = new_etag.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            cache.delete_markdown_draft_if_not_newer_scoped(
+            cache.reconcile_markdown_draft_after_save(
                 &account_scope,
                 &p,
                 file_id_scope.as_deref(),
                 &saved_snapshot,
+                prev_etag_for_rebase
+                    .as_ref()
+                    .map(|prev| (prev, &next_etag_for_rebase)),
                 save_started_at_ms,
             )
         })

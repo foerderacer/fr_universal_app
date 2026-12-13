@@ -431,4 +431,66 @@ describe("TalkView expanded preview and navigation draft guards", () => {
       host.querySelector('textarea[aria-label="Raw Markdown source"]'),
     ).toBeNull();
   });
+
+  it("guards refresh-driven room disappearance and disabled capabilities instead of unmounting a dirty preview", async () => {
+    await openDirtyTalkMarkdownPreview();
+
+    // Refresh returns only roomB (roomA disappeared): must guard instead of auto-switching.
+    mocks.listTalkRooms.mockResolvedValueOnce({
+      rooms: [roomB],
+      fromCache: false,
+    });
+    const refreshBtn = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Refresh conversations"]',
+    );
+    expect(refreshBtn).not.toBeNull();
+    await act(async () => {
+      refreshBtn!.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(
+      host.querySelector('textarea[aria-label="Raw Markdown source"]'),
+    ).not.toBeNull();
+    let confirmBanner = host.querySelector<HTMLElement>(
+      '[role="alert"][aria-label="Confirm leaving unsaved note"]',
+    );
+    expect(confirmBanner).not.toBeNull();
+
+    // Dismiss banner ("Stay") and test disabled-capabilities refresh transition.
+    const stayBtn = Array.from(confirmBanner!.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("Stay"),
+    );
+    expect(stayBtn).toBeDefined();
+    await act(async () => {
+      stayBtn!.click();
+    });
+
+    mocks.getTalkCapabilities.mockResolvedValueOnce({
+      enabled: false,
+      apiVersion: "v4",
+      chatV1: false,
+      reactions: false,
+      editMessages: false,
+      deleteMessages: false,
+      richObjectSharing: false,
+    });
+    await act(async () => {
+      refreshBtn!.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Dirty preview MUST stay mounted behind the confirmation banner even when Talk reports disabled.
+    expect(
+      host.querySelector('textarea[aria-label="Raw Markdown source"]'),
+    ).not.toBeNull();
+    confirmBanner = host.querySelector<HTMLElement>(
+      '[role="alert"][aria-label="Confirm leaving unsaved note"]',
+    );
+    expect(confirmBanner).not.toBeNull();
+  });
 });

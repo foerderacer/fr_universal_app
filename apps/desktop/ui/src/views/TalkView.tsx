@@ -514,12 +514,15 @@ export function TalkView({
     setError(null);
     try {
       const caps = await getTalkCapabilities();
-      setCapabilities(caps);
       if (!caps.enabled) {
-        setRooms([]);
-        setSelectedToken(null);
+        guardUnsavedPreviewEditor(() => {
+          setCapabilities(caps);
+          setRooms([]);
+          setSelectedToken(null);
+        });
         return;
       }
+      setCapabilities(caps);
       const page = await listTalkRooms(null);
       setRooms(page.rooms);
       setRoomsFromCache(page.fromCache);
@@ -528,16 +531,17 @@ export function TalkView({
         (!selectedTokenRef.current ||
           !page.rooms.some((r) => r.token === selectedTokenRef.current))
       ) {
-        setSelectedToken(page.rooms[0].token);
-      } else if (page.rooms.length === 0) {
-        setSelectedToken(null);
+        const nextToken = page.rooms[0].token;
+        guardUnsavedPreviewEditor(() => setSelectedToken(nextToken));
+      } else if (page.rooms.length === 0 && selectedTokenRef.current !== null) {
+        guardUnsavedPreviewEditor(() => setSelectedToken(null));
       }
     } catch (err) {
       setError(toUserFacingError(err));
     } finally {
       setLoadingRooms(false);
     }
-  }, [isNextcloudConnected]);
+  }, [isNextcloudConnected, guardUnsavedPreviewEditor]);
 
   useEffect(() => {
     if (currentActorId === null && !isNextcloudConnected) {
