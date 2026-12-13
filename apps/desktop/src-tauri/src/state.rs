@@ -629,4 +629,25 @@ impl AppState {
             pending_approvals: self.mcp_approvals.pending_count(),
         })
     }
+
+    /// Updates write-approval enforcement on an already-running MCP server without
+    /// starting, restarting, or changing the persisted `mcp_server_enabled` flag.
+    pub async fn update_mcp_require_write_approval(
+        &self,
+        require_write_approval: bool,
+    ) -> McpServerStatus {
+        let cfg = self.mcp_server_config();
+        let guard = self.mcp_server.lock().await;
+        if let Some(running) = guard.as_ref() {
+            running.set_require_write_approval(require_write_approval);
+        }
+        let endpoint_url = guard.as_ref().map(LocalMcpServer::endpoint_url);
+        McpServerStatus {
+            running: guard.is_some(),
+            endpoint_url,
+            config: cfg,
+            exposed_tools: self.mcp_registry.list_info(),
+            pending_approvals: self.mcp_approvals.pending_count(),
+        }
+    }
 }

@@ -46,6 +46,21 @@ export function commitWorkspaceOverview(
 }
 
 /**
+ * Patches ONLY specific fields on `latestOverview` imperatively (outside React state updaters)
+ * so concurrent non-config updates (account info, login connection) can never roll back newer
+ * queued config saves.
+ */
+export function patchLatestWorkspaceOverview(
+  patcher: (
+    current: WorkspaceOverview_Serialize,
+  ) => WorkspaceOverview_Serialize,
+): void {
+  if (latestOverview !== null) {
+    latestOverview = patcher(latestOverview);
+  }
+}
+
+/**
  * Applies a fresh `WorkspaceOverview` loaded from a non-queued lifecycle flow
  * (initial boot, Nextcloud login/logout) only if no newer config mutation has
  * already committed since `baseGeneration`.

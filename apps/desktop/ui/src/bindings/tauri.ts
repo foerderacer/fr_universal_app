@@ -34,6 +34,11 @@ export const commands = {
 	openFileInNativeApp: (path: string, allowExecutable: boolean, options?: InvokeOptions) => __TAURI_INVOKE<string>("open_file_in_native_app", { path, allowExecutable }, options),
 	getMcpServerStatus: (options?: InvokeOptions) => __TAURI_INVOKE<McpServerStatus_Serialize>("get_mcp_server_status", undefined, options),
 	configureMcpServer: (input: ConfigureMcpServerRequest, options?: InvokeOptions) => __TAURI_INVOKE<ConfigureMcpServerResponse_Serialize>("configure_mcp_server", { input }, options),
+	/**
+	 *  Updates ONLY `mcp_require_write_approval` in config and live running server without
+	 *  starting a stopped server or modifying `mcp_server_enabled` / `mcp_server_port`.
+	 */
+	setMcpRequireWriteApproval: (requireWriteApproval: boolean, options?: InvokeOptions) => __TAURI_INVOKE<ConfigureMcpServerResponse_Serialize>("set_mcp_require_write_approval", { requireWriteApproval }, options),
 	getMcpClientConfigSnippet: (options?: InvokeOptions) => __TAURI_INVOKE<McpClientConfigSnippetResponse>("get_mcp_client_config_snippet", undefined, options),
 	rotateMcpServerToken: (options?: InvokeOptions) => __TAURI_INVOKE<McpClientConfigSnippetResponse>("rotate_mcp_server_token", undefined, options),
 	listMcpAuditLog: (options?: InvokeOptions) => __TAURI_INVOKE<McpAuditEntry_Serialize[]>("list_mcp_audit_log", undefined, options),

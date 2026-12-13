@@ -36,6 +36,7 @@ import {
 import {
   commitWorkspaceOverview,
   enqueueWorkspaceConfigMutation,
+  patchLatestWorkspaceOverview,
   seedWorkspaceOverviewIfUnset,
 } from "./lib/workspaceConfigQueue";
 import {
@@ -120,9 +121,38 @@ export function App() {
   const [overview, setOverview] = useState<WorkspaceOverview_Serialize | null>(
     null,
   );
+  const appMountedRef = useRef(true);
+  const signOutGenRef = useRef(0);
+  useEffect(() => {
+    appMountedRef.current = true;
+    return () => {
+      appMountedRef.current = false;
+    };
+  }, []);
   const handleOverviewUpdated = useCallback(
     (next: WorkspaceOverview_Serialize) => {
       commitWorkspaceOverview(next, setOverview);
+    },
+    [],
+  );
+  const applyConnectedSession = useCallback(
+    (updated: WorkspaceOverview_Serialize) => {
+      // Patch ONLY login/connection fields on both the queue snapshot and React state
+      // (imperatively, never inside a React updater) so queued config saves are never rolled back.
+      const patchFn = (
+        cur: WorkspaceOverview_Serialize,
+      ): WorkspaceOverview_Serialize => ({
+        ...cur,
+        connectionStatus: updated.connectionStatus,
+        accountInfo: updated.accountInfo ?? cur.accountInfo,
+        loginPendingUrl: updated.loginPendingUrl,
+        config: {
+          ...cur.config,
+          nextcloudLoginName: updated.config.nextcloudLoginName,
+        },
+      });
+      patchLatestWorkspaceOverview(patchFn);
+      setOverview((prev) => (prev ? patchFn(prev) : updated));
     },
     [],
   );
@@ -435,12 +465,13 @@ export function App() {
           void refreshAccountInfo()
             .then((info) => {
               if (!cancelled && info) {
-                setOverview((prev) => {
-                  if (!prev) return prev;
-                  const merged = { ...prev, accountInfo: info };
-                  commitWorkspaceOverview(merged, () => {});
-                  return merged;
-                });
+                patchLatestWorkspaceOverview((cur) => ({
+                  ...cur,
+                  accountInfo: info,
+                }));
+                setOverview((prev) =>
+                  prev ? { ...prev, accountInfo: info } : prev,
+                );
               }
             })
             .catch(() => {});
@@ -490,14 +521,24 @@ export function App() {
 
       if (pollInFlightRef.current) return;
       pollInFlightRef.current = true;
+      const pollSignOutGen = signOutGenRef.current;
       void pollNextcloudLogin()
         .then((res) => {
-          if (cancelled) return;
           if (res.completed && res.overview) {
-            setLoginPendingUrl(null);
-            commitWorkspaceOverview(res.overview, setOverview);
-            setError(null);
+            // Even if the user clicked Cancel after backend poll verification already began
+            // activating the session, reflect the live connected session unless the user
+            // explicitly signed out or App unmounted.
+            if (
+              appMountedRef.current &&
+              signOutGenRef.current === pollSignOutGen
+            ) {
+              setLoginPendingUrl(null);
+              applyConnectedSession(res.overview);
+              setError(null);
+            }
+            return;
           }
+          if (cancelled) return;
         })
         .catch((err) => {
           if (!cancelled) {
@@ -516,13 +557,14 @@ export function App() {
       pollInFlightRef.current = false;
       window.clearInterval(timer);
     };
-  }, [loginPendingUrl]);
+  }, [loginPendingUrl, applyConnectedSession]);
 
   async function handleSaveSettings(input: UpdateSettingsRequest) {
     setError(null);
     try {
       const updated = await saveWorkspaceSettings(input);
       if (updated.connectionStatus.state !== "connected") {
+        signOutGenRef.current += 1;
         syncQuickChatAccount(null);
         setLoginPendingUrl(null);
       }
@@ -538,6 +580,7 @@ export function App() {
     try {
       const updated = await resetWorkspaceNextcloudUrl();
       if (updated.connectionStatus.state !== "connected") {
+        signOutGenRef.current += 1;
         syncQuickChatAccount(null);
         setLoginPendingUrl(null);
       }
@@ -564,28 +607,15 @@ export function App() {
 
   async function handleCancelLogin() {
     setError(null);
+    const cancelSignOutGen = signOutGenRef.current;
     try {
       const updated = await cancelNextcloudLogin();
       setLoginPendingUrl(updated.loginPendingUrl);
-      if (updated.connectionStatus.state === "connected") {
-        // Login finished activating before Cancel arrived; surface the connected session
-        // without rolling back any newer queued config edits.
-        setOverview((prev) => {
-          const merged: WorkspaceOverview_Serialize = prev
-            ? {
-                ...prev,
-                connectionStatus: updated.connectionStatus,
-                accountInfo: updated.accountInfo ?? prev.accountInfo,
-                loginPendingUrl: updated.loginPendingUrl,
-                config: {
-                  ...prev.config,
-                  nextcloudLoginName: updated.config.nextcloudLoginName,
-                },
-              }
-            : updated;
-          commitWorkspaceOverview(merged, () => {});
-          return merged;
-        });
+      if (
+        updated.connectionStatus.state === "connected" &&
+        signOutGenRef.current === cancelSignOutGen
+      ) {
+        applyConnectedSession(updated);
       }
     } catch (err) {
       setError(toUserFacingError(err));
@@ -603,6 +633,7 @@ export function App() {
 
   async function handleSignOut() {
     setError(null);
+    signOutGenRef.current += 1;
     setLoginPendingUrl(null);
     syncQuickChatAccount(null);
     try {

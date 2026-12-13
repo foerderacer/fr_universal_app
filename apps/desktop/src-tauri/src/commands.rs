@@ -1294,6 +1294,42 @@ pub async fn configure_mcp_server(
     })
 }
 
+/// Updates ONLY `mcp_require_write_approval` in config and live running server without
+/// starting a stopped server or modifying `mcp_server_enabled` / `mcp_server_port`.
+#[tauri::command]
+#[specta::specta]
+pub async fn set_mcp_require_write_approval(
+    state: State<'_, AppState>,
+    require_write_approval: bool,
+) -> Result<ConfigureMcpServerResponse, UserFacingError> {
+    {
+        let mut guard = state
+            .config
+            .lock()
+            .map_err(|_| lock_error("Mutex poisoned while saving MCP approval setting"))?;
+        let mut candidate = guard.clone();
+        candidate.mcp_require_write_approval = require_write_approval;
+        state
+            .config_store
+            .save(&candidate)
+            .map_err(mcp_error_to_user_facing)?;
+        *guard = candidate;
+    }
+
+    let status = state
+        .update_mcp_require_write_approval(require_write_approval)
+        .await;
+
+    state.events.publish(AppEvent::ConfigUpdated {
+        timestamp: Utc::now(),
+    });
+
+    Ok(ConfigureMcpServerResponse {
+        status,
+        overview: build_overview(&state),
+    })
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn get_mcp_client_config_snippet(

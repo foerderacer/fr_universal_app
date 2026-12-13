@@ -53,6 +53,7 @@ import {
   listMcpAuditLog,
   resolveMcpApproval,
   rotateMcpServerToken,
+  setMcpRequireWriteApproval,
   syncTeamMcpServers,
   testExternalMcpTool,
   upsertExternalMcpServer,
@@ -267,17 +268,11 @@ export function McpView({
     setConfirmDisableApproval(false);
     setRequireApproval(nextApproval);
     requireApprovalRef.current = nextApproval;
-    const parsedPort = parsePort();
     try {
       await enqueueWorkspaceConfigMutation(async () => {
-        // Query the live MCP runtime inside the FIFO queue so we never restart a server that
-        // was just stopped (including across remounts) or failed to bind at startup.
-        const liveStatus = await getMcpServerStatus();
-        const res = await configureMcpServer({
-          enabled: liveStatus.running,
-          port: liveStatus.config.port || parsedPort,
-          requireWriteApproval: nextApproval,
-        });
+        // Persist ONLY `mcp_require_write_approval` and update any running server in place,
+        // never starting a stopped server or modifying `mcp_server_enabled` / `mcp_server_port`.
+        const res = await setMcpRequireWriteApproval(nextApproval);
         applyStatus(res.status);
         onOverviewUpdated(res.overview);
       });
