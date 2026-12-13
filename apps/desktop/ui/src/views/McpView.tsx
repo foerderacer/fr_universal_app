@@ -58,10 +58,7 @@ import {
   upsertExternalMcpServer,
 } from "../lib/mcpClient";
 import { toUserFacingError } from "../lib/workspaceClient";
-import {
-  enqueueWorkspaceConfigMutation,
-  getLatestWorkspaceOverview,
-} from "../lib/workspaceConfigQueue";
+import { enqueueWorkspaceConfigMutation } from "../lib/workspaceConfigQueue";
 
 interface McpViewProps {
   isNextcloudConnected: boolean;
@@ -273,14 +270,12 @@ export function McpView({
     const parsedPort = parsePort();
     try {
       await enqueueWorkspaceConfigMutation(async () => {
-        const latestOverview = getLatestWorkspaceOverview();
-        const currentEnabled =
-          latestOverview?.config.mcpServerEnabled ??
-          Boolean(statusRef.current?.running);
-        const currentPort = latestOverview?.config.mcpServerPort ?? parsedPort;
+        // Query the live MCP runtime inside the FIFO queue so we never restart a server that
+        // was just stopped (including across remounts) or failed to bind at startup.
+        const liveStatus = await getMcpServerStatus();
         const res = await configureMcpServer({
-          enabled: currentEnabled,
-          port: currentPort,
+          enabled: liveStatus.running,
+          port: liveStatus.config.port || parsedPort,
           requireWriteApproval: nextApproval,
         });
         applyStatus(res.status);

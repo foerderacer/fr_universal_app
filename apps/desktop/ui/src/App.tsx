@@ -565,8 +565,28 @@ export function App() {
   async function handleCancelLogin() {
     setError(null);
     try {
-      await cancelNextcloudLogin();
-      setLoginPendingUrl(null);
+      const updated = await cancelNextcloudLogin();
+      setLoginPendingUrl(updated.loginPendingUrl);
+      if (updated.connectionStatus.state === "connected") {
+        // Login finished activating before Cancel arrived; surface the connected session
+        // without rolling back any newer queued config edits.
+        setOverview((prev) => {
+          const merged: WorkspaceOverview_Serialize = prev
+            ? {
+                ...prev,
+                connectionStatus: updated.connectionStatus,
+                accountInfo: updated.accountInfo ?? prev.accountInfo,
+                loginPendingUrl: updated.loginPendingUrl,
+                config: {
+                  ...prev.config,
+                  nextcloudLoginName: updated.config.nextcloudLoginName,
+                },
+              }
+            : updated;
+          commitWorkspaceOverview(merged, () => {});
+          return merged;
+        });
+      }
     } catch (err) {
       setError(toUserFacingError(err));
     }
