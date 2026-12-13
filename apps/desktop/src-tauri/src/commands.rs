@@ -64,7 +64,10 @@ pub struct WorkspaceOverview {
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateSettingsRequest {
-    pub nextcloud_url: String,
+    /// When `None`, the currently persisted `nextcloud_url` is preserved untouched so
+    /// unrelated theme/cache saves can never race with a canonical URL update from login.
+    #[serde(default)]
+    pub nextcloud_url: Option<String>,
     pub cache_limit_mb: u32,
     pub mcp_server_enabled: bool,
     pub theme: String,
@@ -169,8 +172,12 @@ pub async fn update_settings(
     state: State<'_, AppState>,
     input: UpdateSettingsRequest,
 ) -> Result<WorkspaceOverview, UserFacingError> {
-    let normalized_url =
-        normalize_server_url(&input.nextcloud_url).map_err(UserFacingError::from)?;
+    let requested_url = input
+        .nextcloud_url
+        .as_deref()
+        .map(normalize_server_url)
+        .transpose()
+        .map_err(UserFacingError::from)?;
 
     let theme = match input.theme.as_str() {
         "system" | "light" | "dark" => input.theme,
@@ -183,7 +190,8 @@ pub async fn update_settings(
             .lock()
             .map_err(|_| lock_error("Mutex poisoned while updating AppConfig"))?;
 
-        let server_changed = guard.nextcloud_url != normalized_url;
+        let next_url = requested_url.unwrap_or_else(|| guard.nextcloud_url.clone());
+        let server_changed = guard.nextcloud_url != next_url;
         let prev_server_and_user = if server_changed {
             guard
                 .nextcloud_login_name
@@ -193,7 +201,7 @@ pub async fn update_settings(
             None
         };
         let mut candidate = guard.clone();
-        candidate.nextcloud_url = normalized_url;
+        candidate.nextcloud_url = next_url;
         if server_changed {
             candidate.nextcloud_login_name = None;
             candidate.pinned_folders.clear();

@@ -168,8 +168,10 @@ export function SettingsView({
       Math.min(32768, Math.round(Number(cacheLimitInput)) || 2048),
     );
     setCacheLimitInput(String(parsedCacheLimit));
+    const urlEdited =
+      nextcloudUrl.trim() !== overview.config.nextcloudUrl.trim();
     const snapshot = {
-      nextcloudUrl,
+      nextcloudUrl: urlEdited ? nextcloudUrl : null,
       cacheLimitMb: parsedCacheLimit,
       mcpServerEnabled,
       theme,

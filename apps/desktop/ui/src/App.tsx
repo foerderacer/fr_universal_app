@@ -575,8 +575,6 @@ export function App() {
         if (serverChanged) {
           signOutGenRef.current += 1;
           setLoginPendingUrl(null);
-        } else {
-          setLoginPendingUrl(updated.loginPendingUrl);
         }
       }
       commitWorkspaceOverview(updated, setOverview);
@@ -600,8 +598,6 @@ export function App() {
         if (serverChanged) {
           signOutGenRef.current += 1;
           setLoginPendingUrl(null);
-        } else {
-          setLoginPendingUrl(updated.loginPendingUrl);
         }
       }
       commitWorkspaceOverview(updated, setOverview);

@@ -8,7 +8,7 @@ import type { InvokeOptions } from "@tauri-apps/api/core";
 /** Commands */
 export const commands = {
 	getWorkspaceOverview: (options?: InvokeOptions) => __TAURI_INVOKE<WorkspaceOverview_Serialize>("get_workspace_overview", undefined, options),
-	updateSettings: (input: UpdateSettingsRequest, options?: InvokeOptions) => __TAURI_INVOKE<WorkspaceOverview_Serialize>("update_settings", { input }, options),
+	updateSettings: (input: UpdateSettingsRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<WorkspaceOverview_Serialize>("update_settings", { input }, options),
 	resetNextcloudUrl: (options?: InvokeOptions) => __TAURI_INVOKE<WorkspaceOverview_Serialize>("reset_nextcloud_url", undefined, options),
 	startNextcloudLogin: (options?: InvokeOptions) => __TAURI_INVOKE<LoginStartResponse>("start_nextcloud_login", undefined, options),
 	pollNextcloudLogin: (options?: InvokeOptions) => __TAURI_INVOKE<LoginPollStatusResponse_Serialize>("poll_nextcloud_login", undefined, options),
@@ -1182,8 +1182,27 @@ export type UpdateSafetyStatus = {
 };
 
 /**  Partial update payload submitted from the Settings screen. */
-export type UpdateSettingsRequest = {
-	nextcloudUrl: string,
+export type UpdateSettingsRequest = UpdateSettingsRequest_Serialize | UpdateSettingsRequest_Deserialize;
+
+/**  Partial update payload submitted from the Settings screen. */
+export type UpdateSettingsRequest_Deserialize = {
+	/**
+	 *  When `None`, the currently persisted `nextcloud_url` is preserved untouched so
+	 *  unrelated theme/cache saves can never race with a canonical URL update from login.
+	 */
+	nextcloudUrl?: string | null,
+	cacheLimitMb: number,
+	mcpServerEnabled: boolean,
+	theme: string,
+};
+
+/**  Partial update payload submitted from the Settings screen. */
+export type UpdateSettingsRequest_Serialize = {
+	/**
+	 *  When `None`, the currently persisted `nextcloud_url` is preserved untouched so
+	 *  unrelated theme/cache saves can never race with a canonical URL update from login.
+	 */
+	nextcloudUrl: string | null,
 	cacheLimitMb: number,
 	mcpServerEnabled: boolean,
 	theme: string,
