@@ -95,5 +95,21 @@ describe("MarkdownEditor with real TipTap instance", () => {
     expect(dirtyStates.includes(true)).toBe(false);
     expect(mocks.saveMarkdownDraft).not.toHaveBeenCalled();
     expect(host.textContent).toContain("Unsaved local draft");
+
+    // Pressing Ctrl+S on an untouched document MUST NOT submit server content
+    // (which would delete the recoverable draft on the backend).
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "s",
+          ctrlKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(mocks.saveMarkdownFile).not.toHaveBeenCalled();
+    expect(mocks.saveMarkdownDraft).not.toHaveBeenCalled();
+    expect(host.textContent).toContain("Unsaved local draft");
   });
 });

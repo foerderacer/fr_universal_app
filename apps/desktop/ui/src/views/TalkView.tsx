@@ -256,18 +256,31 @@ export function TalkView({
   const previewEditorDirtyRef = useRef(false);
   previewEditorDirtyRef.current = previewEditorDirty;
   const previewFlushDraftRef = useRef<(() => Promise<boolean>) | null>(null);
+  const previewNavFlushSeqRef = useRef(0);
   const handleRegisterPreviewFlushDraft = useCallback(
     (flush: (() => Promise<boolean>) | null) => {
       previewFlushDraftRef.current = flush;
     },
     [],
   );
+  const cancelPendingPreviewNav = useCallback(() => {
+    previewNavFlushSeqRef.current += 1;
+    setPendingPreviewNavAction(null);
+    setFlushingPreviewDraft(false);
+  }, []);
+  useEffect(() => {
+    return () => {
+      previewNavFlushSeqRef.current += 1;
+    };
+  }, []);
   const guardUnsavedPreviewEditor = useCallback(
     (action: () => void) => {
       if (
         previewEditorDirtyRef.current &&
         previewItemRef.current?.previewKind === "markdown"
       ) {
+        previewNavFlushSeqRef.current += 1;
+        setFlushingPreviewDraft(false);
         setPendingPreviewNavAction(() => action);
         return;
       }
@@ -278,8 +291,10 @@ export function TalkView({
   const handleConfirmPendingPreviewNav = useCallback(async () => {
     const fn = pendingPreviewNavAction;
     if (!fn) return;
+    const seq = ++previewNavFlushSeqRef.current;
     if (previewDraftPersistFailed) {
       setPendingPreviewNavAction(null);
+      setFlushingPreviewDraft(false);
       fn();
       return;
     }
@@ -291,12 +306,15 @@ export function TalkView({
     setFlushingPreviewDraft(true);
     try {
       const persisted = await flush();
+      if (previewNavFlushSeqRef.current !== seq) return;
       if (persisted) {
         setPendingPreviewNavAction(null);
         fn();
       }
     } finally {
-      setFlushingPreviewDraft(false);
+      if (previewNavFlushSeqRef.current === seq) {
+        setFlushingPreviewDraft(false);
+      }
     }
   }, [pendingPreviewNavAction, previewDraftPersistFailed]);
   const resolveFileReqSeqRef = useRef<number>(0);
@@ -403,9 +421,7 @@ export function TalkView({
         }
         if (pendingPreviewNavAction) {
           e.preventDefault();
-          if (!flushingPreviewDraft) {
-            setPendingPreviewNavAction(null);
-          }
+          cancelPendingPreviewNav();
           return;
         }
         if (editingMsg) {
@@ -487,7 +503,7 @@ export function TalkView({
     showFilePicker,
     showNewRoomModal,
     pendingPreviewNavAction,
-    flushingPreviewDraft,
+    cancelPendingPreviewNav,
     guardUnsavedPreviewEditor,
     selectedToken,
     confirmDeleteMsgId,
@@ -597,6 +613,7 @@ export function TalkView({
 
   useEffect(() => {
     resolveFileReqSeqRef.current += 1;
+    previewNavFlushSeqRef.current += 1;
     setPreviewItem(null);
     setPreviewFileRef(null);
     setResolvingFileRef(null);
@@ -604,6 +621,7 @@ export function TalkView({
     setPreviewEditorDirty(false);
     setPreviewDraftPersistFailed(false);
     setPendingPreviewNavAction(null);
+    setFlushingPreviewDraft(false);
     setAccessDeniedFile(null);
     setReplyTo(null);
     setEditingMsg(null);
@@ -1588,9 +1606,8 @@ export function TalkView({
                 <button
                   type="button"
                   autoFocus
-                  disabled={flushingPreviewDraft}
-                  onClick={() => setPendingPreviewNavAction(null)}
-                  className="rounded border border-[var(--border-strong)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                  onClick={cancelPendingPreviewNav}
+                  className="rounded border border-[var(--border-strong)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                 >
                   Stay
                 </button>

@@ -760,4 +760,109 @@ describe("File identity, draft recovery, and stale-request guards", () => {
       "9981",
     );
   });
+
+  it("ignores stale deferred close flush after cancellation and target switch to another file", async () => {
+    let resolveFlushA!: () => void;
+    mocks.readMarkdownFile.mockImplementation((p: string) =>
+      Promise.resolve({
+        path: p,
+        name: p.split("/").pop() ?? "doc.md",
+        content: `# Content of ${p}`,
+        etag: p.includes("a.md") ? "etag-a" : "etag-b",
+        draft: null,
+      }),
+    );
+    mocks.saveMarkdownDraft.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveFlushA = resolve;
+        }),
+    );
+
+    const itemA: FileItemView_Serialize = {
+      ...makeItem("101", "/Projects/a.md"),
+      previewKind: "markdown",
+      editable: true,
+    };
+    const itemB: FileItemView_Serialize = {
+      ...makeItem("202", "/Projects/b.md"),
+      previewKind: "markdown",
+      editable: true,
+    };
+    const onClose = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <FilePreviewPane
+          item={itemA}
+          expectedFileId="101"
+          expanded={false}
+          onToggleExpand={() => {}}
+          onClose={onClose}
+          onRefreshFolder={() => {}}
+        />,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const rawBtn = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Raw Markdown mode"]',
+    );
+    await act(async () => {
+      rawBtn!.click();
+    });
+    const textarea = host.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="Raw Markdown source"]',
+    );
+    await act(async () => {
+      setNativeTextareaValue(textarea!, "# Unsaved A");
+    });
+
+    // Click Close -> opens standalone close confirmation, then click "Close & keep draft" (flush stays pending).
+    const closeBtn = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Close preview"]',
+    );
+    await act(async () => {
+      closeBtn!.click();
+    });
+    const confirmBanner = host.querySelector<HTMLElement>(
+      '[role="alert"][aria-label="Confirm closing unsaved note"]',
+    );
+    expect(confirmBanner).not.toBeNull();
+    const confirmCloseBtn = Array.from(
+      confirmBanner!.querySelectorAll("button"),
+    ).find((b) => b.textContent?.includes("Close & keep draft"));
+    await act(async () => {
+      confirmCloseBtn!.click();
+    });
+
+    // Cancel via "Keep editing" and switch the unkeyed pane to File B while A's flush is still pending.
+    const keepEditingBtn = Array.from(
+      confirmBanner!.querySelectorAll("button"),
+    ).find((b) => b.textContent?.includes("Keep editing"));
+    expect(keepEditingBtn).toBeDefined();
+    await act(async () => {
+      keepEditingBtn!.click();
+    });
+    await act(async () => {
+      root.render(
+        <FilePreviewPane
+          item={itemB}
+          expectedFileId="202"
+          expanded={false}
+          onToggleExpand={() => {}}
+          onClose={onClose}
+          onRefreshFolder={() => {}}
+        />,
+      );
+    });
+
+    // Resolving A's stale flush MUST NOT invoke onClose on B.
+    await act(async () => {
+      resolveFlushA();
+    });
+    expect(onClose).not.toHaveBeenCalled();
+  });
 });

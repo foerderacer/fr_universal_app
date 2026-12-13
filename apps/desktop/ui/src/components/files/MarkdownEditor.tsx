@@ -566,8 +566,10 @@ export function MarkdownEditor({
 
   const handleSave = useCallback(
     async (forceOverwrite = false) => {
-      if (!forceOverwrite && !etag) {
-        setConflictOpen(true);
+      if (!forceOverwrite && (!etag || !latestDraftRef.current.dirty)) {
+        if (!etag) {
+          setConflictOpen(true);
+        }
         return;
       }
       const targetKey = `${path}\0${expectedFileId ?? ""}`;
@@ -792,14 +794,14 @@ export function MarkdownEditor({
           return;
         }
         e.preventDefault();
-        if (!saving && !loading && etag) {
+        if (!saving && !loading && dirty && etag) {
           void handleSave(false);
         }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleSave, saving, loading, etag]);
+  }, [handleSave, saving, loading, dirty, etag]);
 
   async function handleSaveCopy() {
     const targetKey = `${path}\0${expectedFileId ?? ""}`;

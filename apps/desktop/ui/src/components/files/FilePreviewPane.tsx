@@ -118,12 +118,21 @@ export function FilePreviewPane({
   const confirmDiscardCloseRef = useRef(false);
   confirmDiscardCloseRef.current = confirmDiscardClose;
   const nativeOpenSeqRef = useRef(0);
+  const closeFlushSeqRef = useRef(0);
+
+  const cancelPendingClose = useCallback(() => {
+    closeFlushSeqRef.current += 1;
+    setConfirmDiscardClose(false);
+    setFlushingCloseDraft(false);
+  }, []);
 
   const handleMarkdownDirtyChange = useCallback((dirty: boolean) => {
     markdownDirtyRef.current = dirty;
     setMarkdownDirty(dirty);
     if (!dirty) {
+      closeFlushSeqRef.current += 1;
       setConfirmDiscardClose(false);
+      setFlushingCloseDraft(false);
     }
     onDirtyChangeRef.current?.(dirty);
   }, []);
@@ -163,8 +172,10 @@ export function FilePreviewPane({
   requestCloseRef.current = requestClose;
 
   const handleConfirmClose = async () => {
+    const seq = ++closeFlushSeqRef.current;
     if (markdownDraftPersistFailedRef.current) {
       setConfirmDiscardClose(false);
+      setFlushingCloseDraft(false);
       onCloseRef.current();
       return;
     }
@@ -176,12 +187,15 @@ export function FilePreviewPane({
     setFlushingCloseDraft(true);
     try {
       const persisted = await flush();
+      if (closeFlushSeqRef.current !== seq) return;
       if (persisted) {
         setConfirmDiscardClose(false);
         onCloseRef.current();
       }
     } finally {
-      setFlushingCloseDraft(false);
+      if (closeFlushSeqRef.current === seq) {
+        setFlushingCloseDraft(false);
+      }
     }
   };
 
@@ -191,7 +205,7 @@ export function FilePreviewPane({
       if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
       if (confirmDiscardCloseRef.current) {
         e.preventDefault();
-        setConfirmDiscardClose(false);
+        cancelPendingClose();
         return;
       }
       if (hasActiveOverlay()) {
@@ -205,14 +219,16 @@ export function FilePreviewPane({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [cancelPendingClose]);
 
   useEffect(() => {
     nativeOpenSeqRef.current += 1;
+    closeFlushSeqRef.current += 1;
     setOpeningNative(false);
     setError(null);
     setExecConfirmWarning(null);
     setConfirmDiscardClose(false);
+    setFlushingCloseDraft(false);
     setImageZoom(1);
     setImageRotation(0);
     markdownDirtyRef.current = false;
@@ -225,6 +241,7 @@ export function FilePreviewPane({
       setLoading(false);
       return () => {
         nativeOpenSeqRef.current += 1;
+        closeFlushSeqRef.current += 1;
       };
     }
 
@@ -253,6 +270,7 @@ export function FilePreviewPane({
     return () => {
       cancelled = true;
       nativeOpenSeqRef.current += 1;
+      closeFlushSeqRef.current += 1;
     };
   }, [item.entry.path, expectedFileId, isMarkdown, onDirtyChange]);
 
@@ -386,7 +404,7 @@ export function FilePreviewPane({
                 <div className="mt-2.5 flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => setConfirmDiscardClose(false)}
+                    onClick={cancelPendingClose}
                     className="rounded-md border border-[var(--border-strong)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                   >
                     Keep editing

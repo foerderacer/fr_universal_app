@@ -273,12 +273,25 @@ export function FilesView({
   );
   const [flushingEditorDraft, setFlushingEditorDraft] = useState(false);
   const editorFlushDraftRef = useRef<(() => Promise<boolean>) | null>(null);
+  const navFlushSeqRef = useRef(0);
   const handleRegisterEditorFlushDraft = useCallback(
     (flush: (() => Promise<boolean>) | null) => {
       editorFlushDraftRef.current = flush;
     },
     [],
   );
+  const cancelPendingNav = useCallback(() => {
+    navFlushSeqRef.current += 1;
+    setPendingNavAction(null);
+    setFlushingEditorDraft(false);
+  }, []);
+  useEffect(() => {
+    navFlushSeqRef.current += 1;
+    setFlushingEditorDraft(false);
+    return () => {
+      navFlushSeqRef.current += 1;
+    };
+  }, [selectedFile?.entry.path]);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const singleKeyEnabled = useSingleKeyShortcutsEnabled();
@@ -288,6 +301,8 @@ export function FilesView({
   const guardUnsavedEditor = useCallback(
     (action: () => void) => {
       if (editorDirty && selectedFile?.previewKind === "markdown") {
+        navFlushSeqRef.current += 1;
+        setFlushingEditorDraft(false);
         setPendingNavAction(() => action);
         return;
       }
@@ -299,8 +314,10 @@ export function FilesView({
   const handleConfirmPendingNav = useCallback(async () => {
     const fn = pendingNavAction;
     if (!fn) return;
+    const seq = ++navFlushSeqRef.current;
     if (editorDraftPersistFailed) {
       setPendingNavAction(null);
+      setFlushingEditorDraft(false);
       fn();
       return;
     }
@@ -312,12 +329,15 @@ export function FilesView({
     setFlushingEditorDraft(true);
     try {
       const persisted = await flush();
+      if (navFlushSeqRef.current !== seq) return;
       if (persisted) {
         setPendingNavAction(null);
         fn();
       }
     } finally {
-      setFlushingEditorDraft(false);
+      if (navFlushSeqRef.current === seq) {
+        setFlushingEditorDraft(false);
+      }
     }
   }, [pendingNavAction, editorDraftPersistFailed]);
 
@@ -398,9 +418,7 @@ export function FilesView({
           e.preventDefault();
           e.stopPropagation();
           e.stopImmediatePropagation();
-          if (!flushingEditorDraft) {
-            setPendingNavAction(null);
-          }
+          cancelPendingNav();
           return;
         }
         if (renamingItem) {
@@ -508,7 +526,7 @@ export function FilesView({
     return () => window.removeEventListener("keydown", onKey);
   }, [
     pendingNavAction,
-    flushingEditorDraft,
+    cancelPendingNav,
     renamingItem,
     newItemMode,
     pendingDelete,
@@ -1292,9 +1310,8 @@ export function FilesView({
                 <button
                   type="button"
                   autoFocus
-                  disabled={flushingEditorDraft}
-                  onClick={() => setPendingNavAction(null)}
-                  className="rounded border border-[var(--border-strong)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                  onClick={cancelPendingNav}
+                  className="rounded border border-[var(--border-strong)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                 >
                   Stay
                 </button>
