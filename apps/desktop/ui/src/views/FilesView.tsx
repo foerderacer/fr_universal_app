@@ -266,6 +266,8 @@ export function FilesView({
     bytes: Uint8Array;
   } | null>(null);
   const [editorDirty, setEditorDirty] = useState(false);
+  const [editorDraftPersistFailed, setEditorDraftPersistFailed] =
+    useState(false);
   const [pendingNavAction, setPendingNavAction] = useState<(() => void) | null>(
     null,
   );
@@ -292,6 +294,7 @@ export function FilesView({
         setSelectedFile(null);
         setPreviewExpanded(false);
         setEditorDirty(false);
+        setEditorDraftPersistFailed(false);
         setCategoryFilter("all");
         setCurrentPath(targetPath);
       });
@@ -316,6 +319,7 @@ export function FilesView({
       }
       guardUnsavedEditor(() => {
         setEditorDirty(false);
+        setEditorDraftPersistFailed(false);
         setSelectedFile(item);
         onSetInspectorOpen(true);
       });
@@ -668,6 +672,7 @@ export function FilesView({
       if (selectedFile?.entry.path === item.entry.path) {
         setSelectedFile(null);
         setEditorDirty(false);
+        setEditorDraftPersistFailed(false);
       }
       await loadDirectory(currentPath);
     } catch (err) {
@@ -1003,11 +1008,13 @@ export function FilesView({
           setSelectedFile(null);
           setPreviewExpanded(false);
           setEditorDirty(false);
+          setEditorDraftPersistFailed(false);
           onSetInspectorOpen(false);
         })
       }
       onRefreshFolder={() => void loadDirectory(currentPath)}
       onDirtyChange={setEditorDirty}
+      onDraftPersistFailedChange={setEditorDraftPersistFailed}
       onOpenInDocs={onOpenInDocs}
     />
   ) : (
@@ -1256,7 +1263,9 @@ export function FilesView({
             className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] px-4 py-2 text-xs text-[var(--text-primary)]"
           >
             <span>
-              Unsaved edits in Markdown note. A local draft will be kept.
+              {editorDraftPersistFailed
+                ? "Local draft storage failed — leaving now will permanently discard your unsaved Markdown edits."
+                : "Unsaved edits in Markdown note. A local draft will be kept."}
             </span>
             <div className="flex items-center gap-1.5">
               <button
@@ -1268,7 +1277,9 @@ export function FilesView({
                 }}
                 className="rounded bg-[var(--status-warning)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-warning-fg)]"
               >
-                Leave &amp; keep draft
+                {editorDraftPersistFailed
+                  ? "Discard & leave"
+                  : "Leave & keep draft"}
               </button>
               <button
                 type="button"

@@ -59,6 +59,7 @@ interface MarkdownEditorProps {
   expectedFileId?: string | null;
   onSaved?: (newPath: string) => void;
   onDirtyChange?: (dirty: boolean) => void;
+  onDraftPersistFailedChange?: (failed: boolean) => void;
   onIdentityError?: (
     error: UserFacingError,
     sourceFileId?: string | null,
@@ -164,6 +165,7 @@ export function MarkdownEditor({
   expectedFileId = null,
   onSaved,
   onDirtyChange,
+  onDraftPersistFailedChange,
   onIdentityError,
 }: MarkdownEditorProps) {
   const [doc, setDoc] = useState<MarkdownDocument_Serialize | null>(null);
@@ -249,6 +251,8 @@ export function MarkdownEditor({
   const syncingFromExternal = useRef(false);
   const renderSeqRef = useRef(0);
   const editVersionRef = useRef(0);
+  const mountedRef = useRef(true);
+  const loadedTargetKeyRef = useRef<string | null>(null);
   const latestDraftRef = useRef<{
     dirty: boolean;
     hasDoc: boolean;
@@ -268,20 +272,19 @@ export function MarkdownEditor({
   });
 
   useEffect(() => {
-    latestDraftRef.current = {
-      dirty,
-      hasDoc: Boolean(doc),
-      draftPersistFailed,
-      path,
-      expectedFileId,
-      markdown,
-      etag,
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
     };
-  }, [dirty, doc, draftPersistFailed, path, expectedFileId, markdown, etag]);
+  }, []);
 
   useEffect(() => {
     onDirtyChange?.(dirty);
   }, [dirty, onDirtyChange]);
+
+  useEffect(() => {
+    onDraftPersistFailedChange?.(draftPersistFailed);
+  }, [draftPersistFailed, onDraftPersistFailedChange]);
 
   const editor = useEditor({
     extensions: [
@@ -302,6 +305,11 @@ export function MarkdownEditor({
       if (syncingFromExternal.current) return;
       const md = turndown.turndown(ed.getHTML());
       editVersionRef.current += 1;
+      latestDraftRef.current = {
+        ...latestDraftRef.current,
+        markdown: md,
+        dirty: true,
+      };
       setMarkdown(md);
       setDirty(true);
     },
@@ -335,19 +343,45 @@ export function MarkdownEditor({
   const loadDocument = useCallback(async () => {
     const seq = ++loadSeqRef.current;
     const reqExpectedFileId = expectedFileId;
+    const targetKey = `${path}\0${reqExpectedFileId ?? ""}`;
     editVersionRef.current = 0;
+    loadedTargetKeyRef.current = null;
+    latestDraftRef.current = {
+      dirty: false,
+      hasDoc: false,
+      draftPersistFailed: false,
+      path,
+      expectedFileId: reqExpectedFileId,
+      markdown: "",
+      etag: null,
+    };
+    setDoc(null);
+    setMarkdown("");
+    setEtag(null);
+    setDirty(false);
     setLoading(true);
     setSaving(false);
     setError(null);
     setConflictOpen(false);
     setIdentityMismatchOpen(false);
     setDraftPersistFailed(false);
+    setDraftNotice(null);
     setConfirmOverwrite(false);
     setConfirmDiscardDraft(false);
     try {
       const loaded = await readMarkdownFile(path, reqExpectedFileId);
       if (loadSeqRef.current !== seq) return;
       editVersionRef.current = 0;
+      loadedTargetKeyRef.current = targetKey;
+      latestDraftRef.current = {
+        dirty: false,
+        hasDoc: true,
+        draftPersistFailed: false,
+        path,
+        expectedFileId: reqExpectedFileId,
+        markdown: loaded.content,
+        etag: loaded.etag,
+      };
       setDoc(loaded);
       setMarkdown(loaded.content);
       setEtag(loaded.etag);
@@ -378,17 +412,23 @@ export function MarkdownEditor({
   }, [loadDocument]);
 
   useEffect(() => {
-    if (!dirty || !doc) return;
     const targetKey = `${path}\0${expectedFileId ?? ""}`;
+    if (!dirty || !doc || loadedTargetKeyRef.current !== targetKey) return;
     const handle = window.setTimeout(() => {
       void saveMarkdownDraft(path, markdown, etag, expectedFileId)
         .then(() => {
-          if (activeTargetKeyRef.current !== targetKey) return;
+          if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) {
+            return;
+          }
+          latestDraftRef.current.draftPersistFailed = false;
           setDraftPersistFailed(false);
           setDraftNotice("Draft saved");
         })
         .catch(() => {
-          if (activeTargetKeyRef.current !== targetKey) return;
+          if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) {
+            return;
+          }
+          latestDraftRef.current.draftPersistFailed = true;
           setDraftPersistFailed(true);
           setDraftNotice(null);
         });
@@ -399,7 +439,12 @@ export function MarkdownEditor({
   useEffect(() => {
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       const cur = latestDraftRef.current;
-      if (cur.dirty && cur.hasDoc) {
+      if (
+        cur.dirty &&
+        cur.hasDoc &&
+        cur.path === path &&
+        cur.expectedFileId === expectedFileId
+      ) {
         void saveMarkdownDraft(
           cur.path,
           cur.markdown,
@@ -416,7 +461,12 @@ export function MarkdownEditor({
     return () => {
       window.removeEventListener("beforeunload", onBeforeUnload);
       const cur = latestDraftRef.current;
-      if (cur.dirty && cur.hasDoc) {
+      if (
+        cur.dirty &&
+        cur.hasDoc &&
+        cur.path === path &&
+        cur.expectedFileId === expectedFileId
+      ) {
         void saveMarkdownDraft(
           cur.path,
           cur.markdown,
@@ -436,22 +486,47 @@ export function MarkdownEditor({
       const targetKey = `${path}\0${expectedFileId ?? ""}`;
       const reqExpectedFileId = expectedFileId;
       const submittedVersion = editVersionRef.current;
+      const submittedText = latestDraftRef.current.markdown;
       setSaving(true);
       setError(null);
       setSavedNotice(null);
       try {
         const res = await saveMarkdownFile(
           path,
-          markdown,
+          submittedText,
           etag,
           forceOverwrite,
           reqExpectedFileId,
         );
-        if (activeTargetKeyRef.current !== targetKey) return;
+        const sameDraftTarget =
+          latestDraftRef.current.path === path &&
+          latestDraftRef.current.expectedFileId === reqExpectedFileId;
+        const editedDuringSave =
+          sameDraftTarget && editVersionRef.current !== submittedVersion;
+        const isActive =
+          mountedRef.current && activeTargetKeyRef.current === targetKey;
+
+        if (!isActive) {
+          // Even if the editor unmounted mid-save, re-persist newer edits against the
+          // updated ETag so nothing can be lost to backend draft-cleanup races.
+          if (editedDuringSave) {
+            void saveMarkdownDraft(
+              path,
+              latestDraftRef.current.markdown,
+              res.etag,
+              reqExpectedFileId,
+            ).catch(() => {});
+          }
+          return;
+        }
+
+        latestDraftRef.current.etag = res.etag;
         setEtag(res.etag);
         setConflictOpen(false);
         setIdentityMismatchOpen(false);
-        if (editVersionRef.current === submittedVersion) {
+        if (!editedDuringSave) {
+          latestDraftRef.current.dirty = false;
+          latestDraftRef.current.draftPersistFailed = false;
           setDirty(false);
           setDraftNotice(null);
           setDraftPersistFailed(false);
@@ -459,41 +534,82 @@ export function MarkdownEditor({
         } else {
           // User kept typing while save was in flight: preserve dirty state and persist newer
           // edits against the updated base ETag so nothing can be silently lost.
+          latestDraftRef.current.dirty = true;
           setDirty(true);
           setSavedNotice("Saved earlier edits");
           const newerText = latestDraftRef.current.markdown;
           void saveMarkdownDraft(path, newerText, res.etag, reqExpectedFileId)
             .then(() => {
-              if (activeTargetKeyRef.current === targetKey) {
+              if (
+                mountedRef.current &&
+                activeTargetKeyRef.current === targetKey
+              ) {
+                latestDraftRef.current.draftPersistFailed = false;
                 setDraftPersistFailed(false);
                 setDraftNotice("Draft saved");
               }
             })
             .catch(() => {
-              if (activeTargetKeyRef.current === targetKey) {
+              if (
+                mountedRef.current &&
+                activeTargetKeyRef.current === targetKey
+              ) {
+                latestDraftRef.current.draftPersistFailed = true;
                 setDraftPersistFailed(true);
                 setDraftNotice(null);
               }
             });
         }
-        setTimeout(() => setSavedNotice(null), 2500);
+        setTimeout(() => {
+          if (mountedRef.current) setSavedNotice(null);
+        }, 2500);
         onSaved?.(res.path);
       } catch (err) {
-        if (activeTargetKeyRef.current !== targetKey) return;
         const uf = toUserFacingError(err);
+        const sameDraftTarget =
+          latestDraftRef.current.path === path &&
+          latestDraftRef.current.expectedFileId === reqExpectedFileId;
+        const isActive =
+          mountedRef.current && activeTargetKeyRef.current === targetKey;
+        const fallbackText = sameDraftTarget
+          ? latestDraftRef.current.markdown
+          : submittedText;
+
+        if (!isActive) {
+          if (
+            uf.code === "conflict" ||
+            (reqExpectedFileId &&
+              (uf.code === "not_found" || uf.code === "permission_denied"))
+          ) {
+            void saveMarkdownDraft(
+              path,
+              fallbackText,
+              etag,
+              reqExpectedFileId,
+            ).catch(() => {});
+          }
+          return;
+        }
+
         if (uf.code === "conflict") {
           try {
             await saveMarkdownDraft(
               path,
-              latestDraftRef.current.markdown,
+              fallbackText,
               etag,
               reqExpectedFileId,
             );
-            if (activeTargetKeyRef.current !== targetKey) return;
+            if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) {
+              return;
+            }
+            latestDraftRef.current.draftPersistFailed = false;
             setDraftPersistFailed(false);
             setDraftNotice("Draft saved");
           } catch {
-            if (activeTargetKeyRef.current !== targetKey) return;
+            if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) {
+              return;
+            }
+            latestDraftRef.current.draftPersistFailed = true;
             setDraftPersistFailed(true);
             setDraftNotice(null);
           }
@@ -505,15 +621,21 @@ export function MarkdownEditor({
           try {
             await saveMarkdownDraft(
               path,
-              latestDraftRef.current.markdown,
+              fallbackText,
               etag,
               reqExpectedFileId,
             );
-            if (activeTargetKeyRef.current !== targetKey) return;
+            if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) {
+              return;
+            }
+            latestDraftRef.current.draftPersistFailed = false;
             setDraftPersistFailed(false);
             setDraftNotice("Draft saved");
           } catch {
-            if (activeTargetKeyRef.current !== targetKey) return;
+            if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) {
+              return;
+            }
+            latestDraftRef.current.draftPersistFailed = true;
             setDraftPersistFailed(true);
             setDraftNotice(null);
           }
@@ -524,12 +646,12 @@ export function MarkdownEditor({
           setError(uf);
         }
       } finally {
-        if (activeTargetKeyRef.current === targetKey) {
+        if (mountedRef.current && activeTargetKeyRef.current === targetKey) {
           setSaving(false);
         }
       }
     },
-    [path, expectedFileId, markdown, etag, onSaved],
+    [path, expectedFileId, etag, onSaved],
   );
 
   const handleReloadAfterConflict = useCallback(async () => {
@@ -542,11 +664,17 @@ export function MarkdownEditor({
           etag,
           expectedFileId,
         );
-        if (activeTargetKeyRef.current !== targetKey) return;
+        if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) {
+          return;
+        }
+        latestDraftRef.current.draftPersistFailed = false;
         setDraftPersistFailed(false);
         setDraftNotice("Draft saved");
       } catch (err) {
-        if (activeTargetKeyRef.current !== targetKey) return;
+        if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) {
+          return;
+        }
+        latestDraftRef.current.draftPersistFailed = true;
         setDraftPersistFailed(true);
         setDraftNotice(null);
         setError(toUserFacingError(err));
@@ -576,12 +704,34 @@ export function MarkdownEditor({
     const targetKey = `${path}\0${expectedFileId ?? ""}`;
     const reqExpectedFileId = expectedFileId;
     const submittedVersion = editVersionRef.current;
+    const submittedText = latestDraftRef.current.markdown;
     setSaving(true);
     setError(null);
     try {
-      const res = await saveMarkdownCopy(path, markdown, reqExpectedFileId);
-      if (activeTargetKeyRef.current !== targetKey) return;
-      if (editVersionRef.current === submittedVersion) {
+      const res = await saveMarkdownCopy(path, submittedText, reqExpectedFileId);
+      const sameDraftTarget =
+        latestDraftRef.current.path === path &&
+        latestDraftRef.current.expectedFileId === reqExpectedFileId;
+      const editedDuringSave =
+        sameDraftTarget && editVersionRef.current !== submittedVersion;
+      const isActive =
+        mountedRef.current && activeTargetKeyRef.current === targetKey;
+
+      if (!isActive) {
+        if (editedDuringSave) {
+          void saveMarkdownDraft(
+            path,
+            latestDraftRef.current.markdown,
+            etag,
+            reqExpectedFileId,
+          ).catch(() => {});
+        }
+        return;
+      }
+
+      if (!editedDuringSave) {
+        latestDraftRef.current.dirty = false;
+        latestDraftRef.current.draftPersistFailed = false;
         setConflictOpen(false);
         setIdentityMismatchOpen(false);
         setDirty(false);
@@ -589,18 +739,27 @@ export function MarkdownEditor({
         setDraftPersistFailed(false);
         setSavedNotice("Saved copy");
       } else {
+        latestDraftRef.current.dirty = true;
         setDirty(true);
         setSavedNotice("Saved copy (earlier edits)");
         const newerText = latestDraftRef.current.markdown;
         void saveMarkdownDraft(path, newerText, etag, reqExpectedFileId)
           .then(() => {
-            if (activeTargetKeyRef.current === targetKey) {
+            if (
+              mountedRef.current &&
+              activeTargetKeyRef.current === targetKey
+            ) {
+              latestDraftRef.current.draftPersistFailed = false;
               setDraftPersistFailed(false);
               setDraftNotice("Draft saved");
             }
           })
           .catch(() => {
-            if (activeTargetKeyRef.current === targetKey) {
+            if (
+              mountedRef.current &&
+              activeTargetKeyRef.current === targetKey
+            ) {
+              latestDraftRef.current.draftPersistFailed = true;
               setDraftPersistFailed(true);
               setDraftNotice(null);
             }
@@ -608,10 +767,12 @@ export function MarkdownEditor({
       }
       onSaved?.(res.path);
     } catch (err) {
-      if (activeTargetKeyRef.current !== targetKey) return;
+      if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) {
+        return;
+      }
       setError(toUserFacingError(err));
     } finally {
-      if (activeTargetKeyRef.current === targetKey) {
+      if (mountedRef.current && activeTargetKeyRef.current === targetKey) {
         setSaving(false);
       }
     }
@@ -625,6 +786,12 @@ export function MarkdownEditor({
       draft.baseEtag && doc.etag && draft.baseEtag !== doc.etag,
     );
     editVersionRef.current += 1;
+    latestDraftRef.current = {
+      ...latestDraftRef.current,
+      markdown: draft.content,
+      etag: draft.baseEtag ?? null,
+      dirty: true,
+    };
     setMarkdown(draft.content);
     setEtag(draft.baseEtag ?? null);
     await applyMarkdownToEditor(draft.content);
@@ -663,7 +830,13 @@ export function MarkdownEditor({
           .run();
       } else {
         editVersionRef.current += 1;
-        setMarkdown((prev) => `${prev}\n\n![${file.name}](${relLink})\n`);
+        const next = `${latestDraftRef.current.markdown}\n\n![${file.name}](${relLink})\n`;
+        latestDraftRef.current = {
+          ...latestDraftRef.current,
+          markdown: next,
+          dirty: true,
+        };
+        setMarkdown(next);
         setDirty(true);
       }
     } catch (err) {
@@ -1062,8 +1235,14 @@ export function MarkdownEditor({
             aria-label="Raw Markdown source"
             value={markdown}
             onChange={(e) => {
+              const next = e.target.value;
               editVersionRef.current += 1;
-              setMarkdown(e.target.value);
+              latestDraftRef.current = {
+                ...latestDraftRef.current,
+                markdown: next,
+                dirty: true,
+              };
+              setMarkdown(next);
               setDirty(true);
             }}
             spellCheck={false}

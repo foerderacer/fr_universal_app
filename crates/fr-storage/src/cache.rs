@@ -563,7 +563,7 @@ impl CacheStore {
         let deleted = conn
             .execute(
                 "DELETE FROM markdown_drafts
-                 WHERE draft_key = ?1 AND (content = ?2 OR updated_at_ms <= ?3)",
+                 WHERE draft_key = ?1 AND (content = ?2 OR updated_at_ms < ?3)",
                 params![draft_key, expected_content, saved_at_ms],
             )
             .map_err(sqlite_err)?;
@@ -1233,11 +1233,24 @@ mod tests {
                 )
                 .unwrap()
         );
+        let kept = cache
+            .get_markdown_draft(scope, &path)
+            .unwrap()
+            .expect("newer draft should remain");
+        assert_eq!(kept.content, "v2 newer edits");
+
+        // Same-millisecond draft with different content MUST also be preserved.
+        let same_ms = kept.updated_at_ms as i64;
+        assert!(
+            !cache
+                .delete_markdown_draft_if_not_newer(scope, &path, "v1 uploaded snapshot", same_ms,)
+                .unwrap()
+        );
         assert_eq!(
             cache
                 .get_markdown_draft(scope, &path)
                 .unwrap()
-                .unwrap()
+                .expect("same-ms differing draft should remain")
                 .content,
             "v2 newer edits"
         );

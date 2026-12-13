@@ -225,6 +225,12 @@ export function TalkView({
   const [resolvingFileRef, setResolvingFileRef] =
     useState<TalkFileReference_Serialize | null>(null);
   const [previewExpanded, setPreviewExpanded] = useState(false);
+  const [previewEditorDirty, setPreviewEditorDirty] = useState(false);
+  const [previewDraftPersistFailed, setPreviewDraftPersistFailed] =
+    useState(false);
+  const [pendingPreviewNavAction, setPendingPreviewNavAction] = useState<
+    (() => void) | null
+  >(null);
   const [accessDeniedFile, setAccessDeniedFile] =
     useState<TalkFileReference_Serialize | null>(null);
 
@@ -246,6 +252,21 @@ export function TalkView({
   previewFileRefRef.current = previewFileRef;
   const previewItemRef = useRef<FileItemView_Serialize | null>(null);
   previewItemRef.current = previewItem;
+  const previewEditorDirtyRef = useRef(false);
+  previewEditorDirtyRef.current = previewEditorDirty;
+  const guardUnsavedPreviewEditor = useCallback(
+    (action: () => void) => {
+      if (
+        previewEditorDirtyRef.current &&
+        previewItemRef.current?.previewKind === "markdown"
+      ) {
+        setPendingPreviewNavAction(() => action);
+        return;
+      }
+      action();
+    },
+    [],
+  );
   const resolveFileReqSeqRef = useRef<number>(0);
   const selectedTokenRef = useRef<string | null>(null);
   selectedTokenRef.current = selectedToken;
@@ -302,6 +323,14 @@ export function TalkView({
       if (!activeRef || !activeItem) return;
       // Ignore stale asynchronous errors emitted after the user switched to another file.
       if (sourceFileId && sourceFileId !== activeItem.entry.id) return;
+      // Never tear down an open Markdown editor with unsaved edits; let the editor's
+      // in-place identity-mismatch recovery banner protect the user's changes.
+      if (
+        activeItem.previewKind === "markdown" &&
+        previewEditorDirtyRef.current
+      ) {
+        return;
+      }
       if (
         previewErr.code === "not_found" ||
         previewErr.code === "permission_denied"
@@ -310,6 +339,8 @@ export function TalkView({
         setPreviewItem(null);
         setPreviewFileRef(null);
         setPreviewExpanded(false);
+        setPreviewEditorDirty(false);
+        setPreviewDraftPersistFailed(false);
       } else if (previewErr.code === "auth_required") {
         setError(previewErr);
       }
@@ -336,6 +367,11 @@ export function TalkView({
       }
       if (e.key === "Escape") {
         if (e.defaultPrevented || document.querySelector('[role="tooltip"]')) {
+          return;
+        }
+        if (pendingPreviewNavAction) {
+          e.preventDefault();
+          setPendingPreviewNavAction(null);
           return;
         }
         if (editingMsg) {
@@ -400,12 +436,15 @@ export function TalkView({
               ? 0
               : curIdx - 1;
         const nextToken = list[nextIdx].token;
-        setSelectedToken(nextToken);
-        const btn = document.querySelector<HTMLElement>(
-          `button[data-room-token="${CSS.escape(nextToken)}"]`,
-        );
-        btn?.focus({ preventScroll: false });
-        btn?.scrollIntoView({ block: "nearest" });
+        if (nextToken === selectedToken) return;
+        guardUnsavedPreviewEditor(() => {
+          setSelectedToken(nextToken);
+          const btn = document.querySelector<HTMLElement>(
+            `button[data-room-token="${CSS.escape(nextToken)}"]`,
+          );
+          btn?.focus({ preventScroll: false });
+          btn?.scrollIntoView({ block: "nearest" });
+        });
       }
     };
     window.addEventListener("keydown", handleKeyDown);
@@ -413,6 +452,8 @@ export function TalkView({
   }, [
     showFilePicker,
     showNewRoomModal,
+    pendingPreviewNavAction,
+    guardUnsavedPreviewEditor,
     selectedToken,
     confirmDeleteMsgId,
     editingMsg,
@@ -514,6 +555,9 @@ export function TalkView({
     setPreviewFileRef(null);
     setResolvingFileRef(null);
     setPreviewExpanded(false);
+    setPreviewEditorDirty(false);
+    setPreviewDraftPersistFailed(false);
+    setPendingPreviewNavAction(null);
     setAccessDeniedFile(null);
     setReplyTo(null);
     setEditingMsg(null);
@@ -881,7 +925,7 @@ export function TalkView({
     }
   }
 
-  async function handleOpenFileReference(fileRef: TalkFileReference_Serialize) {
+  async function openFileReferenceNow(fileRef: TalkFileReference_Serialize) {
     const seq = ++resolveFileReqSeqRef.current;
     const roomToken = selectedTokenRef.current;
     setAccessDeniedFile(null);
@@ -889,6 +933,8 @@ export function TalkView({
     setPreviewItem(null);
     setPreviewFileRef(null);
     setPreviewExpanded(false);
+    setPreviewEditorDirty(false);
+    setPreviewDraftPersistFailed(false);
     setResolvingFileRef(fileRef);
     onSetInspectorOpen(true);
 
@@ -927,6 +973,12 @@ export function TalkView({
         setResolvingFileRef(null);
       }
     }
+  }
+
+  function handleOpenFileReference(fileRef: TalkFileReference_Serialize) {
+    guardUnsavedPreviewEditor(() => {
+      void openFileReferenceNow(fileRef);
+    });
   }
 
   async function handleCopyMessage(msg: TalkMessage_Serialize) {
@@ -1074,7 +1126,10 @@ export function TalkView({
               ? 0
               : -1
           }
-          onClick={() => setSelectedToken(room.token)}
+          onClick={() => {
+            if (room.token === selectedToken) return;
+            guardUnsavedPreviewEditor(() => setSelectedToken(room.token));
+          }}
           onKeyDown={(e) => {
             if (e.key === "ArrowDown" || e.key === "ArrowUp") {
               const list = filteredRoomsRef.current;
@@ -1087,12 +1142,14 @@ export function TalkView({
               if (nextIdx !== idx) {
                 e.preventDefault();
                 const nextToken = list[nextIdx].token;
-                setSelectedToken(nextToken);
-                const btn = document.querySelector<HTMLElement>(
-                  `button[data-room-token="${CSS.escape(nextToken)}"]`,
-                );
-                btn?.focus({ preventScroll: false });
-                btn?.scrollIntoView({ block: "nearest" });
+                guardUnsavedPreviewEditor(() => {
+                  setSelectedToken(nextToken);
+                  const btn = document.querySelector<HTMLElement>(
+                    `button[data-room-token="${CSS.escape(nextToken)}"]`,
+                  );
+                  btn?.focus({ preventScroll: false });
+                  btn?.scrollIntoView({ block: "nearest" });
+                });
               }
             }
           }}
@@ -1260,14 +1317,20 @@ export function TalkView({
       expectedFileId={previewItem.entry.id}
       expanded={previewExpanded}
       onToggleExpand={() => setPreviewExpanded((prev) => !prev)}
-      onClose={() => {
-        resolveFileReqSeqRef.current += 1;
-        setPreviewItem(null);
-        setPreviewFileRef(null);
-        setResolvingFileRef(null);
-        setPreviewExpanded(false);
-      }}
+      onClose={() =>
+        guardUnsavedPreviewEditor(() => {
+          resolveFileReqSeqRef.current += 1;
+          setPreviewItem(null);
+          setPreviewFileRef(null);
+          setResolvingFileRef(null);
+          setPreviewExpanded(false);
+          setPreviewEditorDirty(false);
+          setPreviewDraftPersistFailed(false);
+        })
+      }
       onRefreshFolder={() => {}}
+      onDirtyChange={setPreviewEditorDirty}
+      onDraftPersistFailedChange={setPreviewDraftPersistFailed}
       onPreviewError={handlePreviewError}
     />
   ) : (
@@ -1446,6 +1509,42 @@ export function TalkView({
 
         {notice && (
           <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />
+        )}
+
+        {pendingPreviewNavAction && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] px-4 py-2 text-xs text-[var(--text-primary)]"
+          >
+            <span>
+              {previewDraftPersistFailed
+                ? "Local draft storage failed — leaving now will permanently discard your unsaved Markdown edits."
+                : "Unsaved edits in Markdown note. A local draft will be kept."}
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  const fn = pendingPreviewNavAction;
+                  setPendingPreviewNavAction(null);
+                  fn();
+                }}
+                className="rounded bg-[var(--status-warning)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-warning-fg)]"
+              >
+                {previewDraftPersistFailed
+                  ? "Discard & leave"
+                  : "Leave & keep draft"}
+              </button>
+              <button
+                type="button"
+                autoFocus
+                onClick={() => setPendingPreviewNavAction(null)}
+                className="rounded border border-[var(--border-strong)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+              >
+                Stay
+              </button>
+            </div>
+          </div>
         )}
 
         {accessDeniedFile && (

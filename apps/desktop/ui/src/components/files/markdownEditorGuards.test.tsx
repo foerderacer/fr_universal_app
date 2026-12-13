@@ -302,4 +302,244 @@ describe("File identity, draft recovery, and stale-request guards", () => {
     });
     expect(openBtn!.disabled).toBe(false);
   });
+
+  it("does not leak File A edits into File B draft on unkeyed MarkdownEditor switch", async () => {
+    vi.useFakeTimers();
+    try {
+      let resolveSecondRead!: (doc: {
+        path: string;
+        name: string;
+        content: string;
+        etag: string;
+        draft: null;
+      }) => void;
+      mocks.readMarkdownFile.mockImplementation((p: string) => {
+        if (p === "/Projects/a.md") {
+          return Promise.resolve({
+            path: "/Projects/a.md",
+            name: "a.md",
+            content: "# File A",
+            etag: "etag-a",
+            draft: null,
+          });
+        }
+        return new Promise((resolve) => {
+          resolveSecondRead = resolve;
+        });
+      });
+
+      await act(async () => {
+        root.render(<MarkdownEditor path="/Projects/a.md" expectedFileId="10" />);
+      });
+
+      const rawBtn = host.querySelector<HTMLButtonElement>(
+        'button[aria-label="Raw Markdown mode"]',
+      );
+      await act(async () => {
+        rawBtn!.click();
+      });
+      const textarea = host.querySelector<HTMLTextAreaElement>(
+        'textarea[aria-label="Raw Markdown source"]',
+      );
+      await act(async () => {
+        setNativeTextareaValue(textarea!, "# Unsaved edits in A");
+      });
+
+      // Switch unkeyed MarkdownEditor to slow-loading File B.
+      await act(async () => {
+        root.render(<MarkdownEditor path="/Projects/b.md" expectedFileId="20" />);
+      });
+
+      // Advance past debounce interval while File B is still loading.
+      await act(async () => {
+        vi.advanceTimersByTime(1200);
+      });
+
+      // File A's draft was flushed under File A, and File B NEVER received File A's text.
+      expect(mocks.saveMarkdownDraft).toHaveBeenCalledWith(
+        "/Projects/a.md",
+        "# Unsaved edits in A",
+        "etag-a",
+        "10",
+      );
+      expect(
+        mocks.saveMarkdownDraft.mock.calls.some(
+          (call) => call[0] === "/Projects/b.md",
+        ),
+      ).toBe(false);
+
+      await act(async () => {
+        resolveSecondRead({
+          path: "/Projects/b.md",
+          name: "b.md",
+          content: "# File B",
+          etag: "etag-b",
+          draft: null,
+        });
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("re-persists mid-save edits with updated ETag even if editor unmounts before save resolves", async () => {
+    let resolveSave!: (res: { path: string; etag: string }) => void;
+    mocks.readMarkdownFile.mockResolvedValue({
+      path: "/Projects/spec.md",
+      name: "spec.md",
+      content: "# Initial",
+      etag: "etag-1",
+      draft: null,
+    });
+    mocks.saveMarkdownFile.mockImplementation(
+      () =>
+        new Promise<{ path: string; etag: string }>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+
+    await act(async () => {
+      root.render(
+        <MarkdownEditor path="/Projects/spec.md" expectedFileId="9981" />,
+      );
+    });
+
+    const rawBtn = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Raw Markdown mode"]',
+    );
+    await act(async () => {
+      rawBtn!.click();
+    });
+    const textarea = host.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="Raw Markdown source"]',
+    );
+    await act(async () => {
+      setNativeTextareaValue(textarea!, "# Edit 1");
+    });
+
+    const saveBtn = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Save note"]',
+    );
+    await act(async () => {
+      saveBtn!.click();
+    });
+
+    // Type Edit 2 while save is in flight, then unmount before save resolves.
+    await act(async () => {
+      setNativeTextareaValue(textarea!, "# Edit 1 + Edit 2");
+    });
+    mocks.saveMarkdownDraft.mockClear();
+    await act(async () => {
+      root.render(<div />);
+    });
+
+    // Resolving the earlier save after unmount must still persist Edit 2 with etag-2.
+    await act(async () => {
+      resolveSave({ path: "/Projects/spec.md", etag: "etag-2" });
+    });
+
+    expect(mocks.saveMarkdownDraft).toHaveBeenCalledWith(
+      "/Projects/spec.md",
+      "# Edit 1 + Edit 2",
+      "etag-2",
+      "9981",
+    );
+  });
+
+  it("warns before closing FilePreviewPane when Markdown draft persistence failed", async () => {
+    mocks.readMarkdownFile.mockResolvedValue({
+      path: "/Projects/spec.md",
+      name: "spec.md",
+      content: "# Initial",
+      etag: "etag-1",
+      draft: null,
+    });
+    mocks.saveMarkdownFile.mockRejectedValue({
+      code: "not_found",
+      title: "Item not found",
+      message: "Referenced file moved",
+      recoveryHint: null,
+      technicalDetails: null,
+    });
+    mocks.saveMarkdownDraft.mockRejectedValue({
+      code: "draft_storage_unavailable",
+      title: "Local draft storage unavailable",
+      message: "Draft failed",
+      recoveryHint: null,
+      technicalDetails: null,
+    });
+
+    const mdItem: FileItemView_Serialize = {
+      ...makeItem("9981", "/Projects/spec.md"),
+      previewKind: "markdown",
+      editable: true,
+    };
+    const onClose = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <FilePreviewPane
+          item={mdItem}
+          expectedFileId="9981"
+          expanded={false}
+          onToggleExpand={() => {}}
+          onClose={onClose}
+          onRefreshFolder={() => {}}
+        />,
+      );
+    });
+
+    // Wait for lazy MarkdownEditor suspense boundary to resolve.
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const rawBtn = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Raw Markdown mode"]',
+    );
+    expect(rawBtn).not.toBeNull();
+    await act(async () => {
+      rawBtn!.click();
+    });
+    const textarea = host.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="Raw Markdown source"]',
+    );
+    await act(async () => {
+      setNativeTextareaValue(textarea!, "# Unsaved edits");
+    });
+
+    // Trigger save failure + draft persistence failure.
+    const saveBtn = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Save note"]',
+    );
+    await act(async () => {
+      saveBtn!.click();
+    });
+
+    // Clicking Close preview must NOT close immediately; it must warn the user first.
+    const closeBtn = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Close preview"]',
+    );
+    expect(closeBtn).not.toBeNull();
+    await act(async () => {
+      closeBtn!.click();
+    });
+    expect(onClose).not.toHaveBeenCalled();
+
+    const confirmBanner = host.querySelector<HTMLElement>(
+      '[role="alert"][aria-label="Confirm closing unsaved note"]',
+    );
+    expect(confirmBanner).not.toBeNull();
+    expect(confirmBanner!.textContent).toContain("Local draft storage failed");
+
+    // Confirming Discard & close invokes onClose.
+    const discardBtn = Array.from(confirmBanner!.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("Discard & close"),
+    );
+    expect(discardBtn).toBeDefined();
+    await act(async () => {
+      discardBtn!.click();
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });
