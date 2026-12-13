@@ -564,12 +564,9 @@ export function App() {
 
   async function handleCancelLogin() {
     setError(null);
-    setLoginPendingUrl(null);
     try {
-      await enqueueWorkspaceConfigMutation(async () => {
-        const updated = await cancelNextcloudLogin();
-        commitWorkspaceOverview(updated, setOverview);
-      });
+      await cancelNextcloudLogin();
+      setLoginPendingUrl(null);
     } catch (err) {
       setError(toUserFacingError(err));
     }

@@ -2005,12 +2005,11 @@ body {{
 .fr-md-preview .fr-mermaid-block svg .edge-pattern-dashed {{ stroke-dasharray: 5, 5; }}
 .fr-md-preview .fr-mermaid-block svg .dotted-line,
 .fr-md-preview .fr-mermaid-block svg .edge-pattern-dotted {{ stroke-dasharray: 2, 2; }}
-.fr-md-preview .fr-mermaid-block svg marker path:not([fill="none"]):not([fill="transparent"]),
-.fr-md-preview .fr-mermaid-block svg marker polygon:not([fill="none"]):not([fill="transparent"]),
-.fr-md-preview .fr-mermaid-block svg marker circle:not([fill="none"]):not([fill="transparent"]),
+.fr-md-preview .fr-mermaid-block svg :where(marker path:not([fill="none"]):not([fill="transparent"]), marker polygon:not([fill="none"]):not([fill="transparent"]), marker circle:not([fill="none"]):not([fill="transparent"])),
 .fr-md-preview .fr-mermaid-block svg .composition,
 .fr-md-preview .fr-mermaid-block svg .dependency,
 .fr-md-preview .fr-mermaid-block svg .arrowheadPath {{ fill: var(--text-secondary); stroke: var(--text-secondary); }}
+.fr-md-preview .fr-mermaid-block svg marker line,
 .fr-md-preview .fr-mermaid-block svg marker path[fill="none"],
 .fr-md-preview .fr-mermaid-block svg marker polygon[fill="none"],
 .fr-md-preview .fr-mermaid-block svg marker circle[fill="none"],
@@ -2018,6 +2017,7 @@ body {{
 .fr-md-preview .fr-mermaid-block svg marker polygon[fill="transparent"],
 .fr-md-preview .fr-mermaid-block svg marker circle[fill="transparent"],
 .fr-md-preview .fr-mermaid-block svg marker[id*="contains"] circle,
+.fr-md-preview .fr-mermaid-block svg marker[id*="contains"] line,
 .fr-md-preview .fr-mermaid-block svg marker[id*="aggregation"] path,
 .fr-md-preview .fr-mermaid-block svg marker[id*="aggregation"] polygon,
 .fr-md-preview .fr-mermaid-block svg .aggregation,
@@ -3180,10 +3180,12 @@ mod tests {
         assert!(html.contains(".fr-mermaid-block svg .relation"));
         assert!(html.contains(".fr-mermaid-block svg .messageLine1 { stroke: var(--text-secondary); fill: none; stroke-width: 1.5px; stroke-dasharray: 2, 2; }"));
         assert!(html.contains(
-            ".fr-mermaid-block svg marker path:not([fill=\"none\"]):not([fill=\"transparent\"]),"
+            ".fr-mermaid-block svg :where(marker path:not([fill=\"none\"]):not([fill=\"transparent\"]),",
         ));
+        assert!(html.contains(".fr-mermaid-block svg marker line,"));
         assert!(html.contains(".fr-mermaid-block svg marker circle[fill=\"none\"],"));
         assert!(html.contains(".fr-mermaid-block svg marker[id*=\"contains\"] circle,"));
+        assert!(html.contains(".fr-mermaid-block svg marker[id*=\"contains\"] line,"));
         assert!(html.contains(".fr-mermaid-block svg marker[id*=\"aggregation\"] path,"));
         assert!(html.contains(".fr-mermaid-block svg marker[id*=\"cross\"] path,"));
         assert!(html.contains("fill: transparent; stroke: var(--text-secondary);"));

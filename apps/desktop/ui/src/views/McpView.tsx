@@ -58,7 +58,10 @@ import {
   upsertExternalMcpServer,
 } from "../lib/mcpClient";
 import { toUserFacingError } from "../lib/workspaceClient";
-import { enqueueWorkspaceConfigMutation } from "../lib/workspaceConfigQueue";
+import {
+  enqueueWorkspaceConfigMutation,
+  getLatestWorkspaceOverview,
+} from "../lib/workspaceConfigQueue";
 
 interface McpViewProps {
   isNextcloudConnected: boolean;
@@ -270,9 +273,14 @@ export function McpView({
     const parsedPort = parsePort();
     try {
       await enqueueWorkspaceConfigMutation(async () => {
+        const latestOverview = getLatestWorkspaceOverview();
+        const currentEnabled =
+          latestOverview?.config.mcpServerEnabled ??
+          Boolean(statusRef.current?.running);
+        const currentPort = latestOverview?.config.mcpServerPort ?? parsedPort;
         const res = await configureMcpServer({
-          enabled: Boolean(statusRef.current?.running),
-          port: parsedPort,
+          enabled: currentEnabled,
+          port: currentPort,
           requireWriteApproval: nextApproval,
         });
         applyStatus(res.status);
