@@ -732,10 +732,11 @@ pub async fn create_markdown_file(
 pub async fn read_markdown_file(
     state: State<'_, AppState>,
     path: String,
+    expected_file_id: Option<String>,
 ) -> Result<MarkdownDocument, UserFacingError> {
     let (service, account_scope) = require_authenticated_files_service(&state)?;
     let (cloud_path, content, etag) = service
-        .read_markdown(&path)
+        .read_markdown_with_expected_id(&path, expected_file_id.as_deref())
         .await
         .map_err(UserFacingError::from)?;
 
@@ -769,6 +770,7 @@ pub async fn save_markdown_file(
     content: String,
     expected_etag: Option<Etag>,
     force_overwrite: bool,
+    expected_file_id: Option<String>,
 ) -> Result<SaveMarkdownResponse, UserFacingError> {
     let (service, account_scope) = require_authenticated_files_service(&state)?;
     let cloud_path = CloudPath::parse(&path).map_err(UserFacingError::from)?;
@@ -786,7 +788,12 @@ pub async fn save_markdown_file(
 
     let save_started_at_ms = Utc::now().timestamp_millis();
     let new_etag = service
-        .write_markdown(cloud_path.as_str(), &content, etag_arg)
+        .write_markdown_with_expected_id(
+            cloud_path.as_str(),
+            &content,
+            etag_arg,
+            expected_file_id.as_deref(),
+        )
         .await
         .map_err(UserFacingError::from)?;
 
@@ -907,15 +914,20 @@ pub async fn discard_markdown_draft(
 pub async fn get_file_preview(
     state: State<'_, AppState>,
     path: String,
+    expected_file_id: Option<String>,
 ) -> Result<FilePreviewPayload, UserFacingError> {
     let service = require_files_service(&state)?;
     let proxy = state.current_media_proxy();
     service
-        .build_preview(&path, move |cloud_path, transcode_png| {
-            proxy
-                .as_ref()
-                .map(|p| p.media_url(cloud_path, transcode_png))
-        })
+        .build_preview_with_expected_id(
+            &path,
+            expected_file_id.as_deref(),
+            move |cloud_path, transcode_png| {
+                proxy
+                    .as_ref()
+                    .map(|p| p.media_url(cloud_path, transcode_png))
+            },
+        )
         .await
         .map_err(UserFacingError::from)
 }
@@ -1068,6 +1080,7 @@ pub async fn open_file_in_native_app(
     state: State<'_, AppState>,
     path: String,
     allow_executable: bool,
+    expected_file_id: Option<String>,
 ) -> Result<String, UserFacingError> {
     let service = require_files_service(&state)?;
     let cloud_path = CloudPath::parse(&path).map_err(UserFacingError::from)?;
@@ -1095,11 +1108,18 @@ pub async fn open_file_in_native_app(
     let safe_file_name =
         sanitize_native_open_filename(&file_name).map_err(UserFacingError::from)?;
 
-    let meta = service
-        .storage()
-        .stat(&cloud_path)
+    let meta = match service
+        .verify_expected_file_id(&cloud_path, expected_file_id.as_deref())
         .await
-        .map_err(UserFacingError::from)?;
+        .map_err(UserFacingError::from)?
+    {
+        Some(verified) => verified,
+        None => service
+            .storage()
+            .stat(&cloud_path)
+            .await
+            .map_err(UserFacingError::from)?,
+    };
     if meta.size > MAX_NATIVE_OPEN_BYTES {
         return Err(UserFacingError {
             code: "file_too_large".into(),

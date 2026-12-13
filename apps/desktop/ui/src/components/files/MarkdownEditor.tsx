@@ -56,8 +56,10 @@ import { IconButton } from "../ui/Tooltip";
 
 interface MarkdownEditorProps {
   path: string;
+  expectedFileId?: string | null;
   onSaved?: (newPath: string) => void;
   onDirtyChange?: (dirty: boolean) => void;
+  onIdentityError?: (error: UserFacingError) => void;
 }
 
 function resolveRelativeCloudPath(
@@ -156,8 +158,10 @@ function createTurndown(docParentDir: string): TurndownService {
 
 export function MarkdownEditor({
   path,
+  expectedFileId = null,
   onSaved,
   onDirtyChange,
+  onIdentityError,
 }: MarkdownEditorProps) {
   const [doc, setDoc] = useState<MarkdownDocument_Serialize | null>(null);
   const [markdown, setMarkdown] = useState("");
@@ -309,23 +313,33 @@ export function MarkdownEditor({
     [editor, docParentDir],
   );
 
+  const onIdentityErrorRef = useRef(onIdentityError);
+  onIdentityErrorRef.current = onIdentityError;
+
   const loadDocument = useCallback(async () => {
     setLoading(true);
     setError(null);
     setConflictOpen(false);
     try {
-      const loaded = await readMarkdownFile(path);
+      const loaded = await readMarkdownFile(path, expectedFileId);
       setDoc(loaded);
       setMarkdown(loaded.content);
       setEtag(loaded.etag);
       setDirty(false);
       await applyMarkdownToEditor(loaded.content);
     } catch (err) {
-      setError(toUserFacingError(err));
+      const uf = toUserFacingError(err);
+      setError(uf);
+      if (
+        expectedFileId &&
+        (uf.code === "not_found" || uf.code === "permission_denied")
+      ) {
+        onIdentityErrorRef.current?.(uf);
+      }
     } finally {
       setLoading(false);
     }
-  }, [path, applyMarkdownToEditor]);
+  }, [path, expectedFileId, applyMarkdownToEditor]);
 
   useEffect(() => {
     void loadDocument();
@@ -365,7 +379,13 @@ export function MarkdownEditor({
       setError(null);
       setSavedNotice(null);
       try {
-        const res = await saveMarkdownFile(path, markdown, etag, forceOverwrite);
+        const res = await saveMarkdownFile(
+          path,
+          markdown,
+          etag,
+          forceOverwrite,
+          expectedFileId,
+        );
         setEtag(res.etag);
         setDirty(false);
         setDraftNotice(null);
@@ -380,6 +400,15 @@ export function MarkdownEditor({
             .then(() => setDraftNotice("Draft saved"))
             .catch(() => {});
           setConflictOpen(true);
+        } else if (
+          expectedFileId &&
+          (uf.code === "not_found" || uf.code === "permission_denied")
+        ) {
+          await saveMarkdownDraft(path, markdown, etag)
+            .then(() => setDraftNotice("Draft saved"))
+            .catch(() => {});
+          setConflictOpen(false);
+          setError(uf);
         } else {
           setError(uf);
         }
@@ -387,7 +416,7 @@ export function MarkdownEditor({
         setSaving(false);
       }
     },
-    [path, markdown, etag, onSaved],
+    [path, expectedFileId, markdown, etag, onSaved],
   );
 
   const handleReloadAfterConflict = useCallback(async () => {

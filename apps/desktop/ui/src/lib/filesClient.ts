@@ -91,9 +91,10 @@ export async function createMarkdownFile(
 
 export async function readMarkdownFile(
   path: string,
+  expectedFileId: string | null = null,
 ): Promise<MarkdownDocument_Serialize> {
   if (!isTauri()) return getPreviewMarkdownDoc(path);
-  return commands.readMarkdownFile(path);
+  return commands.readMarkdownFile(path, expectedFileId);
 }
 
 export async function saveMarkdownFile(
@@ -101,9 +102,16 @@ export async function saveMarkdownFile(
   content: string,
   expectedEtag: Etag | null,
   forceOverwrite: boolean,
+  expectedFileId: string | null = null,
 ): Promise<SaveMarkdownResponse> {
   if (!isTauri()) requireDesktop("Saving Markdown");
-  return commands.saveMarkdownFile(path, content, expectedEtag, forceOverwrite);
+  return commands.saveMarkdownFile(
+    path,
+    content,
+    expectedEtag,
+    forceOverwrite,
+    expectedFileId,
+  );
 }
 
 export async function saveMarkdownCopy(
@@ -130,9 +138,10 @@ export async function discardMarkdownDraft(path: string): Promise<void> {
 
 export async function getFilePreview(
   path: string,
+  expectedFileId: string | null = null,
 ): Promise<FilePreviewPayload_Serialize> {
   if (!isTauri()) return getPreviewFilePayload(path);
-  return commands.getFilePreview(path);
+  return commands.getFilePreview(path, expectedFileId);
 }
 
 export async function getFileThumbnail(
@@ -152,9 +161,10 @@ export async function getMediaProxyUrl(path: string): Promise<string | null> {
 export async function openFileInNativeApp(
   path: string,
   allowExecutable = false,
+  expectedFileId: string | null = null,
 ): Promise<string> {
   if (!isTauri()) requireDesktop("Opening in native app");
-  return commands.openFileInNativeApp(path, allowExecutable);
+  return commands.openFileInNativeApp(path, allowExecutable, expectedFileId);
 }
 
 export function uint8ToBase64(bytes: Uint8Array): string {

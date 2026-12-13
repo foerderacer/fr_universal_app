@@ -238,8 +238,40 @@ impl FilesService {
             .await
     }
 
+    /// Verifies that the file currently located at `path` still matches `expected_file_id`.
+    /// Returns `FrError::NotFound` on identity mismatch (independently of ETag conflicts) so
+    /// operations on a referenced file never read, preview, or overwrite a replacement file.
+    pub async fn verify_expected_file_id(
+        &self,
+        path: &CloudPath,
+        expected_file_id: Option<&str>,
+    ) -> Result<Option<FileEntry>> {
+        let Some(expected) = expected_file_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let entry = self.storage.stat(path).await?;
+        if entry.kind != FileKind::File || entry.id != expected {
+            return Err(FrError::NotFound(format!(
+                "Referenced file #{expected} is no longer at '{path}' (found #{}).",
+                entry.id
+            )));
+        }
+        Ok(Some(entry))
+    }
+
     pub async fn read_markdown(&self, raw_path: &str) -> Result<(CloudPath, String, Etag)> {
+        self.read_markdown_with_expected_id(raw_path, None).await
+    }
+
+    pub async fn read_markdown_with_expected_id(
+        &self,
+        raw_path: &str,
+        expected_file_id: Option<&str>,
+    ) -> Result<(CloudPath, String, Etag)> {
         let path = CloudPath::parse(raw_path)?;
+        let _ = self
+            .verify_expected_file_id(&path, expected_file_id)
+            .await?;
         let (bytes, etag) = self.storage.read(&path).await?;
         let text = String::from_utf8(bytes.to_vec())
             .map_err(|_| FrError::Other("file is not valid UTF-8 text".into()))?;
@@ -252,12 +284,34 @@ impl FilesService {
         content: &str,
         expected_etag: Option<&Etag>,
     ) -> Result<Etag> {
+        self.write_markdown_with_expected_id(raw_path, content, expected_etag, None)
+            .await
+    }
+
+    pub async fn write_markdown_with_expected_id(
+        &self,
+        raw_path: &str,
+        content: &str,
+        expected_etag: Option<&Etag>,
+        expected_file_id: Option<&str>,
+    ) -> Result<Etag> {
         let path = CloudPath::parse(raw_path)?;
+        let verified_entry = self
+            .verify_expected_file_id(&path, expected_file_id)
+            .await?;
+        // Even on force-overwrite (`expected_etag == None`), bind the write to the verified
+        // entry's ETag when an expected file ID is enforced so a concurrent replacement at the
+        // same path cannot be overwritten silently.
+        let effective_etag = expected_etag.or_else(|| {
+            verified_entry
+                .as_ref()
+                .and_then(|entry| entry.etag.as_ref())
+        });
         self.storage
             .write(
                 &path,
                 Bytes::from(content.as_bytes().to_vec()),
-                expected_etag,
+                effective_etag,
             )
             .await
     }
@@ -318,8 +372,31 @@ impl FilesService {
     where
         F: Fn(&CloudPath, bool) -> Option<String>,
     {
+        self.build_preview_with_expected_id(raw_path, None, media_url_builder)
+            .await
+    }
+
+    /// Builds a preview payload while optionally verifying that the entry at `raw_path` still has
+    /// `expected_file_id`, rejecting identity changes independently of ETag conflicts.
+    pub async fn build_preview_with_expected_id<F>(
+        &self,
+        raw_path: &str,
+        expected_file_id: Option<&str>,
+        media_url_builder: F,
+    ) -> Result<FilePreviewPayload>
+    where
+        F: Fn(&CloudPath, bool) -> Option<String>,
+    {
         let path = CloudPath::parse(raw_path)?;
         let entry = self.storage.stat(&path).await?;
+        if let Some(expected) = expected_file_id.map(str::trim).filter(|s| !s.is_empty())
+            && (entry.kind != FileKind::File || entry.id != expected)
+        {
+            return Err(FrError::NotFound(format!(
+                "Referenced file #{expected} is no longer at '{path}' (found #{}).",
+                entry.id
+            )));
+        }
         if entry.kind == FileKind::Directory {
             return Err(FrError::InvalidPath("cannot preview a folder".into()));
         }
@@ -527,29 +604,95 @@ mod tests {
     }
 
     struct MockIdBackend {
-        entries: Vec<FileEntry>,
+        entries: std::sync::Mutex<Vec<(FileEntry, String)>>,
+        forbidden_paths: Vec<String>,
+        auth_expired_paths: Vec<String>,
+    }
+
+    impl MockIdBackend {
+        fn new(entries: Vec<(FileEntry, &str)>) -> Self {
+            Self {
+                entries: std::sync::Mutex::new(
+                    entries
+                        .into_iter()
+                        .map(|(e, body)| (e, body.to_owned()))
+                        .collect(),
+                ),
+                forbidden_paths: Vec::new(),
+                auth_expired_paths: Vec::new(),
+            }
+        }
     }
 
     #[async_trait::async_trait]
     impl StorageBackend for MockIdBackend {
         async fn list(&self, _path: &CloudPath) -> Result<Vec<FileEntry>> {
-            Ok(self.entries.clone())
+            Ok(self
+                .entries
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(e, _)| e.clone())
+                .collect())
         }
         async fn stat(&self, path: &CloudPath) -> Result<FileEntry> {
+            if self.auth_expired_paths.iter().any(|p| p == path.as_str()) {
+                return Err(FrError::AuthRequired("session expired".into()));
+            }
+            if self.forbidden_paths.iter().any(|p| p == path.as_str()) {
+                return Err(FrError::PermissionDenied(format!(
+                    "Access denied for '{path}'"
+                )));
+            }
             self.entries
+                .lock()
+                .unwrap()
                 .iter()
-                .find(|e| e.path == *path)
-                .cloned()
+                .find(|(e, _)| e.path == *path)
+                .map(|(e, _)| e.clone())
                 .ok_or_else(|| FrError::NotFound(path.to_string()))
         }
         async fn read(&self, path: &CloudPath) -> Result<(Bytes, Etag)> {
-            Err(FrError::NotFound(path.to_string()))
+            self.entries
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(e, _)| e.path == *path)
+                .map(|(e, body)| {
+                    (
+                        Bytes::from(body.as_bytes().to_vec()),
+                        e.etag.clone().unwrap_or_else(|| Etag::new("etag")),
+                    )
+                })
+                .ok_or_else(|| FrError::NotFound(path.to_string()))
         }
         async fn read_range(&self, path: &CloudPath, _s: u64, _e: Option<u64>) -> Result<Bytes> {
             Err(FrError::NotFound(path.to_string()))
         }
-        async fn write(&self, path: &CloudPath, _d: Bytes, _e: Option<&Etag>) -> Result<Etag> {
-            Err(FrError::NotFound(path.to_string()))
+        async fn write(
+            &self,
+            path: &CloudPath,
+            data: Bytes,
+            expected_etag: Option<&Etag>,
+        ) -> Result<Etag> {
+            let mut guard = self.entries.lock().unwrap();
+            let Some((entry, body)) = guard.iter_mut().find(|(e, _)| e.path == *path) else {
+                return Err(FrError::NotFound(path.to_string()));
+            };
+            if let Some(exp) = expected_etag {
+                let actual = entry.etag.as_ref().map(Etag::as_str).unwrap_or_default();
+                if actual != exp.as_str() {
+                    return Err(FrError::Conflict {
+                        path: path.to_string(),
+                        expected: exp.as_str().to_owned(),
+                        actual: actual.to_owned(),
+                    });
+                }
+            }
+            *body = String::from_utf8_lossy(&data).into_owned();
+            let next = Etag::new("etag-updated");
+            entry.etag = Some(next.clone());
+            Ok(next)
         }
         async fn create_new(&self, path: &CloudPath, _d: Bytes) -> Result<Etag> {
             Err(FrError::NotFound(path.to_string()))
@@ -567,7 +710,13 @@ mod tests {
             Ok(None)
         }
         async fn resolve_file_by_id(&self, file_id: &str) -> Result<Option<FileEntry>> {
-            Ok(self.entries.iter().find(|e| e.id == file_id).cloned())
+            Ok(self
+                .entries
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(e, _)| e.id == file_id)
+                .map(|(e, _)| e.clone()))
         }
     }
 
@@ -580,7 +729,7 @@ mod tests {
             kind,
             size: 128,
             mime_type: Some("text/markdown".into()),
-            etag: Some(Etag::new("etag1")),
+            etag: Some(Etag::new(format!("etag-{id}"))),
             modified_at: None,
         }
     }
@@ -589,12 +738,16 @@ mod tests {
     async fn resolve_file_reference_rejects_mismatched_id_at_hint_path_and_resolves_real_path() {
         // Bob has his own unrelated file #1234 at Alice's path `/Projects/spec.md`, while the
         // actual referenced file #9981 lives at `/Shared/Team/spec.md` in Bob's account.
-        let backend = Arc::new(MockIdBackend {
-            entries: vec![
+        let backend = Arc::new(MockIdBackend::new(vec![
+            (
                 mock_entry("1234", "/Projects/spec.md", FileKind::File),
+                "# Bob private",
+            ),
+            (
                 mock_entry("9981", "/Shared/Team/spec.md", FileKind::File),
-            ],
-        });
+                "# Team spec",
+            ),
+        ]));
         let service = FilesService::new(backend);
 
         let resolved = service
@@ -626,5 +779,91 @@ mod tests {
                 .await,
             Err(FrError::InvalidInput(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn resolve_file_reference_falls_back_on_forbidden_hint_but_propagates_auth_required() {
+        let mut raw = MockIdBackend::new(vec![(
+            mock_entry("9981", "/TeamMount/spec.md", FileKind::File),
+            "# Team spec",
+        )]);
+        raw.forbidden_paths.push("/Restricted/spec.md".into());
+        raw.auth_expired_paths.push("/Expired/spec.md".into());
+        let service = FilesService::new(Arc::new(raw));
+
+        // 403 PermissionDenied on sender's hint path falls through to authoritative ID lookup.
+        let resolved = service
+            .resolve_file_reference("9981", Some("/Restricted/spec.md"))
+            .await
+            .unwrap();
+        assert_eq!(resolved.entry.id, "9981");
+        assert_eq!(resolved.entry.path.as_str(), "/TeamMount/spec.md");
+
+        // 401 AuthRequired still surfaces immediately.
+        let auth_err = service
+            .resolve_file_reference("9981", Some("/Expired/spec.md"))
+            .await;
+        assert!(matches!(auth_err, Err(FrError::AuthRequired(_))));
+    }
+
+    #[tokio::test]
+    async fn file_identity_guard_blocks_preview_reload_and_force_overwrite_after_replacement() {
+        let backend = Arc::new(MockIdBackend::new(vec![(
+            mock_entry("9981", "/Projects/spec.md", FileKind::File),
+            "# Original spec",
+        )]));
+        let service = FilesService::new(backend.clone());
+
+        // Initial resolution + read succeed for #9981.
+        let resolved = service
+            .resolve_file_reference("9981", Some("/Projects/spec.md"))
+            .await
+            .unwrap();
+        assert_eq!(resolved.entry.id, "9981");
+        let (_, text, _) = service
+            .read_markdown_with_expected_id("/Projects/spec.md", Some("9981"))
+            .await
+            .unwrap();
+        assert_eq!(text, "# Original spec");
+
+        // Simulate #9981 being moved away and an unrelated file #4444 taking `/Projects/spec.md`.
+        {
+            let mut guard = backend.entries.lock().unwrap();
+            guard.clear();
+            guard.push((
+                mock_entry("4444", "/Projects/spec.md", FileKind::File),
+                "# Unrelated replacement file".into(),
+            ));
+        }
+
+        // Preview, conflict reload, AND force-overwrite (`expected_etag = None`) must all reject
+        // the identity mismatch independently of ETag conflicts and leave #4444 untouched.
+        assert!(matches!(
+            service
+                .build_preview_with_expected_id("/Projects/spec.md", Some("9981"), |_, _| None)
+                .await,
+            Err(FrError::NotFound(_))
+        ));
+        assert!(matches!(
+            service
+                .read_markdown_with_expected_id("/Projects/spec.md", Some("9981"))
+                .await,
+            Err(FrError::NotFound(_))
+        ));
+        assert!(matches!(
+            service
+                .write_markdown_with_expected_id(
+                    "/Projects/spec.md",
+                    "# Clobber attempt",
+                    None,
+                    Some("9981"),
+                )
+                .await,
+            Err(FrError::NotFound(_))
+        ));
+
+        // Verify the unrelated replacement file #4444 was never modified.
+        let (_, untouched, _) = service.read_markdown("/Projects/spec.md").await.unwrap();
+        assert_eq!(untouched, "# Unrelated replacement file");
     }
 }

@@ -1248,6 +1248,7 @@ export function TalkView({
   ) : previewItem ? (
     <FilePreviewPane
       item={previewItem}
+      expectedFileId={previewFileRef?.fileId ?? previewItem.entry.id}
       expanded={previewExpanded}
       onToggleExpand={() => setPreviewExpanded((prev) => !prev)}
       onClose={() => {

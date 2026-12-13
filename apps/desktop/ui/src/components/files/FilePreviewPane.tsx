@@ -56,6 +56,7 @@ function ViewerFallback({ label }: { label: string }) {
 
 interface FilePreviewPaneProps {
   item: FileItemView_Serialize;
+  expectedFileId?: string | null;
   expanded: boolean;
   onToggleExpand: () => void;
   onClose: () => void;
@@ -67,6 +68,7 @@ interface FilePreviewPaneProps {
 
 export function FilePreviewPane({
   item,
+  expectedFileId = null,
   expanded,
   onToggleExpand,
   onClose,
@@ -128,7 +130,7 @@ export function FilePreviewPane({
     setLoading(true);
     setPayload(null);
 
-    getFilePreview(item.entry.path)
+    getFilePreview(item.entry.path, expectedFileId)
       .then((res) => {
         if (!cancelled) setPayload(res);
       })
@@ -146,20 +148,30 @@ export function FilePreviewPane({
     return () => {
       cancelled = true;
     };
-  }, [item.entry.path, isMarkdown, onDirtyChange]);
+  }, [item.entry.path, expectedFileId, isMarkdown, onDirtyChange]);
 
   async function handleOpenNative(allowExecutable = false) {
     setOpeningNative(true);
     setError(null);
     setExecConfirmWarning(null);
     try {
-      await openFileInNativeApp(item.entry.path, allowExecutable);
+      await openFileInNativeApp(
+        item.entry.path,
+        allowExecutable,
+        expectedFileId,
+      );
     } catch (err) {
       const uf = toUserFacingError(err);
       if (uf.code === "executable_blocked") {
         setExecConfirmWarning(uf.message);
       } else {
         setError(uf);
+        if (
+          expectedFileId &&
+          (uf.code === "not_found" || uf.code === "permission_denied")
+        ) {
+          onPreviewErrorRef.current?.(uf);
+        }
       }
     } finally {
       setOpeningNative(false);
@@ -279,8 +291,10 @@ export function FilePreviewPane({
           <Suspense fallback={<ViewerFallback label="Loading editor…" />}>
             <MarkdownEditor
               path={item.entry.path}
+              expectedFileId={expectedFileId}
               onSaved={() => onRefreshFolder()}
               onDirtyChange={onDirtyChange}
+              onIdentityError={onPreviewError}
             />
           </Suspense>
         ) : loading ? (

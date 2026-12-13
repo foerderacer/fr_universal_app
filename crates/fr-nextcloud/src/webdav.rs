@@ -157,8 +157,11 @@ impl NextcloudBackend {
         expected_etag: Option<&Etag>,
     ) -> FrError {
         match status {
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            StatusCode::UNAUTHORIZED => {
                 FrError::AuthRequired("Nextcloud session expired or unauthorized".into())
+            }
+            StatusCode::FORBIDDEN => {
+                FrError::PermissionDenied(format!("Access denied for '{path}'"))
             }
             StatusCode::NOT_FOUND => FrError::NotFound(path.to_string()),
             StatusCode::METHOD_NOT_ALLOWED | StatusCode::CONFLICT => {
@@ -696,9 +699,12 @@ impl StorageBackend for NextcloudBackend {
             StatusCode::NOT_FOUND
             | StatusCode::UNSUPPORTED_MEDIA_TYPE
             | StatusCode::BAD_REQUEST => Ok(None),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            StatusCode::UNAUTHORIZED => {
                 Err(FrError::AuthRequired("Nextcloud session expired".into()))
             }
+            StatusCode::FORBIDDEN => Err(FrError::PermissionDenied(
+                "You don't have permission to access this file thumbnail.".into(),
+            )),
             other => Err(FrError::Network(format!(
                 "Nextcloud thumbnail endpoint returned HTTP {}",
                 other.as_u16()
@@ -770,8 +776,11 @@ impl StorageBackend for NextcloudBackend {
                     parse_multistatus_xml(&xml, &self.dav_base_path, &CloudPath::root(), false)?;
                 Ok(entries.into_iter().find(|e| e.id == clean_id))
             }
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(FrError::AuthRequired(
+            StatusCode::UNAUTHORIZED => Err(FrError::AuthRequired(
                 "Nextcloud session expired or unauthorized".into(),
+            )),
+            StatusCode::FORBIDDEN => Err(FrError::PermissionDenied(
+                "You don't have permission to search files on Nextcloud.".into(),
             )),
             StatusCode::NOT_FOUND
             | StatusCode::METHOD_NOT_ALLOWED
@@ -1553,5 +1562,33 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn webdav_distinguishes_403_permission_denied_from_401_auth_required() {
+        let server = MockServer::start().await;
+        Mock::given(method("PROPFIND"))
+            .and(path("/remote.php/dav/files/alice/restricted.md"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        Mock::given(method("PROPFIND"))
+            .and(path("/remote.php/dav/files/alice/expired.md"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+
+        let backend = test_backend(server.uri());
+        let forbidden = backend
+            .stat(&CloudPath::parse("/restricted.md").unwrap())
+            .await
+            .unwrap_err();
+        assert!(matches!(forbidden, FrError::PermissionDenied(_)));
+
+        let expired = backend
+            .stat(&CloudPath::parse("/expired.md").unwrap())
+            .await
+            .unwrap_err();
+        assert!(matches!(expired, FrError::AuthRequired(_)));
     }
 }
