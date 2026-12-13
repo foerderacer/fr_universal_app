@@ -32,8 +32,9 @@ use fr_slicer::{
 };
 use fr_storage::{CloudPath, Etag};
 use fr_talk::{
-    CreateTalkRoomRequest, MAX_ATTACHMENT_UPLOAD_BYTES, SendTalkMessageRequest, TalkCapabilities,
-    TalkMessage, TalkMessagesPage, TalkRoom, TalkRoomsPage, validate_room_token,
+    CreateTalkRoomRequest, MAX_ATTACHMENT_UPLOAD_BYTES, SendTalkMessageRequest,
+    ShareTalkFileReferenceRequest, TalkCapabilities, TalkMessage, TalkMessagesPage, TalkRoom,
+    TalkRoomsPage, validate_room_token,
 };
 use fr_workflows::{WorkflowDefinition, WorkflowRunRecord, WorkflowSyncReport};
 use serde::{Deserialize, Serialize};
@@ -2286,6 +2287,22 @@ fn talk_error_to_user_facing(err: FrError) -> UserFacingError {
                 technical_details: Some(msg.clone()),
             }
         }
+        FrError::InvalidInput(msg) if msg.starts_with("talk_bad_request:") => {
+            let rest = msg.trim_start_matches("talk_bad_request:").trim();
+            let (friendly, diag) = match rest.split_once(" | ") {
+                Some((f, d)) => (f.trim(), d.trim()),
+                None => (rest, rest),
+            };
+            UserFacingError {
+                code: "talk_bad_request".into(),
+                title: "Nextcloud Talk couldn't complete that action".into(),
+                message: friendly.to_owned(),
+                recovery_hint: Some(
+                    "Try again, or expand technical details if the problem persists.".into(),
+                ),
+                technical_details: Some(diag.to_owned()),
+            }
+        }
         _ => UserFacingError::from(err),
     }
 }
@@ -2471,7 +2488,7 @@ pub async fn send_talk_message(
         .await
         .map_err(talk_error_to_user_facing)?;
     let cache = state.talk_cache.clone();
-    let tok = input.token;
+    let tok = input.token.trim().to_owned();
     let msg_clone = sent.clone();
     let _ = tokio::task::spawn_blocking(move || {
         let _ = cache.put_messages(&scope, &tok, &[msg_clone]);
@@ -2566,19 +2583,18 @@ pub async fn toggle_talk_reaction(
 #[specta::specta]
 pub async fn share_talk_file_reference(
     state: State<'_, AppState>,
-    token: String,
-    file_id: String,
+    input: ShareTalkFileReferenceRequest,
 ) -> Result<TalkMessage, UserFacingError> {
     let client = state.talk_client().map_err(talk_error_to_user_facing)?;
     let scope = state
         .require_active_account_scope()
         .map_err(talk_error_to_user_facing)?;
     let sent = client
-        .share_file_reference(&token, &file_id, None)
+        .share_file_reference(&input)
         .await
         .map_err(talk_error_to_user_facing)?;
     let cache = state.talk_cache.clone();
-    let tok = token;
+    let tok = input.token.trim().to_owned();
     let msg_clone = sent.clone();
     let _ =
         tokio::task::spawn_blocking(move || cache.put_messages(&scope, &tok, &[msg_clone])).await;

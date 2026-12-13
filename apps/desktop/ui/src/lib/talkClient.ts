@@ -3,6 +3,7 @@ import {
   commands,
   type CreateTalkRoomRequest_Deserialize,
   type SendTalkMessageRequest_Deserialize,
+  type ShareTalkFileReferenceRequest_Deserialize,
   type TalkCapabilities,
   type TalkMessage_Serialize,
   type TalkMessagesPage_Serialize,
@@ -122,11 +123,10 @@ export async function toggleTalkReaction(
 }
 
 export async function shareTalkFileReference(
-  token: string,
-  fileId: string,
+  input: ShareTalkFileReferenceRequest_Deserialize,
 ): Promise<TalkMessage_Serialize> {
   if (!isTauri()) requireDesktop("Referencing Nextcloud files in Talk");
-  return commands.shareTalkFileReference(token, fileId);
+  return commands.shareTalkFileReference(input);
 }
 
 export async function uploadTalkAttachmentBytes(

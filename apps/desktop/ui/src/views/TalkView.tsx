@@ -818,7 +818,17 @@ export function TalkView({
     setReferencingFileId(item.entry.id);
     setError(null);
     try {
-      const shared = await shareTalkFileReference(token, item.entry.id);
+      const shared = await shareTalkFileReference({
+        token,
+        fileId: item.entry.id,
+        name: item.entry.name,
+        path: item.entry.path,
+        size: item.entry.size,
+        mimeType: item.entry.mimeType,
+        etag: item.entry.etag,
+        modifiedAt: item.entry.modifiedAt,
+        referenceId: null,
+      });
       if (selectedTokenRef.current !== token) return;
       setMessages((prev) => mergeMessages(prev, [shared]));
       setShowFilePicker(false);

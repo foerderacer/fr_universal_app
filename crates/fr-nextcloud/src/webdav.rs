@@ -740,7 +740,28 @@ struct RawPropStat {
     mime_type: Option<String>,
     etag: Option<Etag>,
     modified_at: Option<DateTime<Utc>>,
-    file_id: Option<String>,
+    oc_fileid: Option<String>,
+    oc_id: Option<String>,
+}
+
+/// Extracts a positive numeric file ID from Nextcloud's `<oc:id>` value (e.g.
+/// `"00009981ocabcdef1234"` -> `"9981"`), returning `None` if no valid positive prefix exists.
+fn extract_numeric_id_from_oc_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let digits_len = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0 {
+        return None;
+    }
+    let suffix = &trimmed[digits_len..];
+    if !suffix.is_empty() && !suffix.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let stripped = trimmed[..digits_len].trim_start_matches('0');
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped.to_owned())
+    }
 }
 
 #[derive(Default)]
@@ -847,10 +868,10 @@ fn parse_multistatus_xml(
                                 }
                             }
                             "fileid" if !text.trim().is_empty() => {
-                                ps.file_id = Some(text.trim().to_owned());
+                                ps.oc_fileid = Some(text.trim().to_owned());
                             }
-                            "id" if ps.file_id.is_none() && !text.trim().is_empty() => {
-                                ps.file_id = Some(text.trim().to_owned());
+                            "id" if !text.trim().is_empty() => {
+                                ps.oc_id = Some(text.trim().to_owned());
                             }
                             _ => {}
                         }
@@ -901,7 +922,8 @@ fn parse_multistatus_xml(
         let mut mime_type = None;
         let mut etag = None;
         let mut modified_at = None;
-        let mut file_id = None;
+        let mut oc_fileid = None;
+        let mut oc_id = None;
 
         for ps in resp.propstats {
             if !ps.status.contains(" 200") {
@@ -920,14 +942,22 @@ fn parse_multistatus_xml(
             if ps.modified_at.is_some() {
                 modified_at = ps.modified_at;
             }
-            if ps.file_id.is_some() {
-                file_id = ps.file_id;
+            if ps.oc_fileid.is_some() {
+                oc_fileid = ps.oc_fileid;
+            }
+            if ps.oc_id.is_some() {
+                oc_id = ps.oc_id;
             }
         }
 
+        let resolved_id = oc_fileid
+            .or_else(|| oc_id.as_deref().and_then(extract_numeric_id_from_oc_id))
+            .or(oc_id)
+            .unwrap_or_else(|| cloud_path.as_str().to_owned());
+
         let name = cloud_path.file_name().unwrap_or("/").to_owned();
         entries.push(FileEntry {
-            id: file_id.unwrap_or_else(|| cloud_path.as_str().to_owned()),
+            id: resolved_id,
             name,
             path: cloud_path,
             kind: if is_dir {
@@ -1261,5 +1291,65 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, FrError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn webdav_propfind_prefers_numeric_oc_fileid_over_oc_id_across_propstats() {
+        let server = MockServer::start().await;
+        let xml = r#"<?xml version="1.0"?>
+        <d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+          <d:response>
+            <d:href>/remote.php/dav/files/alice/</d:href>
+            <d:propstat>
+              <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+              <d:status>HTTP/1.1 200 OK</d:status>
+            </d:propstat>
+          </d:response>
+          <d:response>
+            <d:href>/remote.php/dav/files/alice/split_propstats.pdf</d:href>
+            <d:propstat>
+              <d:prop>
+                <d:resourcetype/>
+                <oc:fileid>9981</oc:fileid>
+              </d:prop>
+              <d:status>HTTP/1.1 200 OK</d:status>
+            </d:propstat>
+            <d:propstat>
+              <d:prop>
+                <oc:id>00009981ocabcdef1234</oc:id>
+              </d:prop>
+              <d:status>HTTP/1.1 200 OK</d:status>
+            </d:propstat>
+          </d:response>
+          <d:response>
+            <d:href>/remote.php/dav/files/alice/only_oc_id.pdf</d:href>
+            <d:propstat>
+              <d:prop>
+                <d:resourcetype/>
+                <oc:id>00000420ocabcdef1234</oc:id>
+              </d:prop>
+              <d:status>HTTP/1.1 200 OK</d:status>
+            </d:propstat>
+          </d:response>
+        </d:multistatus>"#;
+
+        Mock::given(method("PROPFIND"))
+            .and(path("/remote.php/dav/files/alice"))
+            .respond_with(ResponseTemplate::new(207).set_body_string(xml))
+            .mount(&server)
+            .await;
+
+        let backend = test_backend(server.uri());
+        let entries = backend.list(&CloudPath::root()).await.unwrap();
+        assert_eq!(entries.len(), 2);
+
+        let only_oc = entries.iter().find(|e| e.name == "only_oc_id.pdf").unwrap();
+        assert_eq!(only_oc.id, "420");
+
+        let split = entries
+            .iter()
+            .find(|e| e.name == "split_propstats.pdf")
+            .unwrap();
+        assert_eq!(split.id, "9981");
     }
 }

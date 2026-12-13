@@ -14,6 +14,7 @@ pub mod models;
 pub use cache::TalkCacheStore;
 pub use client::{MAX_ATTACHMENT_UPLOAD_BYTES, TalkClient, validate_room_token};
 pub use models::{
-    CreateTalkRoomRequest, SendTalkMessageRequest, TalkCapabilities, TalkFileReference,
-    TalkMessage, TalkMessagesPage, TalkParentMessage, TalkRoom, TalkRoomType, TalkRoomsPage,
+    CreateTalkRoomRequest, SendTalkMessageRequest, ShareTalkFileReferenceRequest, TalkCapabilities,
+    TalkFileReference, TalkMessage, TalkMessagesPage, TalkParentMessage, TalkRoom, TalkRoomType,
+    TalkRoomsPage,
 };

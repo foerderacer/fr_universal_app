@@ -183,3 +183,25 @@ pub struct SendTalkMessageRequest {
     pub reply_to: Option<i64>,
     pub reference_id: Option<String>,
 }
+
+/// Request payload to reference an existing Nextcloud file in a Talk conversation (zero copies).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareTalkFileReferenceRequest {
+    pub token: String,
+    pub file_id: String,
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    #[specta(type = Option<f64>)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub etag: Option<String>,
+    /// Optional RFC 3339 timestamp (as returned by `FileEntry::modified_at`) or Unix epoch seconds.
+    #[serde(default)]
+    pub modified_at: Option<String>,
+    #[serde(default)]
+    pub reference_id: Option<String>,
+}
