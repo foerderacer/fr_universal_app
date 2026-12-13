@@ -28,7 +28,6 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   FileItemView_Serialize,
-  PreviewKind,
   TalkCapabilities,
   TalkFileReference_Serialize,
   TalkMessage_Serialize,
@@ -62,6 +61,7 @@ import {
   getTalkMessages,
   listTalkRooms,
   markTalkRead,
+  resolveTalkFileReference,
   saveTalkDraft,
   sendTalkMessage,
   shareTalkFileReference,
@@ -96,25 +96,6 @@ interface TalkMessagesEventPayload {
 
 const QUICK_REACTIONS = ["👍", "❤️", "👀"];
 const MAX_TALK_UPLOAD_BYTES = 50 * 1024 * 1024;
-
-function inferPreviewKind(name: string): PreviewKind {
-  const ext = name.split(".").pop()?.toLowerCase() ?? "";
-  if (ext === "md" || ext === "markdown") return "markdown";
-  if (ext === "pdf") return "pdf";
-  if (["png", "jpg", "jpeg", "webp", "gif", "bmp", "tiff"].includes(ext))
-    return "image";
-  if (["mp4", "webm", "mov", "mkv"].includes(ext)) return "video";
-  if (ext === "svg") return "vectorSvg";
-  if (ext === "ai") return "vectorAi";
-  if (ext === "dxf") return "vectorDxf";
-  if (ext === "eps") return "vectorEps";
-  if (["sldprt", "sldasm", "slddrw"].includes(ext)) return "solidWorks";
-  if (["stl", "glb", "gltf", "obj", "step", "stp"].includes(ext))
-    return "cad3d";
-  if (["txt", "json", "csv", "yml", "yaml", "log"].includes(ext))
-    return "plainText";
-  return "unsupported";
-}
 
 function mergeMessages(
   existing: TalkMessage_Serialize[],
@@ -241,6 +222,8 @@ export function TalkView({
   );
   const [previewFileRef, setPreviewFileRef] =
     useState<TalkFileReference_Serialize | null>(null);
+  const [resolvingFileRef, setResolvingFileRef] =
+    useState<TalkFileReference_Serialize | null>(null);
   const [previewExpanded, setPreviewExpanded] = useState(false);
   const [accessDeniedFile, setAccessDeniedFile] =
     useState<TalkFileReference_Serialize | null>(null);
@@ -261,6 +244,7 @@ export function TalkView({
   const lastMessageIdRef = useRef<number>(0);
   const previewFileRefRef = useRef<TalkFileReference_Serialize | null>(null);
   previewFileRefRef.current = previewFileRef;
+  const resolveFileReqSeqRef = useRef<number>(0);
   const selectedTokenRef = useRef<string | null>(null);
   selectedTokenRef.current = selectedToken;
   const roomsRef = useRef<TalkRoom_Serialize[]>([]);
@@ -434,8 +418,10 @@ export function TalkView({
       setRooms([]);
       setSelectedToken(null);
       setMessages([]);
+      resolveFileReqSeqRef.current += 1;
       setPreviewItem(null);
       setPreviewFileRef(null);
+      setResolvingFileRef(null);
       setAccessDeniedFile(null);
       setLoadingRooms(false);
       return;
@@ -515,8 +501,10 @@ export function TalkView({
     setLoadingOlder(false);
     setMessages([]);
     setMessagesFromCache(false);
+    resolveFileReqSeqRef.current += 1;
     setPreviewItem(null);
     setPreviewFileRef(null);
+    setResolvingFileRef(null);
     setPreviewExpanded(false);
     setAccessDeniedFile(null);
     setReplyTo(null);
@@ -885,29 +873,52 @@ export function TalkView({
     }
   }
 
-  function handleOpenFileReference(fileRef: TalkFileReference_Serialize) {
+  async function handleOpenFileReference(fileRef: TalkFileReference_Serialize) {
+    const seq = ++resolveFileReqSeqRef.current;
+    const roomToken = selectedTokenRef.current;
     setAccessDeniedFile(null);
+    setError(null);
+    setPreviewItem(null);
+    setPreviewFileRef(null);
+    setPreviewExpanded(false);
+    setResolvingFileRef(fileRef);
     onSetInspectorOpen(true);
-    if (!fileRef.path) {
-      setAccessDeniedFile(fileRef);
-      return;
+
+    try {
+      const resolved = await resolveTalkFileReference(
+        fileRef.fileId,
+        fileRef.path,
+      );
+      if (
+        resolveFileReqSeqRef.current !== seq ||
+        selectedTokenRef.current !== roomToken
+      ) {
+        return;
+      }
+      setPreviewFileRef(fileRef);
+      setPreviewItem(resolved);
+    } catch (err) {
+      if (
+        resolveFileReqSeqRef.current !== seq ||
+        selectedTokenRef.current !== roomToken
+      ) {
+        return;
+      }
+      const uf = toUserFacingError(err);
+      if (
+        uf.code === "not_found" ||
+        uf.code === "permission_denied" ||
+        uf.code === "invalid_input"
+      ) {
+        setAccessDeniedFile(fileRef);
+      } else {
+        setError(uf);
+      }
+    } finally {
+      if (resolveFileReqSeqRef.current === seq) {
+        setResolvingFileRef(null);
+      }
     }
-    const kind = inferPreviewKind(fileRef.name);
-    setPreviewFileRef(fileRef);
-    setPreviewItem({
-      entry: {
-        id: fileRef.fileId,
-        name: fileRef.name,
-        path: fileRef.path,
-        kind: "file",
-        size: fileRef.size,
-        mimeType: fileRef.mimeType,
-        etag: null,
-        modifiedAt: null,
-      },
-      previewKind: kind,
-      editable: kind === "markdown",
-    });
   }
 
   async function handleCopyMessage(msg: TalkMessage_Serialize) {
@@ -1208,14 +1219,42 @@ export function TalkView({
     </div>
   );
 
-  const inspectorNode = previewItem ? (
+  const inspectorNode = resolvingFileRef ? (
+    <div className="flex h-full flex-col bg-[var(--bg-sidebar)]">
+      <div className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] px-3">
+        <span className="truncate text-xs font-medium text-[var(--text-primary)]">
+          {resolvingFileRef.name}
+        </span>
+        <IconButton
+          size="xs"
+          label="Cancel"
+          onClick={() => {
+            resolveFileReqSeqRef.current += 1;
+            setResolvingFileRef(null);
+          }}
+        >
+          <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+        </IconButton>
+      </div>
+      <div
+        role="status"
+        aria-live="polite"
+        className="flex flex-1 items-center justify-center gap-2 p-6 text-xs text-[var(--text-muted)]"
+      >
+        <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.5} />
+        Locating file in your Nextcloud account…
+      </div>
+    </div>
+  ) : previewItem ? (
     <FilePreviewPane
       item={previewItem}
       expanded={previewExpanded}
       onToggleExpand={() => setPreviewExpanded((prev) => !prev)}
       onClose={() => {
+        resolveFileReqSeqRef.current += 1;
         setPreviewItem(null);
         setPreviewFileRef(null);
+        setResolvingFileRef(null);
         setPreviewExpanded(false);
       }}
       onRefreshFolder={() => {}}
@@ -1257,7 +1296,7 @@ export function TalkView({
                     <button
                       key={`${f.fileId}-${f.name}`}
                       type="button"
-                      onClick={() => handleOpenFileReference(f)}
+                      onClick={() => void handleOpenFileReference(f)}
                       className="flex w-full items-center gap-2 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-elevated)]"
                     >
                       <FileIcon
@@ -1632,7 +1671,9 @@ export function TalkView({
                                 <button
                                   type="button"
                                   onClick={() =>
-                                    handleOpenFileReference(msg.fileReference!)
+                                    void handleOpenFileReference(
+                                      msg.fileReference!,
+                                    )
                                   }
                                   className="mt-1.5 flex w-full max-w-md items-center gap-2.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-sidebar)] px-3 py-2 text-left transition-colors hover:bg-[var(--bg-elevated)]"
                                 >

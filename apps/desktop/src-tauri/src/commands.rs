@@ -2287,22 +2287,15 @@ fn talk_error_to_user_facing(err: FrError) -> UserFacingError {
                 technical_details: Some(msg.clone()),
             }
         }
-        FrError::InvalidInput(msg) if msg.starts_with("talk_bad_request:") => {
-            let rest = msg.trim_start_matches("talk_bad_request:").trim();
-            let (friendly, diag) = match rest.split_once(" | ") {
-                Some((f, d)) => (f.trim(), d.trim()),
-                None => (rest, rest),
-            };
-            UserFacingError {
-                code: "talk_bad_request".into(),
-                title: "Nextcloud Talk couldn't complete that action".into(),
-                message: friendly.to_owned(),
-                recovery_hint: Some(
-                    "Try again, or expand technical details if the problem persists.".into(),
-                ),
-                technical_details: Some(diag.to_owned()),
-            }
-        }
+        FrError::RemoteRejected { message, details } => UserFacingError {
+            code: "talk_bad_request".into(),
+            title: "Nextcloud Talk couldn't complete that action".into(),
+            message: message.clone(),
+            recovery_hint: Some(
+                "Try again, or expand technical details if the problem persists.".into(),
+            ),
+            technical_details: details.clone(),
+        },
         _ => UserFacingError::from(err),
     }
 }
@@ -2430,6 +2423,9 @@ pub async fn get_talk_messages(
     before_message_id: Option<f64>,
     limit: u32,
 ) -> Result<TalkMessagesPage, UserFacingError> {
+    let token = validate_room_token(&token)
+        .map_err(talk_error_to_user_facing)?
+        .to_owned();
     let client = state.talk_client().map_err(talk_error_to_user_facing)?;
     let scope = state
         .require_active_account_scope()
@@ -2474,13 +2470,16 @@ pub async fn send_talk_message(
     state: State<'_, AppState>,
     input: SendTalkMessageRequest,
 ) -> Result<TalkMessage, UserFacingError> {
+    let tok = validate_room_token(&input.token)
+        .map_err(talk_error_to_user_facing)?
+        .to_owned();
     let client = state.talk_client().map_err(talk_error_to_user_facing)?;
     let scope = state
         .require_active_account_scope()
         .map_err(talk_error_to_user_facing)?;
     let sent = client
         .send_message(
-            &input.token,
+            &tok,
             &input.message,
             input.reply_to,
             input.reference_id.as_deref(),
@@ -2488,7 +2487,6 @@ pub async fn send_talk_message(
         .await
         .map_err(talk_error_to_user_facing)?;
     let cache = state.talk_cache.clone();
-    let tok = input.token.trim().to_owned();
     let msg_clone = sent.clone();
     let _ = tokio::task::spawn_blocking(move || {
         let _ = cache.put_messages(&scope, &tok, &[msg_clone]);
@@ -2506,17 +2504,19 @@ pub async fn edit_talk_message(
     message_id: f64,
     message: String,
 ) -> Result<TalkMessage, UserFacingError> {
+    let tok = validate_room_token(&token)
+        .map_err(talk_error_to_user_facing)?
+        .to_owned();
     let client = state.talk_client().map_err(talk_error_to_user_facing)?;
     let scope = state
         .require_active_account_scope()
         .map_err(talk_error_to_user_facing)?;
     let id = f64_to_i64_id(message_id)?;
     let edited = client
-        .edit_message(&token, id, &message)
+        .edit_message(&tok, id, &message)
         .await
         .map_err(talk_error_to_user_facing)?;
     let cache = state.talk_cache.clone();
-    let tok = token;
     let msg_clone = edited.clone();
     let _ =
         tokio::task::spawn_blocking(move || cache.put_messages(&scope, &tok, &[msg_clone])).await;
@@ -2530,17 +2530,19 @@ pub async fn delete_talk_message(
     token: String,
     message_id: f64,
 ) -> Result<TalkMessage, UserFacingError> {
+    let tok = validate_room_token(&token)
+        .map_err(talk_error_to_user_facing)?
+        .to_owned();
     let client = state.talk_client().map_err(talk_error_to_user_facing)?;
     let scope = state
         .require_active_account_scope()
         .map_err(talk_error_to_user_facing)?;
     let id = f64_to_i64_id(message_id)?;
     let deleted = client
-        .delete_message(&token, id)
+        .delete_message(&tok, id)
         .await
         .map_err(talk_error_to_user_facing)?;
     let cache = state.talk_cache.clone();
-    let tok = token;
     let msg_clone = deleted.clone();
     let _ =
         tokio::task::spawn_blocking(move || cache.put_messages(&scope, &tok, &[msg_clone])).await;
@@ -2585,6 +2587,9 @@ pub async fn share_talk_file_reference(
     state: State<'_, AppState>,
     input: ShareTalkFileReferenceRequest,
 ) -> Result<TalkMessage, UserFacingError> {
+    let tok = validate_room_token(&input.token)
+        .map_err(talk_error_to_user_facing)?
+        .to_owned();
     let client = state.talk_client().map_err(talk_error_to_user_facing)?;
     let scope = state
         .require_active_account_scope()
@@ -2594,11 +2599,26 @@ pub async fn share_talk_file_reference(
         .await
         .map_err(talk_error_to_user_facing)?;
     let cache = state.talk_cache.clone();
-    let tok = input.token.trim().to_owned();
     let msg_clone = sent.clone();
     let _ =
         tokio::task::spawn_blocking(move || cache.put_messages(&scope, &tok, &[msg_clone])).await;
     Ok(sent)
+}
+
+/// Resolves a Talk file reference by its numeric Nextcloud file ID before previewing or editing,
+/// ensuring recipients never open an unrelated local file that happens to share the sender's path.
+#[tauri::command]
+#[specta::specta]
+pub async fn resolve_talk_file_reference(
+    state: State<'_, AppState>,
+    file_id: String,
+    hint_path: Option<String>,
+) -> Result<FileItemView, UserFacingError> {
+    let service = require_files_service(&state)?;
+    service
+        .resolve_file_reference(&file_id, hint_path.as_deref())
+        .await
+        .map_err(UserFacingError::from)
 }
 
 #[tauri::command]
@@ -2664,7 +2684,9 @@ pub async fn get_talk_draft(
     state: State<'_, AppState>,
     token: String,
 ) -> Result<Option<String>, UserFacingError> {
-    validate_room_token(&token).map_err(UserFacingError::from)?;
+    let token = validate_room_token(&token)
+        .map_err(talk_error_to_user_facing)?
+        .to_owned();
     let scope = state
         .require_active_account_scope()
         .map_err(UserFacingError::from)?;
@@ -2682,7 +2704,9 @@ pub async fn save_talk_draft(
     token: String,
     text: String,
 ) -> Result<(), UserFacingError> {
-    validate_room_token(&token).map_err(UserFacingError::from)?;
+    let token = validate_room_token(&token)
+        .map_err(talk_error_to_user_facing)?
+        .to_owned();
     let scope = state
         .require_active_account_scope()
         .map_err(UserFacingError::from)?;
@@ -2703,7 +2727,9 @@ pub async fn start_talk_polling(
     token: String,
     last_known_message_id: Option<f64>,
 ) -> Result<(), UserFacingError> {
-    validate_room_token(&token).map_err(talk_error_to_user_facing)?;
+    let token = validate_room_token(&token)
+        .map_err(talk_error_to_user_facing)?
+        .to_owned();
     let client = state.talk_client().map_err(talk_error_to_user_facing)?;
     let scope = state
         .require_active_account_scope()
@@ -3747,5 +3773,19 @@ mod tests {
                 .ends_with("-setup.exe")
         );
         assert!(parsed["platforms"]["darwin-aarch64"]["signature"].is_string());
+    }
+
+    #[test]
+    fn talk_remote_rejected_keeps_primary_message_clean_and_preserves_details() {
+        let uf = talk_error_to_user_facing(FrError::RemoteRejected {
+            message: "Nextcloud Talk rejected this file reference.".into(),
+            details: Some("HTTP 400 (message=raw | detail | stack, error=object)".into()),
+        });
+        assert_eq!(uf.code, "talk_bad_request");
+        assert_eq!(uf.message, "Nextcloud Talk rejected this file reference.");
+        assert_eq!(
+            uf.technical_details.as_deref(),
+            Some("HTTP 400 (message=raw | detail | stack, error=object)")
+        );
     }
 }

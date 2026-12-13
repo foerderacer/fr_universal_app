@@ -705,6 +705,84 @@ impl StorageBackend for NextcloudBackend {
             ))),
         }
     }
+
+    async fn resolve_file_by_id(&self, file_id: &str) -> Result<Option<FileEntry>> {
+        let Some(clean_id) = parse_positive_numeric_id(file_id) else {
+            return Ok(None);
+        };
+        let method = Method::from_bytes(b"SEARCH")
+            .map_err(|err| FrError::Other(format!("invalid WebDAV SEARCH method: {err}")))?;
+        let url = format!(
+            "{}/remote.php/dav/",
+            self.creds.server_url.trim_end_matches('/')
+        );
+        let encoded_user = utf8_percent_encode(&self.creds.login_name, PATH_SEGMENT_ENCODE_SET);
+        let body = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<d:searchrequest xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns">
+  <d:basicsearch>
+    <d:select>
+      <d:prop>
+        <d:resourcetype/>
+        <d:getcontentlength/>
+        <d:getcontenttype/>
+        <d:getetag/>
+        <d:getlastmodified/>
+        <oc:fileid/>
+        <oc:id/>
+      </d:prop>
+    </d:select>
+    <d:from>
+      <d:scope>
+        <d:href>/files/{encoded_user}</d:href>
+        <d:depth>infinity</d:depth>
+      </d:scope>
+    </d:from>
+    <d:where>
+      <d:eq>
+        <d:prop><oc:fileid/></d:prop>
+        <d:literal>{clean_id}</d:literal>
+      </d:eq>
+    </d:where>
+    <d:limit>
+      <d:nresults>1</d:nresults>
+    </d:limit>
+  </d:basicsearch>
+</d:searchrequest>"#
+        );
+
+        let resp = self
+            .client
+            .request(method, &url)
+            .basic_auth(&self.creds.login_name, Some(&self.creds.app_password))
+            .header("Content-Type", "text/xml; charset=utf-8")
+            .body(body)
+            .send()
+            .await
+            .map_err(|err| FrError::Network(format!("WebDAV SEARCH failed: {err}")))?;
+
+        match resp.status() {
+            StatusCode::MULTI_STATUS | StatusCode::OK => {
+                let xml = resp.text().await.map_err(|err| {
+                    FrError::Network(format!("failed reading WebDAV SEARCH XML: {err}"))
+                })?;
+                let entries =
+                    parse_multistatus_xml(&xml, &self.dav_base_path, &CloudPath::root(), false)?;
+                Ok(entries.into_iter().find(|e| e.id == clean_id))
+            }
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(FrError::AuthRequired(
+                "Nextcloud session expired or unauthorized".into(),
+            )),
+            StatusCode::NOT_FOUND
+            | StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::NOT_IMPLEMENTED
+            | StatusCode::BAD_REQUEST => Ok(None),
+            other => Err(FrError::Network(format!(
+                "Nextcloud WebDAV SEARCH returned HTTP {}",
+                other.as_u16()
+            ))),
+        }
+    }
 }
 
 fn local_name(raw: &str) -> String {
@@ -744,24 +822,38 @@ struct RawPropStat {
     oc_id: Option<String>,
 }
 
-/// Extracts a positive numeric file ID from Nextcloud's `<oc:id>` value (e.g.
-/// `"00009981ocabcdef1234"` -> `"9981"`), returning `None` if no valid positive prefix exists.
+/// Parses a positive base-10 Nextcloud file ID that fits in `u64` (rejecting `"0"`, leading
+/// signs, non-digits, and integer overflow), returning its canonical decimal representation.
+fn parse_positive_numeric_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let parsed = trimmed.parse::<u64>().ok()?;
+    (parsed > 0).then(|| parsed.to_string())
+}
+
+/// Extracts a positive numeric file ID from Nextcloud's `<oc:id>` value:
+/// - pure positive numeric IDs (`"42"`, `"00000420"`), or
+/// - recognized Nextcloud composite IDs (`<digits>oc<alnum+>`, e.g. `"00009981ocabcdef1234"`).
+///
+/// Unknown opaque suffixes (e.g. `"123garbage"`) and zero/overflow IDs return `None` so the
+/// caller preserves the original opaque value instead of manufacturing an incorrect file ID.
 fn extract_numeric_id_from_oc_id(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
+    if let Some(numeric) = parse_positive_numeric_id(trimmed) {
+        return Some(numeric);
+    }
     let digits_len = trimmed.bytes().take_while(u8::is_ascii_digit).count();
     if digits_len == 0 {
         return None;
     }
     let suffix = &trimmed[digits_len..];
-    if !suffix.is_empty() && !suffix.chars().all(|c| c.is_ascii_alphanumeric()) {
+    let instance_rest = suffix.strip_prefix("oc")?;
+    if instance_rest.is_empty() || !instance_rest.chars().all(|c| c.is_ascii_alphanumeric()) {
         return None;
     }
-    let stripped = trimmed[..digits_len].trim_start_matches('0');
-    if stripped.is_empty() {
-        None
-    } else {
-        Some(stripped.to_owned())
-    }
+    parse_positive_numeric_id(&trimmed[..digits_len])
 }
 
 #[derive(Default)]
@@ -951,7 +1043,10 @@ fn parse_multistatus_xml(
         }
 
         let resolved_id = oc_fileid
+            .as_deref()
+            .and_then(parse_positive_numeric_id)
             .or_else(|| oc_id.as_deref().and_then(extract_numeric_id_from_oc_id))
+            .or(oc_fileid)
             .or(oc_id)
             .unwrap_or_else(|| cloud_path.as_str().to_owned());
 
@@ -1306,7 +1401,7 @@ mod tests {
             </d:propstat>
           </d:response>
           <d:response>
-            <d:href>/remote.php/dav/files/alice/split_propstats.pdf</d:href>
+            <d:href>/remote.php/dav/files/alice/fileid_first.pdf</d:href>
             <d:propstat>
               <d:prop>
                 <d:resourcetype/>
@@ -1316,7 +1411,23 @@ mod tests {
             </d:propstat>
             <d:propstat>
               <d:prop>
-                <oc:id>00009981ocabcdef1234</oc:id>
+                <oc:id>00007777ocabcdef1234</oc:id>
+              </d:prop>
+              <d:status>HTTP/1.1 200 OK</d:status>
+            </d:propstat>
+          </d:response>
+          <d:response>
+            <d:href>/remote.php/dav/files/alice/oc_id_first.pdf</d:href>
+            <d:propstat>
+              <d:prop>
+                <d:resourcetype/>
+                <oc:id>00006666ocabcdef1234</oc:id>
+              </d:prop>
+              <d:status>HTTP/1.1 200 OK</d:status>
+            </d:propstat>
+            <d:propstat>
+              <d:prop>
+                <oc:fileid>8882</oc:fileid>
               </d:prop>
               <d:status>HTTP/1.1 200 OK</d:status>
             </d:propstat>
@@ -1327,6 +1438,32 @@ mod tests {
               <d:prop>
                 <d:resourcetype/>
                 <oc:id>00000420ocabcdef1234</oc:id>
+              </d:prop>
+              <d:status>HTTP/1.1 200 OK</d:status>
+            </d:propstat>
+            <d:propstat>
+              <d:prop>
+                <oc:fileid>5555</oc:fileid>
+              </d:prop>
+              <d:status>HTTP/1.1 404 Not Found</d:status>
+            </d:propstat>
+          </d:response>
+          <d:response>
+            <d:href>/remote.php/dav/files/alice/malformed_suffix.pdf</d:href>
+            <d:propstat>
+              <d:prop>
+                <d:resourcetype/>
+                <oc:id>123garbage</oc:id>
+              </d:prop>
+              <d:status>HTTP/1.1 200 OK</d:status>
+            </d:propstat>
+          </d:response>
+          <d:response>
+            <d:href>/remote.php/dav/files/alice/zero_oc_id.pdf</d:href>
+            <d:propstat>
+              <d:prop>
+                <d:resourcetype/>
+                <oc:id>00000000ocabcdef1234</oc:id>
               </d:prop>
               <d:status>HTTP/1.1 200 OK</d:status>
             </d:propstat>
@@ -1341,15 +1478,80 @@ mod tests {
 
         let backend = test_backend(server.uri());
         let entries = backend.list(&CloudPath::root()).await.unwrap();
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 5);
+
+        let fileid_first = entries
+            .iter()
+            .find(|e| e.name == "fileid_first.pdf")
+            .unwrap();
+        assert_eq!(fileid_first.id, "9981");
+
+        let oc_id_first = entries
+            .iter()
+            .find(|e| e.name == "oc_id_first.pdf")
+            .unwrap();
+        assert_eq!(oc_id_first.id, "8882");
 
         let only_oc = entries.iter().find(|e| e.name == "only_oc_id.pdf").unwrap();
         assert_eq!(only_oc.id, "420");
 
-        let split = entries
+        let malformed = entries
             .iter()
-            .find(|e| e.name == "split_propstats.pdf")
+            .find(|e| e.name == "malformed_suffix.pdf")
             .unwrap();
-        assert_eq!(split.id, "9981");
+        assert_eq!(malformed.id, "123garbage");
+
+        let zero_oc = entries.iter().find(|e| e.name == "zero_oc_id.pdf").unwrap();
+        assert_eq!(zero_oc.id, "00000000ocabcdef1234");
+    }
+
+    #[tokio::test]
+    async fn webdav_resolve_file_by_id_queries_search_endpoint() {
+        let server = MockServer::start().await;
+        let xml = r#"<?xml version="1.0"?>
+        <d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+          <d:response>
+            <d:href>/remote.php/dav/files/alice/Shared/wing_mount.sldprt</d:href>
+            <d:propstat>
+              <d:prop>
+                <d:resourcetype/>
+                <d:getcontentlength>524288</d:getcontentlength>
+                <d:getcontenttype>application/octet-stream</d:getcontenttype>
+                <d:getetag>"abc123"</d:getetag>
+                <oc:fileid>9981</oc:fileid>
+              </d:prop>
+              <d:status>HTTP/1.1 200 OK</d:status>
+            </d:propstat>
+          </d:response>
+        </d:multistatus>"#;
+
+        Mock::given(method("SEARCH"))
+            .and(path("/remote.php/dav/"))
+            .and(wiremock::matchers::body_string_contains(
+                "<d:href>/files/alice</d:href>",
+            ))
+            .and(wiremock::matchers::body_string_contains(
+                "<d:literal>9981</d:literal>",
+            ))
+            .respond_with(ResponseTemplate::new(207).set_body_string(xml))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let backend = test_backend(server.uri());
+        let resolved = backend.resolve_file_by_id("9981").await.unwrap().unwrap();
+        assert_eq!(resolved.id, "9981");
+        assert_eq!(resolved.path.as_str(), "/Shared/wing_mount.sldprt");
+        assert_eq!(resolved.size, 524_288);
+
+        // Zero and non-numeric IDs must short-circuit without calling SEARCH.
+        assert!(backend.resolve_file_by_id("0").await.unwrap().is_none());
+        assert!(
+            backend
+                .resolve_file_by_id("not-a-number")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

@@ -160,6 +160,31 @@ fn format_ocs_diagnostic(status: StatusCode, body: &str) -> String {
     }
 }
 
+/// Validates a positive base-10 Nextcloud file ID that fits in `u64`, returning its canonical
+/// decimal representation (rejecting empty strings, `"0"`, non-digits, and integer overflow).
+fn validate_positive_file_id(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(FrError::InvalidInput(
+            "This file does not have a valid numeric Nextcloud file ID and cannot be referenced directly."
+                .into(),
+        ));
+    }
+    let parsed = trimmed.parse::<u64>().map_err(|_| {
+        FrError::InvalidInput(
+            "This file does not have a valid numeric Nextcloud file ID and cannot be referenced directly."
+                .into(),
+        )
+    })?;
+    if parsed == 0 {
+        return Err(FrError::InvalidInput(
+            "This file does not have a valid numeric Nextcloud file ID and cannot be referenced directly."
+                .into(),
+        ));
+    }
+    Ok(parsed.to_string())
+}
+
 fn parse_mtime_unix_seconds(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -207,14 +232,19 @@ impl TalkClient {
                 "You don't have permission to perform this action in Nextcloud Talk.".into()
             })),
             StatusCode::BAD_REQUEST => {
-                let friendly = server_hint.unwrap_or_else(|| match error_code.as_deref() {
+                // Prefer known structured `ocs.data.error` mappings over raw server messages so
+                // technical backend text never leaks into primary UI copy or MCP tool errors.
+                let friendly = match error_code.as_deref() {
                     Some("object") => "Nextcloud Talk rejected this file reference. Some conversations (such as bridged rooms) do not support linked files.".into(),
                     Some("link") => "Nextcloud Talk rejected the file link because it did not match a trusted server domain.".into(),
                     Some("message") => "Nextcloud Talk could not post this message right now.".into(),
                     _ => "Nextcloud Talk could not process that request.".into(),
-                });
+                };
                 let diag = format_ocs_diagnostic(status, body);
-                FrError::InvalidInput(format!("talk_bad_request: {friendly} | {diag}"))
+                FrError::RemoteRejected {
+                    message: friendly,
+                    details: Some(diag),
+                }
             }
             StatusCode::NOT_FOUND => {
                 FrError::NotFound("This conversation or message was not found on Nextcloud.".into())
@@ -731,13 +761,7 @@ impl TalkClient {
         req: &ShareTalkFileReferenceRequest,
     ) -> Result<TalkMessage> {
         let token = validate_room_token(&req.token)?;
-        let clean_id = req.file_id.trim();
-        if clean_id.is_empty() || !clean_id.chars().all(|c| c.is_ascii_digit()) {
-            return Err(FrError::InvalidInput(
-                "This file does not have a numeric Nextcloud file ID and cannot be referenced directly."
-                    .into(),
-            ));
-        }
+        let clean_id = validate_positive_file_id(&req.file_id)?;
 
         let cloud_path = CloudPath::parse(&req.path)?;
         if cloud_path.is_root() {
@@ -1292,23 +1316,32 @@ mod tests {
                 .is_err()
         );
 
-        // Root path must be rejected before hitting the server.
-        assert!(
-            client
-                .share_file_reference(&ShareTalkFileReferenceRequest {
-                    token: "team-eng".into(),
-                    file_id: "9981".into(),
-                    name: "root".into(),
-                    path: "/".into(),
-                    size: None,
-                    mime_type: None,
-                    etag: None,
-                    modified_at: None,
-                    reference_id: None,
-                })
-                .await
-                .is_err()
-        );
+        // Root path, zero ID, and overflowing numeric IDs must be rejected before hitting the server.
+        for (bad_id, bad_path) in [
+            ("9981", "/"),
+            ("0", "/CAD/wing_mount.sldprt"),
+            ("00000000", "/CAD/wing_mount.sldprt"),
+            ("99999999999999999999999999999999", "/CAD/wing_mount.sldprt"),
+            ("123garbage", "/CAD/wing_mount.sldprt"),
+        ] {
+            assert!(
+                client
+                    .share_file_reference(&ShareTalkFileReferenceRequest {
+                        token: "team-eng".into(),
+                        file_id: bad_id.into(),
+                        name: "wing_mount.sldprt".into(),
+                        path: bad_path.into(),
+                        size: None,
+                        mime_type: None,
+                        etag: None,
+                        modified_at: None,
+                        reference_id: None,
+                    })
+                    .await
+                    .is_err(),
+                "expected rejection for id={bad_id}, path={bad_path}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1430,13 +1463,18 @@ mod tests {
             matches!(client.send_message("maint", "hi", None, None).await, Err(FrError::Network(m)) if m.contains("talk_maintenance"))
         );
 
-        // HTTP 400 with empty `ocs.meta.message` and `ocs.data.error = "object"` must map to a
-        // friendly message while retaining diagnostic details.
+        // HTTP 400 with technical `ocs.meta.message` containing ` | ` and `ocs.data.error = "object"`
+        // must keep primary `message` / `Display` non-technical while preserving exact server
+        // diagnostics structurally in `details`.
         Mock::given(method("POST"))
             .and(path("/ocs/v2.php/apps/spreed/api/v1/chat/matrix/share"))
             .respond_with(ResponseTemplate::new(400).set_body_json(json!({
                 "ocs": {
-                    "meta": { "status": "failure", "statuscode": 400, "message": "" },
+                    "meta": {
+                        "status": "failure",
+                        "statuscode": 400,
+                        "message": "InvalidObjectExeption | missing keys | raw detail"
+                    },
                     "data": { "error": "object" }
                 }
             })))
@@ -1456,9 +1494,22 @@ mod tests {
                 reference_id: None,
             })
             .await;
-        assert!(
-            matches!(bad_ref, Err(FrError::InvalidInput(m)) if m.starts_with("talk_bad_request:") && m.contains("HTTP 400 (error=object)"))
-        );
+        match bad_ref {
+            Err(err @ FrError::RemoteRejected { .. }) => {
+                // MCP / Display output stays clean and non-technical without delimiter artifacts.
+                let display = err.to_string();
+                assert!(display.contains("Nextcloud Talk rejected this file reference"));
+                assert!(!display.contains("InvalidObjectExeption"));
+                assert!(!display.contains(" | "));
+                if let FrError::RemoteRejected { details, .. } = err {
+                    let diag = details.expect("diagnostic details present");
+                    assert!(diag.contains("HTTP 400"));
+                    assert!(diag.contains("InvalidObjectExeption | missing keys | raw detail"));
+                    assert!(diag.contains("error=object"));
+                }
+            }
+            other => panic!("expected FrError::RemoteRejected, got {other:?}"),
+        }
     }
 
     #[tokio::test]

@@ -98,6 +98,63 @@ impl FilesService {
         Ok(entries.into_iter().map(Self::enrich).collect())
     }
 
+    /// Resolves a referenced Nextcloud file by its numeric file ID before previewing or editing.
+    ///
+    /// If `hint_path` is supplied (e.g. from a Talk rich-object snapshot), `stat` is tried first
+    /// as a fast path, **only accepting the entry if its `id` matches `file_id` and it is a file**.
+    /// On a missing path or mismatched ID (e.g. another user has an unrelated file at the sender's
+    /// path, or the file was moved/mounted elsewhere), falls back to `StorageBackend::resolve_file_by_id`.
+    pub async fn resolve_file_reference(
+        &self,
+        file_id: &str,
+        hint_path: Option<&str>,
+    ) -> Result<FileItemView> {
+        let trimmed = file_id.trim();
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(FrError::InvalidInput(
+                "This file reference does not have a valid numeric Nextcloud file ID.".into(),
+            ));
+        }
+        let parsed = trimmed.parse::<u64>().map_err(|_| {
+            FrError::InvalidInput(
+                "This file reference does not have a valid numeric Nextcloud file ID.".into(),
+            )
+        })?;
+        if parsed == 0 {
+            return Err(FrError::InvalidInput(
+                "This file reference does not have a valid numeric Nextcloud file ID.".into(),
+            ));
+        }
+        let canonical_id = parsed.to_string();
+
+        if let Some(raw_hint) = hint_path.map(str::trim).filter(|s| !s.is_empty())
+            && let Ok(cloud_hint) = CloudPath::parse(raw_hint)
+            && !cloud_hint.is_root()
+        {
+            match self.storage.stat(&cloud_hint).await {
+                Ok(entry) if entry.kind == FileKind::File && entry.id == canonical_id => {
+                    return Ok(Self::enrich(entry));
+                }
+                Err(FrError::AuthRequired(msg)) => return Err(FrError::AuthRequired(msg)),
+                Ok(_) | Err(_) => {
+                    // Mismatched file ID, directory, or missing path in viewer's account:
+                    // fall through to authoritative file-ID lookup.
+                }
+            }
+        }
+
+        if let Some(entry) = self.storage.resolve_file_by_id(&canonical_id).await?
+            && entry.kind == FileKind::File
+            && entry.id == canonical_id
+        {
+            return Ok(Self::enrich(entry));
+        }
+
+        Err(FrError::NotFound(format!(
+            "Referenced file #{canonical_id} was not found in your Nextcloud account."
+        )))
+    }
+
     pub async fn search_folder(
         &self,
         raw_path: &str,
@@ -467,5 +524,107 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    struct MockIdBackend {
+        entries: Vec<FileEntry>,
+    }
+
+    #[async_trait::async_trait]
+    impl StorageBackend for MockIdBackend {
+        async fn list(&self, _path: &CloudPath) -> Result<Vec<FileEntry>> {
+            Ok(self.entries.clone())
+        }
+        async fn stat(&self, path: &CloudPath) -> Result<FileEntry> {
+            self.entries
+                .iter()
+                .find(|e| e.path == *path)
+                .cloned()
+                .ok_or_else(|| FrError::NotFound(path.to_string()))
+        }
+        async fn read(&self, path: &CloudPath) -> Result<(Bytes, Etag)> {
+            Err(FrError::NotFound(path.to_string()))
+        }
+        async fn read_range(&self, path: &CloudPath, _s: u64, _e: Option<u64>) -> Result<Bytes> {
+            Err(FrError::NotFound(path.to_string()))
+        }
+        async fn write(&self, path: &CloudPath, _d: Bytes, _e: Option<&Etag>) -> Result<Etag> {
+            Err(FrError::NotFound(path.to_string()))
+        }
+        async fn create_new(&self, path: &CloudPath, _d: Bytes) -> Result<Etag> {
+            Err(FrError::NotFound(path.to_string()))
+        }
+        async fn mkdir(&self, _path: &CloudPath) -> Result<()> {
+            Ok(())
+        }
+        async fn rename(&self, _from: &CloudPath, _to: &CloudPath) -> Result<()> {
+            Ok(())
+        }
+        async fn delete(&self, _path: &CloudPath) -> Result<()> {
+            Ok(())
+        }
+        async fn thumbnail(&self, _id: &str, _w: u32, _h: u32) -> Result<Option<Bytes>> {
+            Ok(None)
+        }
+        async fn resolve_file_by_id(&self, file_id: &str) -> Result<Option<FileEntry>> {
+            Ok(self.entries.iter().find(|e| e.id == file_id).cloned())
+        }
+    }
+
+    fn mock_entry(id: &str, path: &str, kind: FileKind) -> FileEntry {
+        let cloud_path = CloudPath::parse(path).unwrap();
+        FileEntry {
+            id: id.into(),
+            name: cloud_path.file_name().unwrap_or("/").to_owned(),
+            path: cloud_path,
+            kind,
+            size: 128,
+            mime_type: Some("text/markdown".into()),
+            etag: Some(Etag::new("etag1")),
+            modified_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_file_reference_rejects_mismatched_id_at_hint_path_and_resolves_real_path() {
+        // Bob has his own unrelated file #1234 at Alice's path `/Projects/spec.md`, while the
+        // actual referenced file #9981 lives at `/Shared/Team/spec.md` in Bob's account.
+        let backend = Arc::new(MockIdBackend {
+            entries: vec![
+                mock_entry("1234", "/Projects/spec.md", FileKind::File),
+                mock_entry("9981", "/Shared/Team/spec.md", FileKind::File),
+            ],
+        });
+        let service = FilesService::new(backend);
+
+        let resolved = service
+            .resolve_file_reference("9981", Some("/Projects/spec.md"))
+            .await
+            .unwrap();
+        assert_eq!(resolved.entry.id, "9981");
+        assert_eq!(resolved.entry.path.as_str(), "/Shared/Team/spec.md");
+        assert_eq!(resolved.preview_kind, Some(PreviewKind::Markdown));
+        assert!(resolved.editable);
+
+        // When Bob has an unrelated file at `/Projects/spec.md` and does NOT have access to
+        // file #5555 at all, resolution MUST fail with NotFound rather than opening Bob's #1234.
+        let missing = service
+            .resolve_file_reference("5555", Some("/Projects/spec.md"))
+            .await;
+        assert!(matches!(missing, Err(FrError::NotFound(_))));
+
+        // Invalid / zero / overflow file IDs are rejected before storage access.
+        assert!(matches!(
+            service
+                .resolve_file_reference("0", Some("/Projects/spec.md"))
+                .await,
+            Err(FrError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            service
+                .resolve_file_reference("99999999999999999999999999", None)
+                .await,
+            Err(FrError::InvalidInput(_))
+        ));
     }
 }

@@ -816,6 +816,10 @@ impl<B: StorageBackend + 'static> StorageBackend for CachedStorage<B> {
         self.inner.stat(path).await
     }
 
+    async fn resolve_file_by_id(&self, file_id: &str) -> Result<Option<FileEntry>> {
+        self.inner.resolve_file_by_id(file_id).await
+    }
+
     async fn read(&self, path: &CloudPath) -> Result<(Bytes, Etag)> {
         // Check remote metadata for current ETag first if available, or fetch directly.
         if let Ok(entry) = self.inner.stat(path).await

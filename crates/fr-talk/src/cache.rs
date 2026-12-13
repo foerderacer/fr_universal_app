@@ -151,6 +151,7 @@ impl TalkCacheStore {
         if messages.is_empty() {
             return Ok(());
         }
+        let token = token.trim();
         let mut conn = self
             .conn
             .lock()
@@ -191,6 +192,7 @@ impl TalkCacheStore {
         token: &str,
         limit: usize,
     ) -> Result<Vec<TalkMessage>> {
+        let token = token.trim();
         let capped = (limit.clamp(1, MAX_CACHED_MESSAGES_PER_ROOM as usize)) as i64;
         let conn = self
             .conn
@@ -220,6 +222,7 @@ impl TalkCacheStore {
     }
 
     pub fn save_draft(&self, account_scope: &str, token: &str, text: &str) -> Result<()> {
+        let token = token.trim();
         let trimmed = text.trim();
         let conn = self
             .conn
@@ -247,6 +250,7 @@ impl TalkCacheStore {
     }
 
     pub fn get_draft(&self, account_scope: &str, token: &str) -> Result<Option<String>> {
+        let token = token.trim();
         let conn = self
             .conn
             .lock()
@@ -410,6 +414,18 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some("Bob draft")
+        );
+
+        // Whitespace-padded tokens must normalize to the same cache key.
+        store
+            .save_draft("https://cloud.example|bob", "  abc123  ", "Updated draft")
+            .unwrap();
+        assert_eq!(
+            store
+                .get_draft("https://cloud.example|bob", "abc123")
+                .unwrap()
+                .as_deref(),
+            Some("Updated draft")
         );
     }
 }

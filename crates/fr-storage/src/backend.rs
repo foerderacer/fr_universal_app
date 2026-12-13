@@ -35,4 +35,11 @@ pub trait StorageBackend: Send + Sync {
     async fn rename(&self, from: &CloudPath, to: &CloudPath) -> Result<()>;
     async fn delete(&self, path: &CloudPath) -> Result<()>;
     async fn thumbnail(&self, file_id: &str, width: u32, height: u32) -> Result<Option<Bytes>>;
+
+    /// Resolves an accessible entry by its backend-specific numeric file ID (e.g. Nextcloud
+    /// `oc:fileid`), independent of any sender-supplied path hint. Returns `Ok(None)` when the
+    /// backend does not support ID lookup or no matching entry is accessible.
+    async fn resolve_file_by_id(&self, _file_id: &str) -> Result<Option<FileEntry>> {
+        Ok(None)
+    }
 }
