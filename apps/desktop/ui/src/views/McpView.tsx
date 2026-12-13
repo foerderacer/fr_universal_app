@@ -58,6 +58,7 @@ import {
   upsertExternalMcpServer,
 } from "../lib/mcpClient";
 import { toUserFacingError } from "../lib/workspaceClient";
+import { enqueueWorkspaceConfigMutation } from "../lib/workspaceConfigQueue";
 
 interface McpViewProps {
   isNextcloudConnected: boolean;
@@ -234,14 +235,16 @@ export function McpView({
     const parsedPort = parsePort();
     setPortInput(String(parsedPort));
     try {
-      const res = await configureMcpServer({
-        enabled: nextEnabled,
-        port: parsedPort,
-        requireWriteApproval: requireApproval,
+      await enqueueWorkspaceConfigMutation(async () => {
+        const res = await configureMcpServer({
+          enabled: nextEnabled,
+          port: parsedPort,
+          requireWriteApproval: requireApproval,
+        });
+        setStatus(res.status);
+        onOverviewUpdated(res.overview);
+        if (!nextEnabled) setSnippet(null);
       });
-      setStatus(res.status);
-      onOverviewUpdated(res.overview);
-      if (!nextEnabled) setSnippet(null);
     } catch (err) {
       setError(toUserFacingError(err));
     } finally {
@@ -720,16 +723,15 @@ export function McpView({
                         }
                         setConfirmDisableApproval(false);
                         setRequireApproval(true);
-                        void configureMcpServer({
-                          enabled: Boolean(status?.running),
-                          port: parsePort(),
-                          requireWriteApproval: true,
-                        })
-                          .then((res) => {
-                            setStatus(res.status);
-                            onOverviewUpdated(res.overview);
-                          })
-                          .catch((err) => setError(toUserFacingError(err)));
+                        void enqueueWorkspaceConfigMutation(async () => {
+                          const res = await configureMcpServer({
+                            enabled: Boolean(status?.running),
+                            port: parsePort(),
+                            requireWriteApproval: true,
+                          });
+                          setStatus(res.status);
+                          onOverviewUpdated(res.overview);
+                        }).catch((err) => setError(toUserFacingError(err)));
                       }}
                     />
                   </div>
@@ -747,16 +749,15 @@ export function McpView({
                         onClick={() => {
                           setConfirmDisableApproval(false);
                           setRequireApproval(false);
-                          void configureMcpServer({
-                            enabled: Boolean(status?.running),
-                            port: parsePort(),
-                            requireWriteApproval: false,
-                          })
-                            .then((res) => {
-                              setStatus(res.status);
-                              onOverviewUpdated(res.overview);
-                            })
-                            .catch((err) => setError(toUserFacingError(err)));
+                          void enqueueWorkspaceConfigMutation(async () => {
+                            const res = await configureMcpServer({
+                              enabled: Boolean(status?.running),
+                              port: parsePort(),
+                              requireWriteApproval: false,
+                            });
+                            setStatus(res.status);
+                            onOverviewUpdated(res.overview);
+                          }).catch((err) => setError(toUserFacingError(err)));
                         }}
                         className="rounded bg-[var(--status-warning)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-warning-fg)]"
                       >

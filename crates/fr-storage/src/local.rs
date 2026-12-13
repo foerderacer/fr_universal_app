@@ -426,6 +426,7 @@ impl StorageBackend for LocalFsBackend {
             let _guard = guard;
             let fs_path = Self::resolve_contained_sync(&root, &path, true)?;
 
+            let has_expected_etag = expected_etag.is_some();
             if let Some(expected) = expected_etag {
                 let current = std::fs::read(&fs_path).map_err(|err| {
                     if err.kind() == std::io::ErrorKind::NotFound {
@@ -447,10 +448,18 @@ impl StorageBackend for LocalFsBackend {
             let parent = fs_path.parent().ok_or_else(|| {
                 FrError::InvalidPath("target path has no parent directory".into())
             })?;
-            std::fs::create_dir_all(parent)?;
+            if !has_expected_etag {
+                std::fs::create_dir_all(parent)?;
+            }
 
             let new_etag = Self::compute_etag(&data);
-            let mut tmp = NamedTempFile::new_in(parent)?;
+            let mut tmp = NamedTempFile::new_in(parent).map_err(|err| {
+                if has_expected_etag && err.kind() == std::io::ErrorKind::NotFound {
+                    FrError::NotFound(path.to_string())
+                } else {
+                    FrError::Io(err)
+                }
+            })?;
             tmp.write_all(&data)?;
             tmp.as_file().sync_all()?;
             tmp.persist(&fs_path)

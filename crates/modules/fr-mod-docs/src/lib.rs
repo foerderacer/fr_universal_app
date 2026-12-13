@@ -2005,36 +2005,32 @@ body {{
 .fr-md-preview .fr-mermaid-block svg .edge-pattern-dashed {{ stroke-dasharray: 5, 5; }}
 .fr-md-preview .fr-mermaid-block svg .dotted-line,
 .fr-md-preview .fr-mermaid-block svg .edge-pattern-dotted {{ stroke-dasharray: 2, 2; }}
-.fr-md-preview .fr-mermaid-block svg [id$="-arrowhead"] path,
-.fr-md-preview .fr-mermaid-block svg [id$="-filled-head"] path,
-.fr-md-preview .fr-mermaid-block svg [id$="-sequencenumber"] circle,
-.fr-md-preview .fr-mermaid-block svg [id$="-solidTopArrowHead"] path,
-.fr-md-preview .fr-mermaid-block svg [id$="-solidBottomArrowHead"] path,
-.fr-md-preview .fr-mermaid-block svg [id$="-pointEnd"] path,
-.fr-md-preview .fr-mermaid-block svg [id$="-pointStart"] path,
-.fr-md-preview .fr-mermaid-block svg [id$="-compositionStart"] path,
-.fr-md-preview .fr-mermaid-block svg [id$="-compositionEnd"] path,
+.fr-md-preview .fr-mermaid-block svg marker path,
+.fr-md-preview .fr-mermaid-block svg marker polygon,
+.fr-md-preview .fr-mermaid-block svg marker circle,
 .fr-md-preview .fr-mermaid-block svg .composition,
-.fr-md-preview .fr-mermaid-block svg [id$="-dependencyStart"] path,
-.fr-md-preview .fr-mermaid-block svg [id$="-dependencyEnd"] path,
 .fr-md-preview .fr-mermaid-block svg .dependency,
 .fr-md-preview .fr-mermaid-block svg .arrowheadPath {{ fill: var(--text-secondary); stroke: var(--text-secondary); }}
-.fr-md-preview .fr-mermaid-block svg [id$="-crosshead"] path,
-.fr-md-preview .fr-mermaid-block svg [id$="-stickTopArrowHead"] path,
-.fr-md-preview .fr-mermaid-block svg [id$="-stickBottomArrowHead"] path,
-.fr-md-preview .fr-mermaid-block svg [id$="-aggregationStart"] path,
-.fr-md-preview .fr-mermaid-block svg [id$="-aggregationEnd"] path,
+.fr-md-preview .fr-mermaid-block svg marker[id*="aggregation"] path,
+.fr-md-preview .fr-mermaid-block svg marker[id*="aggregation"] polygon,
 .fr-md-preview .fr-mermaid-block svg .aggregation,
-.fr-md-preview .fr-mermaid-block svg [id$="-extensionStart"] path,
-.fr-md-preview .fr-mermaid-block svg [id$="-extensionEnd"] path,
+.fr-md-preview .fr-mermaid-block svg marker[id*="extension"] path,
+.fr-md-preview .fr-mermaid-block svg marker[id*="extension"] polygon,
 .fr-md-preview .fr-mermaid-block svg .extension,
-.fr-md-preview .fr-mermaid-block svg [id$="-lollipopStart"] circle,
-.fr-md-preview .fr-mermaid-block svg [id$="-lollipopEnd"] circle,
+.fr-md-preview .fr-mermaid-block svg marker[id*="lollipop"] circle,
 .fr-md-preview .fr-mermaid-block svg .lollipop,
-.fr-md-preview .fr-mermaid-block svg [id$="-crossEnd"] path,
-.fr-md-preview .fr-mermaid-block svg [id$="-crossStart"] path,
-.fr-md-preview .fr-mermaid-block svg [id$="-circleEnd"] circle,
-.fr-md-preview .fr-mermaid-block svg [id$="-circleStart"] circle {{ fill: transparent; stroke: var(--text-secondary); stroke-width: 1.5px; }}
+.fr-md-preview .fr-mermaid-block svg marker[id*="cross"] path,
+.fr-md-preview .fr-mermaid-block svg marker.cross path,
+.fr-md-preview .fr-mermaid-block svg marker[id*="stickTopArrowHead"] path,
+.fr-md-preview .fr-mermaid-block svg marker[id*="stickBottomArrowHead"] path,
+.fr-md-preview .fr-mermaid-block svg marker[id*="circleStart"] circle,
+.fr-md-preview .fr-mermaid-block svg marker[id*="circleEnd"] circle,
+.fr-md-preview .fr-mermaid-block svg marker[id*="onlyOne"] path,
+.fr-md-preview .fr-mermaid-block svg marker[id*="zeroOrOne"] path,
+.fr-md-preview .fr-mermaid-block svg marker[id*="zeroOrOne"] circle,
+.fr-md-preview .fr-mermaid-block svg marker[id*="oneOrMore"] path,
+.fr-md-preview .fr-mermaid-block svg marker[id*="zeroOrMore"] path,
+.fr-md-preview .fr-mermaid-block svg marker[id*="zeroOrMore"] circle {{ fill: transparent; stroke: var(--text-secondary); stroke-width: 1.5px; }}
 .fr-md-preview .fr-mermaid-block svg text {{ fill: var(--text-primary); }}
 .fr-md-preview .fr-mermaid-block svg .cluster rect {{ fill: var(--bg-app); stroke: var(--border-hairline); }}
 .fr-md-preview .fr-mermaid-block svg .task {{ fill: var(--accent); stroke: var(--accent-text); }}
@@ -3176,11 +3172,10 @@ mod tests {
         assert!(!html.contains("stroke.svg"));
         assert!(html.contains(".fr-mermaid-block svg .relation"));
         assert!(html.contains(".fr-mermaid-block svg .messageLine1 { stroke: var(--text-secondary); fill: none; stroke-width: 1.5px; stroke-dasharray: 2, 2; }"));
-        assert!(html.contains(".fr-mermaid-block svg .aggregation,"));
-        assert!(html.contains("[id$=\"-filled-head\"] path,"));
-        assert!(html.contains("[id$=\"-crosshead\"] path,"));
+        assert!(html.contains(".fr-mermaid-block svg marker path,"));
+        assert!(html.contains(".fr-mermaid-block svg marker[id*=\"aggregation\"] path,"));
+        assert!(html.contains(".fr-mermaid-block svg marker[id*=\"cross\"] path,"));
         assert!(html.contains("fill: transparent; stroke: var(--text-secondary);"));
-        assert!(!html.contains(".fr-mermaid-block svg marker path,"));
         // Dark theme matches app tokens & print palette overrides dark text tokens
         assert!(html.contains("--accent: #5e6ad2;"));
         assert!(html.contains(":root, html.dark {"));
