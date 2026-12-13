@@ -481,7 +481,12 @@ impl StorageBackend for LocalFsBackend {
             let parent = fs_path.parent().ok_or_else(|| {
                 FrError::InvalidPath("target path has no parent directory".into())
             })?;
-            std::fs::create_dir_all(parent)?;
+            let canonical_root = std::fs::canonicalize(&root)?;
+            if parent != canonical_root && !parent.is_dir() {
+                return Err(FrError::NotFound(format!(
+                    "parent directory missing for {path}"
+                )));
+            }
 
             let new_etag = Self::compute_etag(&data);
             let mut tmp = NamedTempFile::new_in(parent)?;

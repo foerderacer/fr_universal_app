@@ -135,6 +135,10 @@ export function ExportDocModal({
         setErrorMessage(
           "Your system did not report a print dialog opening. If nothing appeared, use Download Standalone HTML and print it from your browser.",
         );
+      } else if (outcome === "window_returned") {
+        setStatusMessage(
+          "Returned from print request. If the print dialog did not open, use Download Standalone HTML and print it from your browser.",
+        );
       } else {
         setStatusMessage("Print dialog closed.");
       }

@@ -16,7 +16,10 @@ import { renderMermaidIsolated } from "./mermaidClient";
 
 let exportMermaidCounter = 0;
 
-export type PrintOutcome = "completed" | "no_dialog_detected";
+export type PrintOutcome =
+  | "completed"
+  | "window_returned"
+  | "no_dialog_detected";
 
 // Module-level print job guard so overlapping prints never clobber the workspace title or DOM.
 let activePrintPromise: Promise<PrintOutcome> | null = null;
@@ -478,7 +481,7 @@ export function printRenderedDocument(
         focusTimer = window.setTimeout(() => {
           focusTimer = null;
           if (cleaned || isPrintMediaActive()) return;
-          finish("completed");
+          finish(sawPrintLifecycle ? "completed" : "window_returned");
         }, delayMs);
       };
 
@@ -533,11 +536,13 @@ export function printRenderedDocument(
 
       const onUserReturn = () => {
         if (isPrintMediaActive()) return;
-        finish(
-          sawPrintLifecycle || sawWindowBlur
-            ? "completed"
-            : "no_dialog_detected",
-        );
+        if (sawPrintLifecycle) {
+          finish("completed");
+        } else if (sawWindowBlur) {
+          finish("window_returned");
+        } else {
+          finish("no_dialog_detected");
+        }
       };
 
       window.addEventListener("beforeprint", onBeforePrint);

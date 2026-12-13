@@ -890,7 +890,7 @@ export function App() {
           isNextcloudConnected={isNextcloudConnected}
           pendingApprovals={pendingMcpApprovals}
           onRefreshApprovals={refreshPendingApprovals}
-          onOverviewUpdated={setOverview}
+          onOverviewUpdated={handleOverviewUpdated}
           sidebarOpen={sidebarOpen}
           onToggleSidebar={() => setSidebarOpen((p) => !p)}
           quickChatInspector={quickChatDrawerNode}

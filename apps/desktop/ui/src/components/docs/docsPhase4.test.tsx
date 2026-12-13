@@ -174,7 +174,8 @@ describe("Phase 4 Docs export & print helpers", () => {
       .spyOn(commands, "printActiveWindow")
       .mockResolvedValue(null);
 
-    // Case A: Tauri returns Ok(()) without opening a sheet -> focus/keydown before watchdog must NEVER report "completed"
+    // Case A: Tauri returns Ok(()) without opening a sheet -> wait until listeners attach, then
+    // verify focus and keydown NEVER report "completed"
     const focusNoopJob = printRenderedDocument(
       "Noop Focus Doc",
       "<p>Body</p>",
@@ -182,7 +183,7 @@ describe("Phase 4 Docs export & print helpers", () => {
       false,
       { fallbackCleanupMs: 80 },
     );
-    await Promise.resolve();
+    await new Promise((r) => window.setTimeout(r, 10));
     window.dispatchEvent(new Event("focus"));
     expect(await focusNoopJob).toBe("no_dialog_detected");
 
@@ -193,9 +194,11 @@ describe("Phase 4 Docs export & print helpers", () => {
       false,
       { fallbackCleanupMs: 250 },
     );
-    await Promise.resolve();
+    await new Promise((r) => window.setTimeout(r, 10));
+    const keyStart = Date.now();
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     expect(await keyNoopJob).toBe("no_dialog_detected");
+    expect(Date.now() - keyStart).toBeLessThan(200);
     expect(printCmdSpy).toHaveBeenCalledTimes(2);
     expect(document.getElementById("fr-docs-print-root")).toBeNull();
     expect(document.body.classList.contains("fr-printing-doc")).toBe(false);
@@ -253,7 +256,8 @@ describe("Phase 4 Docs export & print helpers", () => {
       window.matchMedia = prevMatchMedia;
     }
 
-    // Case C: Native modal sheet blurs window upon print, then closes without firing focus or afterprint
+    // Case C: Window blur & focus return without DOM print lifecycle (e.g. macOS sheet OR app switch
+    // during a silent no-op) cleans up automatically and reports "window_returned" (NEVER "completed")
     printCmdSpy.mockImplementationOnce(async () => {
       focused = false;
       window.dispatchEvent(new Event("blur"));
@@ -271,9 +275,9 @@ describe("Phase 4 Docs export & print helpers", () => {
     expect(document.getElementById("fr-docs-print-root")).not.toBeNull();
     expect(document.title).toBe("Modal Sheet Doc");
 
-    // Native sheet closes -> window regains focus state without firing DOM focus/afterprint
+    // Native sheet closes / user switches back -> cleans up and reports honest "window_returned"
     focused = true;
-    expect(await nativeJob).toBe("completed");
+    expect(await nativeJob).toBe("window_returned");
     expect(document.getElementById("fr-docs-print-root")).toBeNull();
     expect(document.body.classList.contains("fr-printing-doc")).toBe(false);
     expect(document.title).toBe("Workspace Title");
