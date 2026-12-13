@@ -15,7 +15,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   ExternalMcpServer,
   ExternalMcpServerView,
@@ -53,11 +53,13 @@ import {
   listMcpAuditLog,
   resolveMcpApproval,
   rotateMcpServerToken,
+  setMcpRequireWriteApproval,
   syncTeamMcpServers,
   testExternalMcpTool,
   upsertExternalMcpServer,
 } from "../lib/mcpClient";
 import { toUserFacingError } from "../lib/workspaceClient";
+import { enqueueWorkspaceConfigMutation } from "../lib/workspaceConfigQueue";
 
 interface McpViewProps {
   isNextcloudConnected: boolean;
@@ -121,9 +123,16 @@ export function McpView({
 }: McpViewProps) {
   const [tab, setTab] = useState<"server" | "client">("server");
   const [status, setStatus] = useState<McpServerStatus_Serialize | null>(null);
+  const statusRef = useRef<McpServerStatus_Serialize | null>(null);
+  const applyStatus = useCallback((next: McpServerStatus_Serialize | null) => {
+    statusRef.current = next;
+    setStatus(next);
+  }, []);
   const [auditLog, setAuditLog] = useState<McpAuditEntry_Serialize[]>([]);
   const [portInput, setPortInput] = useState("38420");
   const [requireApproval, setRequireApproval] = useState(true);
+  const requireApprovalRef = useRef(true);
+  requireApprovalRef.current = requireApproval;
   const [confirmDisableApproval, setConfirmDisableApproval] = useState(false);
   const [confirmStopServer, setConfirmStopServer] = useState(false);
   const [confirmRotateToken, setConfirmRotateToken] = useState(false);
@@ -174,7 +183,7 @@ export function McpView({
         listMcpAuditLog(),
         listExternalMcpServers(),
       ]);
-      setStatus(st);
+      applyStatus(st);
       setPortInput(String(st.config.port));
       setRequireApproval(st.config.requireWriteApproval);
       setAuditLog(log);
@@ -182,7 +191,7 @@ export function McpView({
     } catch (err) {
       setError(toUserFacingError(err));
     }
-  }, []);
+  }, [applyStatus]);
 
   useEffect(() => {
     void loadAll();
@@ -229,20 +238,48 @@ export function McpView({
   }
 
   async function handleSaveServerConfig(nextEnabled: boolean) {
+    if (savingServer) return;
     setSavingServer(true);
     setError(null);
     const parsedPort = parsePort();
     setPortInput(String(parsedPort));
     try {
-      const res = await configureMcpServer({
-        enabled: nextEnabled,
-        port: parsedPort,
-        requireWriteApproval: requireApproval,
+      await enqueueWorkspaceConfigMutation(async () => {
+        const res = await configureMcpServer({
+          enabled: nextEnabled,
+          port: parsedPort,
+          requireWriteApproval: requireApprovalRef.current,
+        });
+        applyStatus(res.status);
+        onOverviewUpdated(res.overview);
+        if (!nextEnabled) setSnippet(null);
       });
-      setStatus(res.status);
-      onOverviewUpdated(res.overview);
-      if (!nextEnabled) setSnippet(null);
     } catch (err) {
+      setError(toUserFacingError(err));
+    } finally {
+      setSavingServer(false);
+    }
+  }
+
+  async function handleSetRequireApproval(nextApproval: boolean) {
+    if (savingServer) return;
+    setSavingServer(true);
+    setError(null);
+    setConfirmDisableApproval(false);
+    setRequireApproval(nextApproval);
+    requireApprovalRef.current = nextApproval;
+    try {
+      await enqueueWorkspaceConfigMutation(async () => {
+        // Persist ONLY `mcp_require_write_approval` and update any running server in place,
+        // never starting a stopped server or modifying `mcp_server_enabled` / `mcp_server_port`.
+        const res = await setMcpRequireWriteApproval(nextApproval);
+        applyStatus(res.status);
+        onOverviewUpdated(res.overview);
+      });
+    } catch (err) {
+      const prev = Boolean(statusRef.current?.config.requireWriteApproval ?? true);
+      setRequireApproval(prev);
+      requireApprovalRef.current = prev;
       setError(toUserFacingError(err));
     } finally {
       setSavingServer(false);
@@ -713,23 +750,14 @@ export function McpView({
                     <Switch
                       ariaLabel="Require write approval"
                       checked={requireApproval}
+                      disabled={savingServer}
                       onChange={(next) => {
+                        if (savingServer) return;
                         if (!next) {
                           setConfirmDisableApproval(true);
                           return;
                         }
-                        setConfirmDisableApproval(false);
-                        setRequireApproval(true);
-                        void configureMcpServer({
-                          enabled: Boolean(status?.running),
-                          port: parsePort(),
-                          requireWriteApproval: true,
-                        })
-                          .then((res) => {
-                            setStatus(res.status);
-                            onOverviewUpdated(res.overview);
-                          })
-                          .catch((err) => setError(toUserFacingError(err)));
+                        void handleSetRequireApproval(true);
                       }}
                     />
                   </div>
@@ -744,21 +772,9 @@ export function McpView({
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={() => {
-                          setConfirmDisableApproval(false);
-                          setRequireApproval(false);
-                          void configureMcpServer({
-                            enabled: Boolean(status?.running),
-                            port: parsePort(),
-                            requireWriteApproval: false,
-                          })
-                            .then((res) => {
-                              setStatus(res.status);
-                              onOverviewUpdated(res.overview);
-                            })
-                            .catch((err) => setError(toUserFacingError(err)));
-                        }}
-                        className="rounded bg-[var(--status-warning)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-warning-fg)]"
+                        disabled={savingServer}
+                        onClick={() => void handleSetRequireApproval(false)}
+                        className="rounded bg-[var(--status-warning)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-warning-fg)] disabled:opacity-50"
                       >
                         Disable prompts
                       </button>

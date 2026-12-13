@@ -181,7 +181,9 @@ export async function saveWorkspaceSettings(
   input: UpdateSettingsRequest,
 ): Promise<WorkspaceOverview_Serialize> {
   if (!isTauri()) {
-    const trimmed = input.nextcloudUrl.trim().replace(/\/+$/, "");
+    const existing = createBrowserPreviewOverview().config;
+    const rawUrl = input.nextcloudUrl ?? existing.nextcloudUrl;
+    const trimmed = rawUrl.trim().replace(/\/+$/, "");
     const normalized =
       trimmed && !trimmed.includes("://") ? `https://${trimmed}` : trimmed;
     const nextConfig = {

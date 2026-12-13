@@ -42,6 +42,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::open_file_in_native_app,
         commands::get_mcp_server_status,
         commands::configure_mcp_server,
+        commands::set_mcp_require_write_approval,
         commands::get_mcp_client_config_snippet,
         commands::rotate_mcp_server_token,
         commands::list_mcp_audit_log,
@@ -114,6 +115,10 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::upsert_formula_entry,
         commands::delete_formula_entry,
         commands::import_formula_library_json,
+        commands::set_docs_default_view_mode,
+        commands::print_active_window,
+        commands::build_standalone_doc_html,
+        commands::export_doc_html_to_cloud,
     ])
 }
 

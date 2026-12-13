@@ -11,6 +11,7 @@ import {
   CloudOff,
   Code,
   Columns2,
+  Download,
   Eye,
   FileCode2,
   FilePlus,
@@ -62,6 +63,7 @@ import {
   type DocsContextMenuItem,
 } from "../components/docs/DocsContextMenu";
 import { DocsOutlineInspector } from "../components/docs/DocsOutlineInspector";
+import { ExportDocModal } from "../components/docs/ExportDocModal";
 import {
   MarkdownPreviewPane,
   type MarkdownPreviewPaneHandle,
@@ -111,6 +113,11 @@ import {
 import { MOD_KEY } from "../lib/platform";
 import { handleToolbarKeyDown, hasActiveOverlay } from "../lib/shortcuts";
 import { toUserFacingError } from "../lib/workspaceClient";
+import {
+  commitWorkspaceOverview,
+  enqueueWorkspaceConfigMutation,
+  getLatestWorkspaceOverview,
+} from "../lib/workspaceConfigQueue";
 
 const SPLIT_RATIO_KEY = "fr.docs.splitRatio.v1";
 const SYNC_SCROLL_KEY = "fr.docs.syncScroll.v1";
@@ -411,6 +418,10 @@ export function DocsView({
     {},
   );
   const [globalError, setGlobalError] = useState<UserFacingError | null>(null);
+  const [exportNotice, setExportNotice] = useState<{
+    path: string;
+    message: string;
+  } | null>(null);
   const [confirmOverwrite, setConfirmOverwrite] = useState(false);
   const [confirmDiscardDraft, setConfirmDiscardDraft] = useState(false);
   const [armedCloseTabPath, setArmedCloseTabPath] = useState<string | null>(
@@ -441,7 +452,8 @@ export function DocsView({
         initialText?: string;
         initialImageFile?: File | null;
       }
-    | { kind: "template" };
+    | { kind: "template" }
+    | { kind: "export"; targetPath: string };
   type ActiveWizardState = ActiveWizardPayload & { instanceId: number };
   const wizardSeqRef = useRef(0);
   const [activeWizard, setActiveWizard] = useState<ActiveWizardState | null>(
@@ -702,6 +714,14 @@ export function DocsView({
         };
       }),
     );
+    setActiveWizard((cur) => {
+      if (!cur || !("targetPath" in cur)) return cur;
+      if (!matchesPathOrSubtree(cur.targetPath, fromPath)) return cur;
+      return {
+        ...cur,
+        targetPath: remapPathPrefix(cur.targetPath, fromPath, toPath),
+      };
+    });
   }, []);
 
   const applyExternalDelete = useCallback((deletedPath: string) => {
@@ -738,6 +758,16 @@ export function DocsView({
     setRecentFiles((prev) =>
       prev.filter((r) => !matchesPathOrSubtree(r.path, deletedPath)),
     );
+    setActiveWizard((cur) => {
+      if (!cur || !("targetPath" in cur)) return cur;
+      if (!matchesPathOrSubtree(cur.targetPath, deletedPath)) return cur;
+      // Close the modal if the deleted tab is no longer open (clean deleted tab);
+      // dirty tabs remain open in `tabs` so the user can still export/save a copy.
+      const stillOpen = tabsRef.current.some(
+        (t) => t.path === cur.targetPath && t.dirty && t.loaded,
+      );
+      return stillOpen ? cur : null;
+    });
   }, []);
 
   useEffect(() => {
@@ -1055,15 +1085,19 @@ export function DocsView({
   const handleAddNotebook = useCallback(
     async (folderPath: string) => {
       setGlobalError(null);
-      try {
-        const nextFolders = notebooks.includes(folderPath)
-          ? notebooks
-          : [...notebooks, folderPath];
-        const overview = await setDocsNotebooks(nextFolders);
-        onOverviewUpdated(overview);
-      } catch (err) {
-        setGlobalError(toUserFacingError(err));
-      }
+      await enqueueWorkspaceConfigMutation(async () => {
+        try {
+          const current =
+            getLatestWorkspaceOverview()?.config.docsNotebooks ?? notebooks;
+          const nextFolders = current.includes(folderPath)
+            ? current
+            : [...current, folderPath];
+          const overview = await setDocsNotebooks(nextFolders);
+          commitWorkspaceOverview(overview, onOverviewUpdated);
+        } catch (err) {
+          setGlobalError(toUserFacingError(err));
+        }
+      });
     },
     [notebooks, onOverviewUpdated],
   );
@@ -1071,13 +1105,17 @@ export function DocsView({
   const handleRemoveNotebook = useCallback(
     async (folderPath: string) => {
       setGlobalError(null);
-      try {
-        const nextFolders = notebooks.filter((f) => f !== folderPath);
-        const overview = await setDocsNotebooks(nextFolders);
-        onOverviewUpdated(overview);
-      } catch (err) {
-        setGlobalError(toUserFacingError(err));
-      }
+      await enqueueWorkspaceConfigMutation(async () => {
+        try {
+          const current =
+            getLatestWorkspaceOverview()?.config.docsNotebooks ?? notebooks;
+          const nextFolders = current.filter((f) => f !== folderPath);
+          const overview = await setDocsNotebooks(nextFolders);
+          commitWorkspaceOverview(overview, onOverviewUpdated);
+        } catch (err) {
+          setGlobalError(toUserFacingError(err));
+        }
+      });
     },
     [notebooks, onOverviewUpdated],
   );
@@ -1426,6 +1464,18 @@ export function DocsView({
         </IconButton>
       </div>
 
+      {activeTab && activeTab.loaded && !activeTab.loading && (
+        <IconButton
+          size="xs"
+          label="Export HTML or Print / PDF"
+          onClick={() =>
+            openWizard({ kind: "export", targetPath: activeTab.path })
+          }
+        >
+          <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
+        </IconButton>
+      )}
+
       {activeTab && (
         <button
           type="button"
@@ -1564,8 +1614,10 @@ export function DocsView({
 
   const handleUpdateTemplatesFolder = useCallback(
     async (folderPath: string | null) => {
-      const updated = await setDocsTemplatesFolder(folderPath);
-      onOverviewUpdated(updated);
+      await enqueueWorkspaceConfigMutation(async () => {
+        const updated = await setDocsTemplatesFolder(folderPath);
+        commitWorkspaceOverview(updated, onOverviewUpdated);
+      });
     },
     [onOverviewUpdated],
   );
@@ -1828,6 +1880,37 @@ export function DocsView({
                 error={globalError}
                 onDismiss={() => setGlobalError(null)}
               />
+            </div>
+          )}
+          {exportNotice && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--status-positive)] bg-[var(--status-positive-soft)] px-3 py-1.5 text-xs text-[var(--status-positive-text)]"
+            >
+              <span>{exportNotice.message}</span>
+              <div className="flex shrink-0 items-center gap-2">
+                {onRevealInFiles && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = exportNotice.path;
+                      setExportNotice(null);
+                      onRevealInFiles(target);
+                    }}
+                    className="font-medium underline"
+                  >
+                    Reveal in Files
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setExportNotice(null)}
+                  className="text-[11px] opacity-80 hover:opacity-100"
+                >
+                  Dismiss
+                </button>
+              </div>
             </div>
           )}
 
@@ -2602,6 +2685,31 @@ export function DocsView({
           onClose={() => closeWizardInstance(activeWizard.instanceId)}
         />
       )}
+      {activeWizard?.kind === "export" &&
+        (() => {
+          const exportTab = tabs.find(
+            (t) => t.path === activeWizard.targetPath && t.loaded,
+          );
+          if (!exportTab) return null;
+          return (
+            <ExportDocModal
+              key={`${activeWizard.instanceId}:${exportTab.path}`}
+              docPath={exportTab.path}
+              markdown={exportTab.content}
+              onRevealInFiles={onRevealInFiles}
+              onCloudExportCompleted={(savedPath, _sourceDocPath, stale) => {
+                void refreshAllNotebooks();
+                if (stale) {
+                  setExportNotice({
+                    path: savedPath,
+                    message: `Standalone HTML was saved to ${savedPath} while the document was being renamed or closed.`,
+                  });
+                }
+              }}
+              onClose={() => closeWizardInstance(activeWizard.instanceId)}
+            />
+          );
+        })()}
       {contextMenu && (
         <DocsContextMenu
           x={contextMenu.x}

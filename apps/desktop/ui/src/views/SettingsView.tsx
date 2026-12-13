@@ -1,4 +1,5 @@
 import {
+  BookOpen,
   Check,
   Cloud,
   Cpu,
@@ -8,12 +9,14 @@ import {
   Loader2,
   LogOut,
   Palette,
+  Plus,
   RefreshCw,
   RotateCcw,
   Save,
   ShieldCheck,
+  Trash2,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   AppUpdateCheckResult_Serialize,
   UpdateSettingsRequest,
@@ -33,6 +36,16 @@ import {
   isEditableTarget,
   setSingleKeyShortcutsEnabled,
 } from "../lib/shortcuts";
+import {
+  setDocsDefaultViewMode,
+  setDocsNotebooks,
+  setDocsTemplatesFolder,
+} from "../lib/docsClient";
+import {
+  commitWorkspaceOverview,
+  enqueueWorkspaceConfigMutation,
+  getLatestWorkspaceOverview,
+} from "../lib/workspaceConfigQueue";
 import {
   GITHUB_RELEASES_URL,
   checkForAppUpdate,
@@ -58,7 +71,7 @@ interface SettingsViewProps {
   banners?: React.ReactNode;
 }
 
-type SettingsSection = "connection" | "appearance" | "mcp" | "updates";
+type SettingsSection = "connection" | "appearance" | "docs" | "mcp" | "updates";
 
 export function SettingsView({
   overview,
@@ -99,6 +112,38 @@ export function SettingsView({
     useState<AppUpdateCheckResult_Serialize | null>(null);
   const [updateError, setUpdateError] = useState<UserFacingError | null>(null);
 
+  // Docs & Markdown preferences
+  const [docsViewMode, setDocsViewMode] = useState(
+    overview.config.docsDefaultViewMode,
+  );
+  const [docsTemplatesInput, setDocsTemplatesInput] = useState(
+    overview.config.docsTemplatesFolder ?? "",
+  );
+  const [newNotebookInput, setNewNotebookInput] = useState("");
+  const [savingDocsPref, setSavingDocsPref] = useState(false);
+  const [docsPrefNotice, setDocsPrefNotice] = useState<string | null>(null);
+  const [docsPrefError, setDocsPrefError] = useState<UserFacingError | null>(
+    null,
+  );
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const anySettingsSaving = saving || savingDocsPref;
+
+  useEffect(() => {
+    setDocsViewMode(overview.config.docsDefaultViewMode);
+  }, [overview.config.docsDefaultViewMode]);
+
+  useEffect(() => {
+    setDocsTemplatesInput(overview.config.docsTemplatesFolder ?? "");
+  }, [overview.config.docsTemplatesFolder]);
+
   useEffect(() => {
     setNextcloudUrl(overview.config.nextcloudUrl);
   }, [overview.config.nextcloudUrl]);
@@ -117,40 +162,52 @@ export function SettingsView({
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    setSaving(true);
-    setSavedNotice(false);
+    if (anySettingsSaving) return;
     const parsedCacheLimit = Math.max(
       128,
       Math.min(32768, Math.round(Number(cacheLimitInput)) || 2048),
     );
     setCacheLimitInput(String(parsedCacheLimit));
-    try {
-      await onSave({
-        nextcloudUrl,
-        cacheLimitMb: parsedCacheLimit,
-        mcpServerEnabled,
-        theme,
-      });
-      setSavedNotice(true);
-      setTimeout(() => setSavedNotice(false), 2500);
-    } catch {
-      // Error displayed by parent.
-    } finally {
-      setSaving(false);
-    }
+    const urlEdited =
+      nextcloudUrl.trim() !== overview.config.nextcloudUrl.trim();
+    const snapshot = {
+      nextcloudUrl: urlEdited ? nextcloudUrl : null,
+      cacheLimitMb: parsedCacheLimit,
+      mcpServerEnabled,
+      theme,
+    };
+    setSaving(true);
+    setSavedNotice(false);
+    await enqueueWorkspaceConfigMutation(async () => {
+      try {
+        await onSave(snapshot);
+        if (!mountedRef.current) return;
+        setSavedNotice(true);
+        setTimeout(() => {
+          if (mountedRef.current) setSavedNotice(false);
+        }, 2500);
+      } catch {
+        // Error displayed by parent.
+      } finally {
+        if (mountedRef.current) setSaving(false);
+      }
+    });
   }
 
   async function handleResetUrl() {
+    if (anySettingsSaving) return;
     setSaving(true);
     setSavedNotice(false);
-    try {
-      const updatedUrl = await onResetUrl();
-      setNextcloudUrl(updatedUrl);
-    } catch {
-      // Handled by parent.
-    } finally {
-      setSaving(false);
-    }
+    await enqueueWorkspaceConfigMutation(async () => {
+      try {
+        const updatedUrl = await onResetUrl();
+        if (mountedRef.current) setNextcloudUrl(updatedUrl);
+      } catch {
+        // Handled by parent.
+      } finally {
+        if (mountedRef.current) setSaving(false);
+      }
+    });
   }
 
   async function handleSignOut() {
@@ -161,7 +218,7 @@ export function SettingsView({
     } catch {
       // Handled by parent.
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   }
 
@@ -170,38 +227,157 @@ export function SettingsView({
     setUpdateError(null);
     try {
       const res = await checkForAppUpdate();
-      setUpdateResult(res);
+      if (mountedRef.current) setUpdateResult(res);
       if (res.lastCheckedAt) {
-        onOverviewUpdated({
-          ...overview,
-          config: {
-            ...overview.config,
-            lastUpdateCheckAt: res.lastCheckedAt,
-          },
+        const lastCheckedAt = res.lastCheckedAt;
+        await enqueueWorkspaceConfigMutation(async () => {
+          const base = getLatestWorkspaceOverview() ?? overview;
+          commitWorkspaceOverview(
+            {
+              ...base,
+              config: {
+                ...base.config,
+                lastUpdateCheckAt: lastCheckedAt,
+              },
+            },
+            onOverviewUpdated,
+          );
         });
       }
     } catch (err) {
-      setUpdateError(toUserFacingError(err));
+      if (mountedRef.current) setUpdateError(toUserFacingError(err));
     } finally {
-      setCheckingUpdate(false);
+      if (mountedRef.current) setCheckingUpdate(false);
     }
   }
 
   async function handleResetSkippedVersion() {
     setUpdateError(null);
-    try {
-      const updated = await clearSkippedAppUpdate();
-      onOverviewUpdated(updated);
-      setUpdateResult(null);
-    } catch (err) {
-      setUpdateError(toUserFacingError(err));
-    }
+    await enqueueWorkspaceConfigMutation(async () => {
+      try {
+        const updated = await clearSkippedAppUpdate();
+        commitWorkspaceOverview(updated, onOverviewUpdated);
+        if (mountedRef.current) setUpdateResult(null);
+      } catch (err) {
+        if (mountedRef.current) setUpdateError(toUserFacingError(err));
+      }
+    });
+  }
+
+  async function handleChangeDocsViewMode(nextMode: string) {
+    if (anySettingsSaving) return;
+    const previousMode = overview.config.docsDefaultViewMode;
+    setDocsViewMode(nextMode);
+    setSavingDocsPref(true);
+    setDocsPrefError(null);
+    setDocsPrefNotice(null);
+    await enqueueWorkspaceConfigMutation(async () => {
+      try {
+        const updated = await setDocsDefaultViewMode(nextMode);
+        commitWorkspaceOverview(updated, onOverviewUpdated);
+        if (mountedRef.current) {
+          setDocsPrefNotice("Default Docs view mode saved.");
+        }
+      } catch (err) {
+        if (mountedRef.current) {
+          setDocsViewMode(previousMode);
+          setDocsPrefError(toUserFacingError(err));
+        }
+      } finally {
+        if (mountedRef.current) setSavingDocsPref(false);
+      }
+    });
+  }
+
+  async function handleSaveDocsTemplatesFolder() {
+    if (anySettingsSaving) return;
+    const normalized = docsTemplatesInput.trim() || null;
+    setSavingDocsPref(true);
+    setDocsPrefError(null);
+    setDocsPrefNotice(null);
+    await enqueueWorkspaceConfigMutation(async () => {
+      try {
+        const updated = await setDocsTemplatesFolder(normalized);
+        commitWorkspaceOverview(updated, onOverviewUpdated);
+        if (mountedRef.current) {
+          setDocsTemplatesInput(updated.config.docsTemplatesFolder ?? "");
+          setDocsPrefNotice(
+            normalized
+              ? `Team templates folder set to ${normalized}.`
+              : "Team templates folder cleared (using built-in templates only).",
+          );
+        }
+      } catch (err) {
+        if (mountedRef.current) setDocsPrefError(toUserFacingError(err));
+      } finally {
+        if (mountedRef.current) setSavingDocsPref(false);
+      }
+    });
+  }
+
+  async function handleAddDocsNotebook() {
+    if (anySettingsSaving) return;
+    const raw = newNotebookInput.trim();
+    if (!raw) return;
+    const normalized = raw.startsWith("/") ? raw : `/${raw}`;
+    setSavingDocsPref(true);
+    setDocsPrefError(null);
+    setDocsPrefNotice(null);
+    await enqueueWorkspaceConfigMutation(async () => {
+      try {
+        const currentNotebooks =
+          getLatestWorkspaceOverview()?.config.docsNotebooks ??
+          overview.config.docsNotebooks;
+        if (currentNotebooks.includes(normalized)) {
+          if (mountedRef.current) setNewNotebookInput("");
+          return;
+        }
+        const updated = await setDocsNotebooks([
+          ...currentNotebooks,
+          normalized,
+        ]);
+        commitWorkspaceOverview(updated, onOverviewUpdated);
+        if (mountedRef.current) {
+          setNewNotebookInput("");
+          setDocsPrefNotice(`Added notebook folder ${normalized}.`);
+        }
+      } catch (err) {
+        if (mountedRef.current) setDocsPrefError(toUserFacingError(err));
+      } finally {
+        if (mountedRef.current) setSavingDocsPref(false);
+      }
+    });
+  }
+
+  async function handleRemoveDocsNotebook(folderPath: string) {
+    if (anySettingsSaving) return;
+    setSavingDocsPref(true);
+    setDocsPrefError(null);
+    setDocsPrefNotice(null);
+    await enqueueWorkspaceConfigMutation(async () => {
+      try {
+        const currentNotebooks =
+          getLatestWorkspaceOverview()?.config.docsNotebooks ??
+          overview.config.docsNotebooks;
+        const next = currentNotebooks.filter((p) => p !== folderPath);
+        const updated = await setDocsNotebooks(next);
+        commitWorkspaceOverview(updated, onOverviewUpdated);
+        if (mountedRef.current) {
+          setDocsPrefNotice(`Removed notebook folder ${folderPath}.`);
+        }
+      } catch (err) {
+        if (mountedRef.current) setDocsPrefError(toUserFacingError(err));
+      } finally {
+        if (mountedRef.current) setSavingDocsPref(false);
+      }
+    });
   }
 
   useEffect(() => {
     const ids: SettingsSection[] = [
       "connection",
       "appearance",
+      "docs",
       "mcp",
       "updates",
     ];
@@ -210,7 +386,9 @@ export function SettingsView({
       .filter((x): x is { id: SettingsSection; el: HTMLElement } =>
         Boolean(x.el),
       );
-    if (elements.length === 0) return;
+    if (elements.length === 0 || typeof IntersectionObserver === "undefined") {
+      return;
+    }
 
     const observer = new IntersectionObserver(
       (entries) => {
@@ -253,8 +431,11 @@ export function SettingsView({
         jumpTo("appearance");
       } else if (e.key === "3") {
         e.preventDefault();
-        jumpTo("mcp");
+        jumpTo("docs");
       } else if (e.key === "4") {
+        e.preventDefault();
+        jumpTo("mcp");
+      } else if (e.key === "5") {
         e.preventDefault();
         jumpTo("updates");
       }
@@ -274,6 +455,7 @@ export function SettingsView({
           [
             { id: "connection", label: "Nextcloud", icon: Cloud },
             { id: "appearance", label: "Appearance & Cache", icon: Palette },
+            { id: "docs", label: "Docs & Markdown", icon: BookOpen },
             { id: "mcp", label: "Local MCP", icon: Cpu },
             { id: "updates", label: "About & Updates", icon: Info },
           ] as const
@@ -339,8 +521,8 @@ export function SettingsView({
           <button
             type="submit"
             form="settings-form"
-            disabled={saving}
-            className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--accent)] px-2.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+            disabled={anySettingsSaving}
+            className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--accent)] px-2.5 text-xs font-medium text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
           >
             <Save className="h-3.5 w-3.5" strokeWidth={1.5} />
             {saving ? "Saving…" : "Save"}
@@ -547,6 +729,158 @@ export function SettingsView({
           </section>
 
           <section
+            id="settings-docs"
+            className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-sidebar)] p-4"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-xs font-medium text-[var(--text-primary)]">
+                  Docs &amp; Markdown
+                </h2>
+                <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                  Configure default view mode, Nextcloud notebook folders, and shared team Markdown templates.
+                </p>
+              </div>
+              {docsPrefNotice && (
+                <span
+                  role="status"
+                  aria-live="polite"
+                  className="inline-flex shrink-0 items-center gap-1 text-[11px] text-[var(--status-positive-text)]"
+                >
+                  <Check className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  {docsPrefNotice}
+                </span>
+              )}
+            </div>
+
+            {docsPrefError && (
+              <div className="mt-3">
+                <ErrorBanner
+                  error={docsPrefError}
+                  onDismiss={() => setDocsPrefError(null)}
+                />
+              </div>
+            )}
+
+            <div className="mt-3 grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="docs-default-view-mode"
+                  className="block text-[11px] text-[var(--text-secondary)]"
+                >
+                  Default View Mode
+                </label>
+                <Select
+                  id="docs-default-view-mode"
+                  ariaLabel="Default Docs view mode"
+                  value={docsViewMode}
+                  disabled={anySettingsSaving}
+                  onChange={(val) => void handleChangeDocsViewMode(val)}
+                  options={[
+                    { value: "split", label: "Split (Editor + Preview)" },
+                    { value: "editor", label: "Editor Only" },
+                    { value: "preview", label: "Live Preview Only" },
+                    { value: "rich", label: "Rich WYSIWYG" },
+                  ]}
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="docs-templates-folder"
+                  className="block text-[11px] text-[var(--text-secondary)]"
+                >
+                  Team Templates Folder
+                </label>
+                <div className="flex gap-1.5">
+                  <input
+                    id="docs-templates-folder"
+                    type="text"
+                    disabled={anySettingsSaving}
+                    value={docsTemplatesInput}
+                    onChange={(e) => setDocsTemplatesInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void handleSaveDocsTemplatesFolder();
+                      }
+                    }}
+                    placeholder="/Templates"
+                    className="mono-num h-8 block min-w-0 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-60"
+                  />
+                  <button
+                    type="button"
+                    disabled={anySettingsSaving}
+                    onClick={() => void handleSaveDocsTemplatesFolder()}
+                    className="inline-flex h-8 shrink-0 items-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                  >
+                    Save
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-3 space-y-2 border-t border-[var(--border-subtle)] pt-3">
+              <p className="text-[11px] text-[var(--text-secondary)]">
+                Notebook Folders
+              </p>
+              <div className="space-y-1">
+                {overview.config.docsNotebooks.length === 0 ? (
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    No notebook folders configured yet.
+                  </p>
+                ) : (
+                  overview.config.docsNotebooks.map((folder) => (
+                    <div
+                      key={folder}
+                      className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5"
+                    >
+                      <span className="mono-num truncate text-xs text-[var(--text-primary)]">
+                        {folder}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={anySettingsSaving}
+                        aria-label={`Remove notebook ${folder}`}
+                        onClick={() => void handleRemoveDocsNotebook(folder)}
+                        className="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--status-danger-text)] disabled:opacity-50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+              <div className="flex gap-1.5">
+                <input
+                  type="text"
+                  aria-label="Add notebook folder path"
+                  disabled={anySettingsSaving}
+                  value={newNotebookInput}
+                  onChange={(e) => setNewNotebookInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleAddDocsNotebook();
+                    }
+                  }}
+                  placeholder="/Engineering/Specs"
+                  className="mono-num h-8 block min-w-0 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-60"
+                />
+                <button
+                  type="button"
+                  disabled={anySettingsSaving || !newNotebookInput.trim()}
+                  onClick={() => void handleAddDocsNotebook()}
+                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                >
+                  <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  Add Folder
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <section
             id="settings-mcp"
             className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-sidebar)] p-4"
           >
@@ -662,7 +996,7 @@ export function SettingsView({
                   <button
                     type="button"
                     onClick={() => onOpenUpdateDialog(updateResult)}
-                    className="mt-2.5 inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--accent)] px-3 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
+                    className="mt-2.5 inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--accent)] px-3 text-xs font-medium text-[var(--accent-fg)] hover:bg-[var(--accent-hover)]"
                   >
                     <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
                     Install v{updateResult.latestVersion}

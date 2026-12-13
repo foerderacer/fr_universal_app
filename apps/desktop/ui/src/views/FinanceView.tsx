@@ -60,6 +60,7 @@ import {
   upsertFinanceEntry,
 } from "../lib/financeClient";
 import { toUserFacingError } from "../lib/workspaceClient";
+import { enqueueWorkspaceConfigMutation } from "../lib/workspaceConfigQueue";
 
 interface FinanceViewProps {
   financeFolder: string;
@@ -353,9 +354,11 @@ export function FinanceView({
     setError(null);
     setSavingFolder(true);
     try {
-      const updated = await setFinanceFolder(folderInput);
-      onOverviewUpdated(updated);
-      flashNotice(`Finance folder set to ${updated.config.financeFolder}.`);
+      await enqueueWorkspaceConfigMutation(async () => {
+        const updated = await setFinanceFolder(folderInput);
+        onOverviewUpdated(updated);
+        flashNotice(`Finance folder set to ${updated.config.financeFolder}.`);
+      });
     } catch (err) {
       setError(toUserFacingError(err));
     } finally {

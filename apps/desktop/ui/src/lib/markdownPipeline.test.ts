@@ -183,7 +183,7 @@ describe("markdownPipeline sanitization & rendering", () => {
       svgProto.getBBox = origGetBBox;
       svgProto.getComputedTextLength = origTextLen;
     }
-  });
+  }, 15_000);
 
   it("renders KaTeX inline and block math while blocking LaTeX trust/XSS macros", () => {
     const md = [

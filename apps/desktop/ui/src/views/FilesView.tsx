@@ -65,6 +65,7 @@ import {
   togglePinFolder,
   uploadFileBytes,
 } from "../lib/filesClient";
+import { enqueueWorkspaceConfigMutation } from "../lib/workspaceConfigQueue";
 import {
   formatBytes,
   openExternalUrl,
@@ -677,8 +678,10 @@ export function FilesView({
   async function handleTogglePin(folderPath: string) {
     setExplorerError(null);
     try {
-      const updated = await togglePinFolder(folderPath);
-      onOverviewUpdated(updated);
+      await enqueueWorkspaceConfigMutation(async () => {
+        const updated = await togglePinFolder(folderPath);
+        onOverviewUpdated(updated);
+      });
     } catch (err) {
       setExplorerError(toUserFacingError(err));
     }

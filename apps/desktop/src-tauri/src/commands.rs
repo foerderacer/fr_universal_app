@@ -13,8 +13,9 @@ use fr_mcp::{
     McpServerStatus, McpToolCallOutput, PendingWriteApproval, build_client_config_snippet,
 };
 use fr_mod_docs::{
-    DocTemplateItem, DocsService, DocsSessionState, FormulaEntry, ImportFormulasResult,
-    NotebookNode, UpsertFormulaRequest,
+    DocTemplateItem, DocsService, DocsSessionState, ExportTocItem, FormulaEntry,
+    ImportFormulasResult, NotebookNode, UpsertFormulaRequest, build_standalone_html,
+    normalize_docs_view_mode,
 };
 use fr_mod_files::{FileItemView, FilePreviewPayload, FilesService, MarkdownDocument};
 use fr_mod_finance::{FinanceCurrencySummary, FinanceEntry, UpsertFinanceEntryRequest};
@@ -63,7 +64,10 @@ pub struct WorkspaceOverview {
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateSettingsRequest {
-    pub nextcloud_url: String,
+    /// When `None`, the currently persisted `nextcloud_url` is preserved untouched so
+    /// unrelated theme/cache saves can never race with a canonical URL update from login.
+    #[serde(default)]
+    pub nextcloud_url: Option<String>,
     pub cache_limit_mb: u32,
     pub mcp_server_enabled: bool,
     pub theme: String,
@@ -168,8 +172,12 @@ pub async fn update_settings(
     state: State<'_, AppState>,
     input: UpdateSettingsRequest,
 ) -> Result<WorkspaceOverview, UserFacingError> {
-    let normalized_url =
-        normalize_server_url(&input.nextcloud_url).map_err(UserFacingError::from)?;
+    let requested_url = input
+        .nextcloud_url
+        .as_deref()
+        .map(normalize_server_url)
+        .transpose()
+        .map_err(UserFacingError::from)?;
 
     let theme = match input.theme.as_str() {
         "system" | "light" | "dark" => input.theme,
@@ -182,7 +190,8 @@ pub async fn update_settings(
             .lock()
             .map_err(|_| lock_error("Mutex poisoned while updating AppConfig"))?;
 
-        let server_changed = guard.nextcloud_url != normalized_url;
+        let next_url = requested_url.unwrap_or_else(|| guard.nextcloud_url.clone());
+        let server_changed = guard.nextcloud_url != next_url;
         let prev_server_and_user = if server_changed {
             guard
                 .nextcloud_login_name
@@ -192,7 +201,7 @@ pub async fn update_settings(
             None
         };
         let mut candidate = guard.clone();
-        candidate.nextcloud_url = normalized_url;
+        candidate.nextcloud_url = next_url;
         if server_changed {
             candidate.nextcloud_login_name = None;
             candidate.pinned_folders.clear();
@@ -1268,15 +1277,56 @@ pub async fn configure_mcp_server(
     let status = match state.sync_mcp_server_runtime(false).await {
         Ok(s) => s,
         Err(err) => {
-            // Roll back config AND restore previous runtime so config and live state never drift.
+            // Roll back ONLY MCP server fields (preserving any concurrent sign-out, Docs,
+            // or other preference saves) and restore previous runtime so config and live state never drift.
             if let Ok(mut guard) = state.config.lock() {
-                let _ = state.config_store.save(&previous);
-                *guard = previous;
+                let mut reverted = guard.clone();
+                reverted.mcp_server_enabled = previous.mcp_server_enabled;
+                reverted.mcp_server_port = previous.mcp_server_port;
+                reverted.mcp_require_write_approval = previous.mcp_require_write_approval;
+                let _ = state.config_store.save(&reverted);
+                *guard = reverted;
             }
             let _ = state.sync_mcp_server_runtime(false).await;
             return Err(mcp_error_to_user_facing(err));
         }
     };
+
+    state.events.publish(AppEvent::ConfigUpdated {
+        timestamp: Utc::now(),
+    });
+
+    Ok(ConfigureMcpServerResponse {
+        status,
+        overview: build_overview(&state),
+    })
+}
+
+/// Updates ONLY `mcp_require_write_approval` in config and live running server without
+/// starting a stopped server or modifying `mcp_server_enabled` / `mcp_server_port`.
+#[tauri::command]
+#[specta::specta]
+pub async fn set_mcp_require_write_approval(
+    state: State<'_, AppState>,
+    require_write_approval: bool,
+) -> Result<ConfigureMcpServerResponse, UserFacingError> {
+    {
+        let mut guard = state
+            .config
+            .lock()
+            .map_err(|_| lock_error("Mutex poisoned while saving MCP approval setting"))?;
+        let mut candidate = guard.clone();
+        candidate.mcp_require_write_approval = require_write_approval;
+        state
+            .config_store
+            .save(&candidate)
+            .map_err(mcp_error_to_user_facing)?;
+        *guard = candidate;
+    }
+
+    let status = state
+        .update_mcp_require_write_approval(require_write_approval)
+        .await;
 
     state.events.publish(AppEvent::ConfigUpdated {
         timestamp: Utc::now(),
@@ -1877,17 +1927,15 @@ fn build_configured_updater(
     Some(built)
 }
 
-async fn record_last_update_check(state: &AppState) -> String {
+fn record_last_update_check(state: &AppState) -> String {
     let now = Utc::now().to_rfc3339();
-    let candidate = {
-        let Ok(mut guard) = state.config.lock() else {
-            return now;
-        };
-        guard.last_update_check_at = Some(now.clone());
-        guard.clone()
-    };
-    let store = state.config_store.clone();
-    let _ = tokio::task::spawn_blocking(move || store.save(&candidate)).await;
+    if let Ok(mut guard) = state.config.lock() {
+        let mut candidate = guard.clone();
+        candidate.last_update_check_at = Some(now.clone());
+        if state.config_store.save(&candidate).is_ok() {
+            *guard = candidate;
+        }
+    }
     now
 }
 
@@ -1914,7 +1962,7 @@ pub(crate) async fn perform_update_check(
     let updater = updater_res?;
     match updater.check().await {
         Ok(Some(update)) => {
-            let checked_at = record_last_update_check(state).await;
+            let checked_at = record_last_update_check(state);
             let skipped = !should_offer_update(&update.version, cfg.skipped_update_version.as_deref());
             let release_url = release_url_for_version(Some(&update.version));
             Ok(AppUpdateCheckResult {
@@ -1934,7 +1982,7 @@ pub(crate) async fn perform_update_check(
             })
         }
         Ok(None) => {
-            let checked_at = record_last_update_check(state).await;
+            let checked_at = record_last_update_check(state);
             Ok(AppUpdateCheckResult {
                 configured: true,
                 available: false,
@@ -2851,18 +2899,25 @@ pub async fn set_prusaslicer_path(
         }
     }
 
-    // Persist atomically to disk BEFORE updating in-memory config so RAM and disk never diverge.
-    let mut candidate = state.current_config();
-    candidate.prusaslicer_path = cleaned.clone();
-    let candidate_to_save = candidate.clone();
-    let store = state.config_store.clone();
-    tokio::task::spawn_blocking(move || store.save(&candidate_to_save))
-        .await
-        .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
-        .map_err(UserFacingError::from)?;
-    if let Ok(mut guard) = state.config.lock() {
+    // Serialize config read-modify-save-commit under `state.config` mutex so concurrent
+    // preference saves (e.g. Docs settings & slicer path) never overwrite each other or diverge.
+    {
+        let mut guard = state
+            .config
+            .lock()
+            .map_err(|_| lock_error("Mutex poisoned while saving PrusaSlicer path"))?;
+        let mut candidate = guard.clone();
+        candidate.prusaslicer_path = cleaned.clone();
+        state
+            .config_store
+            .save(&candidate)
+            .map_err(UserFacingError::from)?;
         *guard = candidate;
     }
+
+    state.events.publish(AppEvent::ConfigUpdated {
+        timestamp: Utc::now(),
+    });
 
     Ok(detect_prusaslicer_binary(cleaned.as_deref()).await)
 }
@@ -3499,6 +3554,88 @@ pub async fn import_formula_library_json(
         .await
         .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
         .map_err(UserFacingError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn set_docs_default_view_mode(
+    state: State<'_, AppState>,
+    mode: String,
+) -> Result<WorkspaceOverview, UserFacingError> {
+    let normalized = normalize_docs_view_mode(&mode).to_owned();
+    {
+        let mut guard = state
+            .config
+            .lock()
+            .map_err(|_| lock_error("Mutex poisoned while saving Docs default view mode"))?;
+        let mut candidate = guard.clone();
+        candidate.docs_default_view_mode = normalized;
+        state
+            .config_store
+            .save(&candidate)
+            .map_err(UserFacingError::from)?;
+        *guard = candidate;
+    }
+    state.events.publish(AppEvent::ConfigUpdated {
+        timestamp: Utc::now(),
+    });
+    Ok(build_overview(&state))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn print_active_window(window: tauri::WebviewWindow) -> Result<(), UserFacingError> {
+    window.print().map_err(|err| UserFacingError {
+        code: "print_failed".into(),
+        title: "Couldn't open the Print dialog".into(),
+        message: "Your operating system could not open the print dialog for this document.".into(),
+        recovery_hint: Some(
+            "You can download the document as Standalone HTML and print it from your browser."
+                .into(),
+        ),
+        technical_details: Some(err.to_string()),
+    })
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn build_standalone_doc_html(
+    title: String,
+    rendered_body_html: String,
+    theme: String,
+    toc: Vec<ExportTocItem>,
+) -> Result<String, UserFacingError> {
+    build_standalone_html(&title, &rendered_body_html, &theme, &toc).map_err(UserFacingError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn export_doc_html_to_cloud(
+    state: State<'_, AppState>,
+    doc_path: String,
+    title: String,
+    rendered_body_html: String,
+    theme: String,
+    toc: Vec<ExportTocItem>,
+    overwrite: bool,
+) -> Result<CloudPath, UserFacingError> {
+    let service = require_docs_service(&state)?;
+    let exported = service
+        .export_doc_html_to_cloud(
+            &doc_path,
+            &title,
+            &rendered_body_html,
+            &theme,
+            &toc,
+            overwrite,
+        )
+        .await
+        .map_err(UserFacingError::from)?;
+    state.events.publish(AppEvent::FileCreated {
+        path: exported.as_str().to_owned(),
+        timestamp: Utc::now(),
+    });
+    Ok(exported)
 }
 
 #[cfg(test)]

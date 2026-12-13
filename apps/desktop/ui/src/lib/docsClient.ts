@@ -5,6 +5,7 @@ import {
   type DocsSessionState_Deserialize,
   type DocsSessionState_Serialize,
   type DocTemplateItem_Serialize,
+  type ExportTocItem,
   type FormulaEntry,
   type ImportFormulasResult,
   type NotebookNode_Serialize,
@@ -244,6 +245,83 @@ export async function setDocsTemplatesFolder(
     };
   }
   return commands.setDocsTemplatesFolder(folderPath);
+}
+
+export async function setDocsDefaultViewMode(
+  mode: string,
+): Promise<WorkspaceOverview_Serialize> {
+  if (!isTauri()) {
+    const overview = await loadWorkspaceOverview();
+    return {
+      ...overview,
+      config: {
+        ...overview.config,
+        docsDefaultViewMode: mode,
+      },
+    };
+  }
+  return commands.setDocsDefaultViewMode(mode);
+}
+
+export async function printActiveWindow(): Promise<void> {
+  if (!isTauri()) {
+    window.print();
+    return;
+  }
+  await commands.printActiveWindow();
+}
+
+function escapePreviewHtml(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+export async function buildStandaloneDocHtml(
+  title: string,
+  renderedBodyHtml: string,
+  theme: "light" | "dark",
+  toc: ExportTocItem[],
+): Promise<string> {
+  if (!isTauri()) {
+    const safeTitle = escapePreviewHtml(title.trim() || "Document");
+    const cls = theme === "dark" ? ' class="dark"' : "";
+    const tocMarkup =
+      toc.length > 0
+        ? `<nav aria-label="Table of contents"><ul>${toc
+            .map(
+              (item) =>
+                `<li><a href="#${escapePreviewHtml(item.slug)}">${escapePreviewHtml(item.text)}</a></li>`,
+            )
+            .join("")}</ul></nav>`
+        : "";
+    return `<!DOCTYPE html><html lang="en"${cls}><head><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; img-src 'self' https: http: data:; style-src 'unsafe-inline'; font-src data:;"><title>${safeTitle}</title></head><body>${tocMarkup}<article class="fr-md-preview">${renderedBodyHtml}</article></body></html>`;
+  }
+  return commands.buildStandaloneDocHtml(title, renderedBodyHtml, theme, toc);
+}
+
+export async function exportDocHtmlToCloud(
+  docPath: string,
+  title: string,
+  renderedBodyHtml: string,
+  theme: "light" | "dark",
+  toc: ExportTocItem[],
+  overwrite: boolean,
+): Promise<CloudPath> {
+  if (!isTauri()) {
+    return docPath.replace(/\.(md|markdown)$/i, ".html");
+  }
+  return commands.exportDocHtmlToCloud(
+    docPath,
+    title,
+    renderedBodyHtml,
+    theme,
+    toc,
+    overwrite,
+  );
 }
 
 export async function listDocsTemplates(): Promise<DocTemplateItem_Serialize[]> {

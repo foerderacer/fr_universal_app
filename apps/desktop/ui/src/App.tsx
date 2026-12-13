@@ -34,6 +34,13 @@ import {
   isEditableTarget,
 } from "./lib/shortcuts";
 import {
+  commitWorkspaceOverview,
+  enqueueWorkspaceConfigMutation,
+  getLatestWorkspaceOverview,
+  patchLatestWorkspaceOverview,
+  seedWorkspaceOverviewIfUnset,
+} from "./lib/workspaceConfigQueue";
+import {
   cancelNextcloudLogin,
   loadWorkspaceOverview,
   pollNextcloudLogin,
@@ -114,6 +121,42 @@ function defaultPaneFor(moduleId: string): ModulePaneState {
 export function App() {
   const [overview, setOverview] = useState<WorkspaceOverview_Serialize | null>(
     null,
+  );
+  const appMountedRef = useRef(true);
+  const signOutGenRef = useRef(0);
+  useEffect(() => {
+    appMountedRef.current = true;
+    return () => {
+      appMountedRef.current = false;
+    };
+  }, []);
+  const handleOverviewUpdated = useCallback(
+    (next: WorkspaceOverview_Serialize) => {
+      commitWorkspaceOverview(next, setOverview);
+    },
+    [],
+  );
+  const applyConnectedSession = useCallback(
+    (updated: WorkspaceOverview_Serialize) => {
+      // Patch ONLY login/connection fields on both the queue snapshot and React state
+      // (imperatively, never inside a React updater) so queued config saves are never rolled back.
+      const patchFn = (
+        cur: WorkspaceOverview_Serialize,
+      ): WorkspaceOverview_Serialize => ({
+        ...cur,
+        connectionStatus: updated.connectionStatus,
+        accountInfo: updated.accountInfo ?? cur.accountInfo,
+        loginPendingUrl: updated.loginPendingUrl,
+        config: {
+          ...cur.config,
+          nextcloudUrl: updated.config.nextcloudUrl,
+          nextcloudLoginName: updated.config.nextcloudLoginName,
+        },
+      });
+      patchLatestWorkspaceOverview(patchFn);
+      setOverview((prev) => (prev ? patchFn(prev) : updated));
+    },
+    [],
   );
   const [activeNav, setActiveNav] = useState<ActiveNavItem>("files");
   const [pendingDocPath, setPendingDocPath] = useState<string | null>(null);
@@ -380,8 +423,10 @@ export function App() {
 
   async function handleSkipUpdateVersion(version: string) {
     try {
-      const updated = await skipAppUpdate(version);
-      setOverview(updated);
+      await enqueueWorkspaceConfigMutation(async () => {
+        const updated = await skipAppUpdate(version);
+        commitWorkspaceOverview(updated, setOverview);
+      });
       setAvailableUpdate(null);
       setUpdateDialogOpen(false);
     } catch (err) {
@@ -410,6 +455,7 @@ export function App() {
     loadWorkspaceOverview()
       .then((data) => {
         if (cancelled) return;
+        seedWorkspaceOverviewIfUnset(data);
         setOverview(data);
         setLoginPendingUrl(data.loginPendingUrl);
         applyThemePreference(data.config.theme);
@@ -421,6 +467,10 @@ export function App() {
           void refreshAccountInfo()
             .then((info) => {
               if (!cancelled && info) {
+                patchLatestWorkspaceOverview((cur) => ({
+                  ...cur,
+                  accountInfo: info,
+                }));
                 setOverview((prev) =>
                   prev ? { ...prev, accountInfo: info } : prev,
                 );
@@ -473,14 +523,24 @@ export function App() {
 
       if (pollInFlightRef.current) return;
       pollInFlightRef.current = true;
+      const pollSignOutGen = signOutGenRef.current;
       void pollNextcloudLogin()
         .then((res) => {
-          if (cancelled) return;
           if (res.completed && res.overview) {
-            setLoginPendingUrl(null);
-            setOverview(res.overview);
-            setError(null);
+            // Even if the user clicked Cancel after backend poll verification already began
+            // activating the session, reflect the live connected session unless the user
+            // explicitly signed out or App unmounted.
+            if (
+              appMountedRef.current &&
+              signOutGenRef.current === pollSignOutGen
+            ) {
+              setLoginPendingUrl(null);
+              applyConnectedSession(res.overview);
+              setError(null);
+            }
+            return;
           }
+          if (cancelled) return;
         })
         .catch((err) => {
           if (!cancelled) {
@@ -499,17 +559,27 @@ export function App() {
       pollInFlightRef.current = false;
       window.clearInterval(timer);
     };
-  }, [loginPendingUrl]);
+  }, [loginPendingUrl, applyConnectedSession]);
 
   async function handleSaveSettings(input: UpdateSettingsRequest) {
     setError(null);
+    const prevUrl =
+      getLatestWorkspaceOverview()?.config.nextcloudUrl ??
+      overview?.config.nextcloudUrl;
     try {
       const updated = await saveWorkspaceSettings(input);
+      const serverChanged =
+        input.nextcloudUrl != null &&
+        prevUrl !== undefined &&
+        updated.config.nextcloudUrl !== prevUrl;
       if (updated.connectionStatus.state !== "connected") {
         syncQuickChatAccount(null);
-        setLoginPendingUrl(null);
+        if (serverChanged) {
+          signOutGenRef.current += 1;
+          setLoginPendingUrl(null);
+        }
       }
-      setOverview(updated);
+      commitWorkspaceOverview(updated, setOverview);
     } catch (err) {
       setError(toUserFacingError(err));
       throw err;
@@ -518,13 +588,21 @@ export function App() {
 
   async function handleResetUrl(): Promise<string> {
     setError(null);
+    const prevUrl =
+      getLatestWorkspaceOverview()?.config.nextcloudUrl ??
+      overview?.config.nextcloudUrl;
     try {
       const updated = await resetWorkspaceNextcloudUrl();
+      const serverChanged =
+        prevUrl !== undefined && updated.config.nextcloudUrl !== prevUrl;
       if (updated.connectionStatus.state !== "connected") {
         syncQuickChatAccount(null);
-        setLoginPendingUrl(null);
+        if (serverChanged) {
+          signOutGenRef.current += 1;
+          setLoginPendingUrl(null);
+        }
       }
-      setOverview(updated);
+      commitWorkspaceOverview(updated, setOverview);
       return updated.config.nextcloudUrl;
     } catch (err) {
       setError(toUserFacingError(err));
@@ -547,10 +625,16 @@ export function App() {
 
   async function handleCancelLogin() {
     setError(null);
-    setLoginPendingUrl(null);
+    const cancelSignOutGen = signOutGenRef.current;
     try {
       const updated = await cancelNextcloudLogin();
-      setOverview(updated);
+      setLoginPendingUrl(updated.loginPendingUrl);
+      if (
+        updated.connectionStatus.state === "connected" &&
+        signOutGenRef.current === cancelSignOutGen
+      ) {
+        applyConnectedSession(updated);
+      }
     } catch (err) {
       setError(toUserFacingError(err));
     }
@@ -567,11 +651,14 @@ export function App() {
 
   async function handleSignOut() {
     setError(null);
+    signOutGenRef.current += 1;
     setLoginPendingUrl(null);
     syncQuickChatAccount(null);
     try {
-      const updated = await signOutNextcloud();
-      setOverview(updated);
+      await enqueueWorkspaceConfigMutation(async () => {
+        const updated = await signOutNextcloud();
+        commitWorkspaceOverview(updated, setOverview);
+      });
     } catch (err) {
       syncQuickChatAccount(quickChatAccountKey);
       setError(toUserFacingError(err));
@@ -735,7 +822,7 @@ export function App() {
           onSave={handleSaveSettings}
           onResetUrl={handleResetUrl}
           onSignOut={handleSignOut}
-          onOverviewUpdated={setOverview}
+          onOverviewUpdated={handleOverviewUpdated}
           onOpenUpdateDialog={(upd) => {
             setAvailableUpdate(upd);
             setUpdateDialogOpen(true);
@@ -766,7 +853,7 @@ export function App() {
           }}
           initialRevealPath={pendingRevealPath}
           onConsumeRevealPath={() => setPendingRevealPath(null)}
-          onOverviewUpdated={setOverview}
+          onOverviewUpdated={handleOverviewUpdated}
           sidebarOpen={sidebarOpen}
           onToggleSidebar={() => setSidebarOpen((p) => !p)}
           inspectorOpen={inspectorOpen}
@@ -800,7 +887,7 @@ export function App() {
               setPendingRevealPath(cloudPath);
               setActiveNav("files");
             }}
-            onOverviewUpdated={setOverview}
+            onOverviewUpdated={handleOverviewUpdated}
             sidebarOpen={sidebarOpen}
             onToggleSidebar={() => setSidebarOpen((p) => !p)}
             inspectorOpen={inspectorOpen}
@@ -813,7 +900,7 @@ export function App() {
         <FinanceView
           financeFolder={overview.config.financeFolder}
           isNextcloudConnected={isNextcloudConnected}
-          onOverviewUpdated={setOverview}
+          onOverviewUpdated={handleOverviewUpdated}
           sidebarOpen={sidebarOpen}
           onToggleSidebar={() => setSidebarOpen((p) => !p)}
           inspectorOpen={inspectorOpen}
@@ -873,7 +960,7 @@ export function App() {
           isNextcloudConnected={isNextcloudConnected}
           pendingApprovals={pendingMcpApprovals}
           onRefreshApprovals={refreshPendingApprovals}
-          onOverviewUpdated={setOverview}
+          onOverviewUpdated={handleOverviewUpdated}
           sidebarOpen={sidebarOpen}
           onToggleSidebar={() => setSidebarOpen((p) => !p)}
           quickChatInspector={quickChatDrawerNode}

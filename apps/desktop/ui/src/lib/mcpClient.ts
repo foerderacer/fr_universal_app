@@ -48,6 +48,13 @@ export async function configureMcpServer(
   return commands.configureMcpServer(input);
 }
 
+export async function setMcpRequireWriteApproval(
+  requireWriteApproval: boolean,
+): Promise<ConfigureMcpServerResponse_Serialize> {
+  if (!isTauri()) requireDesktop("Updating MCP write approval");
+  return commands.setMcpRequireWriteApproval(requireWriteApproval);
+}
+
 export async function getMcpClientConfigSnippet(): Promise<McpClientConfigSnippetResponse> {
   if (!isTauri()) requireDesktop("Viewing the MCP client configuration");
   return commands.getMcpClientConfigSnippet();

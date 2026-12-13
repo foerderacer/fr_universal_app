@@ -8,7 +8,7 @@ import type { InvokeOptions } from "@tauri-apps/api/core";
 /** Commands */
 export const commands = {
 	getWorkspaceOverview: (options?: InvokeOptions) => __TAURI_INVOKE<WorkspaceOverview_Serialize>("get_workspace_overview", undefined, options),
-	updateSettings: (input: UpdateSettingsRequest, options?: InvokeOptions) => __TAURI_INVOKE<WorkspaceOverview_Serialize>("update_settings", { input }, options),
+	updateSettings: (input: UpdateSettingsRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<WorkspaceOverview_Serialize>("update_settings", { input }, options),
 	resetNextcloudUrl: (options?: InvokeOptions) => __TAURI_INVOKE<WorkspaceOverview_Serialize>("reset_nextcloud_url", undefined, options),
 	startNextcloudLogin: (options?: InvokeOptions) => __TAURI_INVOKE<LoginStartResponse>("start_nextcloud_login", undefined, options),
 	pollNextcloudLogin: (options?: InvokeOptions) => __TAURI_INVOKE<LoginPollStatusResponse_Serialize>("poll_nextcloud_login", undefined, options),
@@ -34,6 +34,11 @@ export const commands = {
 	openFileInNativeApp: (path: string, allowExecutable: boolean, options?: InvokeOptions) => __TAURI_INVOKE<string>("open_file_in_native_app", { path, allowExecutable }, options),
 	getMcpServerStatus: (options?: InvokeOptions) => __TAURI_INVOKE<McpServerStatus_Serialize>("get_mcp_server_status", undefined, options),
 	configureMcpServer: (input: ConfigureMcpServerRequest, options?: InvokeOptions) => __TAURI_INVOKE<ConfigureMcpServerResponse_Serialize>("configure_mcp_server", { input }, options),
+	/**
+	 *  Updates ONLY `mcp_require_write_approval` in config and live running server without
+	 *  starting a stopped server or modifying `mcp_server_enabled` / `mcp_server_port`.
+	 */
+	setMcpRequireWriteApproval: (requireWriteApproval: boolean, options?: InvokeOptions) => __TAURI_INVOKE<ConfigureMcpServerResponse_Serialize>("set_mcp_require_write_approval", { requireWriteApproval }, options),
 	getMcpClientConfigSnippet: (options?: InvokeOptions) => __TAURI_INVOKE<McpClientConfigSnippetResponse>("get_mcp_client_config_snippet", undefined, options),
 	rotateMcpServerToken: (options?: InvokeOptions) => __TAURI_INVOKE<McpClientConfigSnippetResponse>("rotate_mcp_server_token", undefined, options),
 	listMcpAuditLog: (options?: InvokeOptions) => __TAURI_INVOKE<McpAuditEntry_Serialize[]>("list_mcp_audit_log", undefined, options),
@@ -110,6 +115,10 @@ export const commands = {
 	upsertFormulaEntry: (request: UpsertFormulaRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<FormulaEntry>("upsert_formula_entry", { request }, options),
 	deleteFormulaEntry: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("delete_formula_entry", { id }, options),
 	importFormulaLibraryJson: (jsonText: string, options?: InvokeOptions) => __TAURI_INVOKE<ImportFormulasResult>("import_formula_library_json", { jsonText }, options),
+	setDocsDefaultViewMode: (mode: string, options?: InvokeOptions) => __TAURI_INVOKE<WorkspaceOverview_Serialize>("set_docs_default_view_mode", { mode }, options),
+	printActiveWindow: (options?: InvokeOptions) => __TAURI_INVOKE<null>("print_active_window", undefined, options),
+	buildStandaloneDocHtml: (title: string, renderedBodyHtml: string, theme: string, toc: ExportTocItem[], options?: InvokeOptions) => __TAURI_INVOKE<string>("build_standalone_doc_html", { title, renderedBodyHtml, theme, toc }, options),
+	exportDocHtmlToCloud: (docPath: string, title: string, renderedBodyHtml: string, theme: string, toc: ExportTocItem[], overwrite: boolean, options?: InvokeOptions) => __TAURI_INVOKE<CloudPath>("export_doc_html_to_cloud", { docPath, title, renderedBodyHtml, theme, toc, overwrite }, options),
 };
 
 /* Types */
@@ -305,6 +314,14 @@ export type DocsSessionState_Serialize = {
 
 /**  Opaque entity tag used for optimistic concurrency (`If-Match` / HTTP 412 conflict detection). */
 export type Etag = string;
+
+/**  Heading item included in a standalone HTML Table of Contents. */
+export type ExportTocItem = {
+	level: number,
+	text: string,
+	slug: string,
+	line: number,
+};
 
 /**  Metadata for an external MCP server registered in the workspace. */
 export type ExternalMcpServer = {
@@ -1165,8 +1182,27 @@ export type UpdateSafetyStatus = {
 };
 
 /**  Partial update payload submitted from the Settings screen. */
-export type UpdateSettingsRequest = {
-	nextcloudUrl: string,
+export type UpdateSettingsRequest = UpdateSettingsRequest_Serialize | UpdateSettingsRequest_Deserialize;
+
+/**  Partial update payload submitted from the Settings screen. */
+export type UpdateSettingsRequest_Deserialize = {
+	/**
+	 *  When `None`, the currently persisted `nextcloud_url` is preserved untouched so
+	 *  unrelated theme/cache saves can never race with a canonical URL update from login.
+	 */
+	nextcloudUrl?: string | null,
+	cacheLimitMb: number,
+	mcpServerEnabled: boolean,
+	theme: string,
+};
+
+/**  Partial update payload submitted from the Settings screen. */
+export type UpdateSettingsRequest_Serialize = {
+	/**
+	 *  When `None`, the currently persisted `nextcloud_url` is preserved untouched so
+	 *  unrelated theme/cache saves can never race with a canonical URL update from login.
+	 */
+	nextcloudUrl: string | null,
 	cacheLimitMb: number,
 	mcpServerEnabled: boolean,
 	theme: string,

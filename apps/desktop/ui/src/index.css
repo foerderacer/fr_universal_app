@@ -795,3 +795,101 @@ article:focus-visible,
     animation-duration: 3s !important;
   }
 }
+
+/* Dedicated print container for Docs Print / Save-as-PDF (hidden on screen) */
+#fr-docs-print-root {
+  display: none;
+}
+
+@page {
+  margin: 16mm;
+}
+
+@media print {
+  body.fr-printing-doc {
+    background: #ffffff !important;
+    color: #141518 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+  }
+
+  body.fr-printing-doc > *:not(#fr-docs-print-root) {
+    display: none !important;
+  }
+
+  body.fr-printing-doc #fr-docs-print-root {
+    display: block !important;
+    width: 100% !important;
+    background: #ffffff !important;
+    color: #141518 !important;
+    --bg-app: #ffffff;
+    --bg-sidebar: #f7f8fa;
+    --bg-surface: #ffffff;
+    --border-hairline: rgba(15, 17, 21, 0.14);
+    --border-strong: rgba(15, 17, 21, 0.36);
+    --text-primary: #141518;
+    --text-secondary: #3f434c;
+    --text-muted: #5f6470;
+    --accent: #4754bc;
+    --accent-text: #4754bc;
+    --accent-soft: rgba(85, 98, 204, 0.1);
+    --status-positive-text: #136c2e;
+    --status-danger-text: #b61d28;
+    --chart-2: #2e7d8a;
+    --chart-4: #8a6d3b;
+    --chart-5: #7b5b7a;
+  }
+
+  #fr-docs-print-root .fr-print-toc {
+    margin-bottom: 1.25rem;
+    padding: 0.75rem 1rem;
+    border: 1px solid rgba(15, 17, 21, 0.14);
+    border-radius: 6px;
+    background: #f7f8fa;
+    break-inside: avoid;
+  }
+
+  #fr-docs-print-root .fr-print-toc-title {
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: #5f6470;
+    margin-bottom: 0.35rem;
+  }
+
+  #fr-docs-print-root .fr-print-toc ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  #fr-docs-print-root .fr-print-toc li {
+    font-size: 12px;
+    margin: 0.15rem 0;
+  }
+
+  #fr-docs-print-root .fr-print-toc a {
+    color: #3f434c;
+    text-decoration: none;
+  }
+
+  #fr-docs-print-root h1,
+  #fr-docs-print-root h2,
+  #fr-docs-print-root h3,
+  #fr-docs-print-root h4 {
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+
+  #fr-docs-print-root pre,
+  #fr-docs-print-root table,
+  #fr-docs-print-root blockquote,
+  #fr-docs-print-root .fr-mermaid-block,
+  #fr-docs-print-root .fr-math-block,
+  #fr-docs-print-root img {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+}

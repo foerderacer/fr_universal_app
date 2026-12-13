@@ -7,7 +7,7 @@ use fr_mcp::{
     register_files_tools,
 };
 use fr_mod_automation::{AutomationModule, register_automation_tools};
-use fr_mod_docs::{DocsModule, DocsStore};
+use fr_mod_docs::{DocsModule, DocsStore, register_docs_tools};
 use fr_mod_files::FilesModule;
 use fr_mod_finance::{FinanceLedger, FinanceModule, register_finance_tools};
 use fr_mod_slicer::{SlicerModule, register_slicer_tools};
@@ -25,7 +25,7 @@ use fr_workflows::{WorkflowRunner, WorkflowStore};
 /// Shared application state managed by Tauri.
 pub struct AppState {
     pub config_store: ConfigStore,
-    pub config: Mutex<AppConfig>,
+    pub config: Arc<Mutex<AppConfig>>,
     pub startup_error: Mutex<Option<UserFacingError>>,
     pub credential_store: Arc<dyn CredentialStore>,
     pub http_client: reqwest::Client,
@@ -277,9 +277,22 @@ impl AppState {
             }),
         );
 
+        let config_arc = Arc::new(Mutex::new(config.clone()));
+        let config_for_docs = config_arc.clone();
+        register_docs_tools(
+            &mcp_registry,
+            storage.clone(),
+            Arc::new(move || {
+                config_for_docs
+                    .lock()
+                    .map(|g| g.docs_notebooks.clone())
+                    .unwrap_or_default()
+            }),
+        );
+
         let state = Self {
             config_store,
-            config: Mutex::new(config.clone()),
+            config: config_arc,
             startup_error: Mutex::new(startup_error),
             credential_store,
             http_client,
@@ -615,5 +628,26 @@ impl AppState {
             exposed_tools: self.mcp_registry.list_info(),
             pending_approvals: self.mcp_approvals.pending_count(),
         })
+    }
+
+    /// Updates write-approval enforcement on an already-running MCP server without
+    /// starting, restarting, or changing the persisted `mcp_server_enabled` flag.
+    pub async fn update_mcp_require_write_approval(
+        &self,
+        require_write_approval: bool,
+    ) -> McpServerStatus {
+        let cfg = self.mcp_server_config();
+        let guard = self.mcp_server.lock().await;
+        if let Some(running) = guard.as_ref() {
+            running.set_require_write_approval(require_write_approval);
+        }
+        let endpoint_url = guard.as_ref().map(LocalMcpServer::endpoint_url);
+        McpServerStatus {
+            running: guard.is_some(),
+            endpoint_url,
+            config: cfg,
+            exposed_tools: self.mcp_registry.list_info(),
+            pending_approvals: self.mcp_approvals.pending_count(),
+        }
     }
 }
