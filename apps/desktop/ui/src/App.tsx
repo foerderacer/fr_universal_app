@@ -36,6 +36,7 @@ import {
 import {
   commitWorkspaceOverview,
   enqueueWorkspaceConfigMutation,
+  getLatestWorkspaceOverview,
   patchLatestWorkspaceOverview,
   seedWorkspaceOverviewIfUnset,
 } from "./lib/workspaceConfigQueue";
@@ -148,6 +149,7 @@ export function App() {
         loginPendingUrl: updated.loginPendingUrl,
         config: {
           ...cur.config,
+          nextcloudUrl: updated.config.nextcloudUrl,
           nextcloudLoginName: updated.config.nextcloudLoginName,
         },
       });
@@ -561,12 +563,21 @@ export function App() {
 
   async function handleSaveSettings(input: UpdateSettingsRequest) {
     setError(null);
+    const prevUrl =
+      getLatestWorkspaceOverview()?.config.nextcloudUrl ??
+      overview?.config.nextcloudUrl;
     try {
       const updated = await saveWorkspaceSettings(input);
+      const serverChanged =
+        prevUrl !== undefined && updated.config.nextcloudUrl !== prevUrl;
       if (updated.connectionStatus.state !== "connected") {
-        signOutGenRef.current += 1;
         syncQuickChatAccount(null);
-        setLoginPendingUrl(null);
+        if (serverChanged) {
+          signOutGenRef.current += 1;
+          setLoginPendingUrl(null);
+        } else {
+          setLoginPendingUrl(updated.loginPendingUrl);
+        }
       }
       commitWorkspaceOverview(updated, setOverview);
     } catch (err) {
@@ -577,12 +588,21 @@ export function App() {
 
   async function handleResetUrl(): Promise<string> {
     setError(null);
+    const prevUrl =
+      getLatestWorkspaceOverview()?.config.nextcloudUrl ??
+      overview?.config.nextcloudUrl;
     try {
       const updated = await resetWorkspaceNextcloudUrl();
+      const serverChanged =
+        prevUrl !== undefined && updated.config.nextcloudUrl !== prevUrl;
       if (updated.connectionStatus.state !== "connected") {
-        signOutGenRef.current += 1;
         syncQuickChatAccount(null);
-        setLoginPendingUrl(null);
+        if (serverChanged) {
+          signOutGenRef.current += 1;
+          setLoginPendingUrl(null);
+        } else {
+          setLoginPendingUrl(updated.loginPendingUrl);
+        }
       }
       commitWorkspaceOverview(updated, setOverview);
       return updated.config.nextcloudUrl;
