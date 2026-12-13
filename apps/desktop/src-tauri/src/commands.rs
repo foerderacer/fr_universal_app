@@ -743,11 +743,14 @@ pub async fn read_markdown_file(
     let draft = if let Some(ref cache) = state.cache {
         let cache = cache.clone();
         let p = cloud_path.clone();
-        tokio::task::spawn_blocking(move || cache.get_markdown_draft(&account_scope, &p))
-            .await
-            .ok()
-            .and_then(|res| res.ok())
-            .flatten()
+        let file_id_scope = expected_file_id.clone();
+        tokio::task::spawn_blocking(move || {
+            cache.get_markdown_draft_scoped(&account_scope, &p, file_id_scope.as_deref())
+        })
+        .await
+        .ok()
+        .and_then(|res| res.ok())
+        .flatten()
     } else {
         None
     };
@@ -801,10 +804,12 @@ pub async fn save_markdown_file(
         let cache = cache.clone();
         let p = cloud_path.clone();
         let saved_snapshot = content.clone();
+        let file_id_scope = expected_file_id.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            cache.delete_markdown_draft_if_not_newer(
+            cache.delete_markdown_draft_if_not_newer_scoped(
                 &account_scope,
                 &p,
+                file_id_scope.as_deref(),
                 &saved_snapshot,
                 save_started_at_ms,
             )
@@ -830,6 +835,7 @@ pub async fn save_markdown_copy(
     state: State<'_, AppState>,
     original_path: String,
     content: String,
+    expected_file_id: Option<String>,
 ) -> Result<SaveMarkdownResponse, UserFacingError> {
     let (service, account_scope) = require_authenticated_files_service(&state)?;
     let save_started_at_ms = Utc::now().timestamp_millis();
@@ -843,10 +849,12 @@ pub async fn save_markdown_copy(
     {
         let cache = cache.clone();
         let saved_snapshot = content.clone();
+        let file_id_scope = expected_file_id.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            cache.delete_markdown_draft_if_not_newer(
+            cache.delete_markdown_draft_if_not_newer_scoped(
                 &account_scope,
                 &orig,
+                file_id_scope.as_deref(),
                 &saved_snapshot,
                 save_started_at_ms,
             )
@@ -872,6 +880,7 @@ pub async fn save_markdown_draft(
     path: String,
     content: String,
     base_etag: Option<Etag>,
+    expected_file_id: Option<String>,
 ) -> Result<(), UserFacingError> {
     let account_scope = state
         .require_active_account_scope()
@@ -882,7 +891,13 @@ pub async fn save_markdown_draft(
     };
     let cache = cache.clone();
     tokio::task::spawn_blocking(move || {
-        cache.save_markdown_draft(&account_scope, &cloud_path, &content, base_etag.as_ref())
+        cache.save_markdown_draft_scoped(
+            &account_scope,
+            &cloud_path,
+            expected_file_id.as_deref(),
+            &content,
+            base_etag.as_ref(),
+        )
     })
     .await
     .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
@@ -894,6 +909,7 @@ pub async fn save_markdown_draft(
 pub async fn discard_markdown_draft(
     state: State<'_, AppState>,
     path: String,
+    expected_file_id: Option<String>,
 ) -> Result<(), UserFacingError> {
     let account_scope = state
         .require_active_account_scope()
@@ -903,10 +919,12 @@ pub async fn discard_markdown_draft(
         return Ok(());
     };
     let cache = cache.clone();
-    tokio::task::spawn_blocking(move || cache.delete_markdown_draft(&account_scope, &cloud_path))
-        .await
-        .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
-        .map_err(UserFacingError::from)
+    tokio::task::spawn_blocking(move || {
+        cache.delete_markdown_draft_scoped(&account_scope, &cloud_path, expected_file_id.as_deref())
+    })
+    .await
+    .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
+    .map_err(UserFacingError::from)
 }
 
 #[tauri::command]
@@ -922,10 +940,10 @@ pub async fn get_file_preview(
         .build_preview_with_expected_id(
             &path,
             expected_file_id.as_deref(),
-            move |cloud_path, transcode_png| {
-                proxy
-                    .as_ref()
-                    .map(|p| p.media_url(cloud_path, transcode_png))
+            move |cloud_path, transcode_png, pin_file_id, pin_etag| {
+                proxy.as_ref().map(|p| {
+                    p.media_url_with_identity(cloud_path, transcode_png, pin_file_id, pin_etag)
+                })
             },
         )
         .await
@@ -1108,17 +1126,20 @@ pub async fn open_file_in_native_app(
     let safe_file_name =
         sanitize_native_open_filename(&file_name).map_err(UserFacingError::from)?;
 
-    let meta = match service
+    let (meta, verified_etag) = match service
         .verify_expected_file_id(&cloud_path, expected_file_id.as_deref())
         .await
         .map_err(UserFacingError::from)?
     {
-        Some(verified) => verified,
-        None => service
-            .storage()
-            .stat(&cloud_path)
-            .await
-            .map_err(UserFacingError::from)?,
+        Some((verified, etag)) => (verified, Some(etag)),
+        None => (
+            service
+                .storage()
+                .stat(&cloud_path)
+                .await
+                .map_err(UserFacingError::from)?,
+            None,
+        ),
     };
     if meta.size > MAX_NATIVE_OPEN_BYTES {
         return Err(UserFacingError {
@@ -1130,11 +1151,36 @@ pub async fn open_file_in_native_app(
         });
     }
 
-    let (bytes, etag) = service
-        .storage()
-        .read(&cloud_path)
-        .await
-        .map_err(UserFacingError::from)?;
+    let (bytes, etag) = match verified_etag {
+        Some(ref expected_etag) => match service
+            .storage()
+            .read_if_match(&cloud_path, expected_etag)
+            .await
+        {
+            Ok(res) => res,
+            Err(FrError::Conflict {
+                path: p,
+                expected,
+                actual,
+            }) => {
+                service
+                    .verify_expected_file_id(&cloud_path, expected_file_id.as_deref())
+                    .await
+                    .map_err(UserFacingError::from)?;
+                return Err(UserFacingError::from(FrError::Conflict {
+                    path: p,
+                    expected,
+                    actual,
+                }));
+            }
+            Err(other) => return Err(UserFacingError::from(other)),
+        },
+        None => service
+            .storage()
+            .read(&cloud_path)
+            .await
+            .map_err(UserFacingError::from)?,
+    };
 
     let safe_etag: String = etag
         .as_str()

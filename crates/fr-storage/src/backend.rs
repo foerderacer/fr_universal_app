@@ -13,6 +13,43 @@ pub trait StorageBackend: Send + Sync {
     async fn stat(&self, path: &CloudPath) -> Result<FileEntry>;
     async fn read(&self, path: &CloudPath) -> Result<(Bytes, Etag)>;
     async fn read_range(&self, path: &CloudPath, start: u64, end: Option<u64>) -> Result<Bytes>;
+
+    /// Reads the full file only if its current revision still matches `expected_etag`
+    /// (e.g. WebDAV `GET` with `If-Match`), returning `FrError::Conflict` if the file was
+    /// modified or replaced.
+    async fn read_if_match(&self, path: &CloudPath, expected_etag: &Etag) -> Result<(Bytes, Etag)> {
+        let (bytes, actual) = self.read(path).await?;
+        if actual != *expected_etag {
+            return Err(fr_core::FrError::Conflict {
+                path: path.to_string(),
+                expected: expected_etag.as_str().to_owned(),
+                actual: actual.as_str().to_owned(),
+            });
+        }
+        Ok((bytes, actual))
+    }
+
+    /// Reads a byte range only if the current revision still matches `expected_etag`
+    /// (e.g. WebDAV Range `GET` with `If-Match`), returning `FrError::Conflict` if the file was
+    /// modified or replaced.
+    async fn read_range_if_match(
+        &self,
+        path: &CloudPath,
+        start: u64,
+        end: Option<u64>,
+        expected_etag: &Etag,
+    ) -> Result<Bytes> {
+        let entry = self.stat(path).await?;
+        let actual = entry.etag.as_ref().map(Etag::as_str).unwrap_or_default();
+        if actual != expected_etag.as_str() {
+            return Err(fr_core::FrError::Conflict {
+                path: path.to_string(),
+                expected: expected_etag.as_str().to_owned(),
+                actual: actual.to_owned(),
+            });
+        }
+        self.read_range(path, start, end).await
+    }
     async fn write(
         &self,
         path: &CloudPath,

@@ -53,6 +53,13 @@ fn hash_key(input: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+fn markdown_draft_key(server_scope: &str, path: &CloudPath, file_id: Option<&str>) -> String {
+    match file_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => hash_key(&format!("draft:{server_scope}:file-id:{id}")),
+        None => hash_key(&format!("draft:{server_scope}:{}", path.as_str())),
+    }
+}
+
 impl CacheStore {
     /// Opens (or initializes) a SQLite cache database and blob directory inside `root`.
     pub fn open(root: impl Into<PathBuf>, max_limit_mb: u32) -> Result<Self> {
@@ -422,7 +429,18 @@ impl CacheStore {
         content: &str,
         base_etag: Option<&Etag>,
     ) -> Result<()> {
-        let draft_key = hash_key(&format!("draft:{server_scope}:{}", path.as_str()));
+        self.save_markdown_draft_scoped(server_scope, path, None, content, base_etag)
+    }
+
+    pub fn save_markdown_draft_scoped(
+        &self,
+        server_scope: &str,
+        path: &CloudPath,
+        file_id: Option<&str>,
+        content: &str,
+        base_etag: Option<&Etag>,
+    ) -> Result<()> {
+        let draft_key = markdown_draft_key(server_scope, path, file_id);
         let now = Utc::now().timestamp_millis();
         let conn = self
             .conn
@@ -432,6 +450,7 @@ impl CacheStore {
             "INSERT INTO markdown_drafts (draft_key, server_scope, cloud_path, content, base_etag, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(draft_key) DO UPDATE SET
+               cloud_path = excluded.cloud_path,
                content = excluded.content,
                base_etag = excluded.base_etag,
                updated_at_ms = excluded.updated_at_ms",
@@ -453,7 +472,16 @@ impl CacheStore {
         server_scope: &str,
         path: &CloudPath,
     ) -> Result<Option<MarkdownDraft>> {
-        let draft_key = hash_key(&format!("draft:{server_scope}:{}", path.as_str()));
+        self.get_markdown_draft_scoped(server_scope, path, None)
+    }
+
+    pub fn get_markdown_draft_scoped(
+        &self,
+        server_scope: &str,
+        path: &CloudPath,
+        file_id: Option<&str>,
+    ) -> Result<Option<MarkdownDraft>> {
+        let draft_key = markdown_draft_key(server_scope, path, file_id);
         let conn = self
             .conn
             .lock()
@@ -478,7 +506,16 @@ impl CacheStore {
     }
 
     pub fn delete_markdown_draft(&self, server_scope: &str, path: &CloudPath) -> Result<()> {
-        let draft_key = hash_key(&format!("draft:{server_scope}:{}", path.as_str()));
+        self.delete_markdown_draft_scoped(server_scope, path, None)
+    }
+
+    pub fn delete_markdown_draft_scoped(
+        &self,
+        server_scope: &str,
+        path: &CloudPath,
+        file_id: Option<&str>,
+    ) -> Result<()> {
+        let draft_key = markdown_draft_key(server_scope, path, file_id);
         let conn = self
             .conn
             .lock()
@@ -501,7 +538,24 @@ impl CacheStore {
         expected_content: &str,
         saved_at_ms: i64,
     ) -> Result<bool> {
-        let draft_key = hash_key(&format!("draft:{server_scope}:{}", path.as_str()));
+        self.delete_markdown_draft_if_not_newer_scoped(
+            server_scope,
+            path,
+            None,
+            expected_content,
+            saved_at_ms,
+        )
+    }
+
+    pub fn delete_markdown_draft_if_not_newer_scoped(
+        &self,
+        server_scope: &str,
+        path: &CloudPath,
+        file_id: Option<&str>,
+        expected_content: &str,
+        saved_at_ms: i64,
+    ) -> Result<bool> {
+        let draft_key = markdown_draft_key(server_scope, path, file_id);
         let conn = self
             .conn
             .lock()
@@ -559,6 +613,11 @@ impl CacheStore {
 
         let mut updates = Vec::new();
         for (old_key, old_path, content, base_etag, updated_at_ms) in rows {
+            // Only rekey path-scoped drafts; file-ID-scoped drafts stay anchored to their stable file ID.
+            let expected_path_key = hash_key(&format!("draft:{server_scope}:{old_path}"));
+            if old_key != expected_path_key {
+                continue;
+            }
             let new_path = if old_path == from_str {
                 to_str.to_owned()
             } else if let Some(rest) = old_path.strip_prefix(&prefix) {
@@ -849,6 +908,23 @@ impl<B: StorageBackend + 'static> StorageBackend for CachedStorage<B> {
 
     async fn read_range(&self, path: &CloudPath, start: u64, end: Option<u64>) -> Result<Bytes> {
         self.inner.read_range(path, start, end).await
+    }
+
+    async fn read_if_match(&self, path: &CloudPath, expected_etag: &Etag) -> Result<(Bytes, Etag)> {
+        // Always enforce remote revision precondition live so a replaced file is never masked by cache.
+        self.inner.read_if_match(path, expected_etag).await
+    }
+
+    async fn read_range_if_match(
+        &self,
+        path: &CloudPath,
+        start: u64,
+        end: Option<u64>,
+        expected_etag: &Etag,
+    ) -> Result<Bytes> {
+        self.inner
+            .read_range_if_match(path, start, end, expected_etag)
+            .await
     }
 
     async fn write(
@@ -1236,5 +1312,73 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn file_id_scoped_drafts_are_isolated_from_path_drafts_and_survive_moves() {
+        let dir = tempdir().expect("tempdir");
+        let cache = CacheStore::open(dir.path(), 64).unwrap();
+        let scope = "https://cloud.example|alice";
+        let orig_path = CloudPath::parse("/Projects/spec.md").unwrap();
+        let moved_path = CloudPath::parse("/Archive/spec.md").unwrap();
+
+        // Save a draft scoped to referenced file #9981.
+        cache
+            .save_markdown_draft_scoped(
+                scope,
+                &orig_path,
+                Some("9981"),
+                "edits for #9981",
+                Some(&Etag::new("etag-9981")),
+            )
+            .unwrap();
+
+        // Path-only lookup and replacement file #4444 at `/Projects/spec.md` must NOT see #9981's draft.
+        assert!(
+            cache
+                .get_markdown_draft(scope, &orig_path)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            cache
+                .get_markdown_draft_scoped(scope, &orig_path, Some("4444"))
+                .unwrap()
+                .is_none()
+        );
+
+        // Saving/deleting a draft for `/Projects/spec.md` (or #4444) must NOT clobber #9981's draft.
+        cache
+            .save_markdown_draft(scope, &orig_path, "edits for replacement", None)
+            .unwrap();
+        cache
+            .delete_markdown_draft_if_not_newer(
+                scope,
+                &orig_path,
+                "edits for replacement",
+                i64::MAX,
+            )
+            .unwrap();
+        cache
+            .delete_markdown_draft_scoped(scope, &orig_path, Some("4444"))
+            .unwrap();
+
+        // Rekeying path-scoped drafts for `/Projects` must NOT rewrite #9981's stable file-ID key.
+        let rekeyed = cache
+            .rekey_markdown_drafts(
+                scope,
+                &CloudPath::parse("/Projects").unwrap(),
+                &CloudPath::parse("/RenamedProjects").unwrap(),
+            )
+            .unwrap();
+        assert_eq!(rekeyed, 0);
+
+        // Reopening #9981 after it moved to `/Archive/spec.md` recovers its draft cleanly.
+        let recovered = cache
+            .get_markdown_draft_scoped(scope, &moved_path, Some("9981"))
+            .unwrap()
+            .expect("draft for #9981 preserved");
+        assert_eq!(recovered.content, "edits for #9981");
+        assert_eq!(recovered.path, moved_path);
     }
 }

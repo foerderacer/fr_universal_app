@@ -62,7 +62,10 @@ interface FilePreviewPaneProps {
   onClose: () => void;
   onRefreshFolder: () => void;
   onDirtyChange?: (dirty: boolean) => void;
-  onPreviewError?: (error: UserFacingError) => void;
+  onPreviewError?: (
+    error: UserFacingError,
+    sourceFileId?: string | null,
+  ) => void;
   onOpenInDocs?: (path: string) => void;
 }
 
@@ -94,6 +97,7 @@ export function FilePreviewPane({
   onPreviewErrorRef.current = onPreviewError;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const nativeOpenSeqRef = useRef(0);
 
   // Consistently honor the advertised Esc shortcut in every module hosting FilePreviewPane (Files, Finance, Chat)
   useEffect(() => {
@@ -113,6 +117,7 @@ export function FilePreviewPane({
   }, []);
 
   useEffect(() => {
+    nativeOpenSeqRef.current += 1;
     setError(null);
     setExecConfirmWarning(null);
     setImageZoom(1);
@@ -121,7 +126,9 @@ export function FilePreviewPane({
     if (isMarkdown) {
       setPayload(null);
       setLoading(false);
-      return;
+      return () => {
+        nativeOpenSeqRef.current += 1;
+      };
     }
 
     onDirtyChange?.(false);
@@ -138,7 +145,7 @@ export function FilePreviewPane({
         if (!cancelled) {
           const uf = toUserFacingError(err);
           setError(uf);
-          onPreviewErrorRef.current?.(uf);
+          onPreviewErrorRef.current?.(uf, expectedFileId);
         }
       })
       .finally(() => {
@@ -147,10 +154,13 @@ export function FilePreviewPane({
 
     return () => {
       cancelled = true;
+      nativeOpenSeqRef.current += 1;
     };
   }, [item.entry.path, expectedFileId, isMarkdown, onDirtyChange]);
 
   async function handleOpenNative(allowExecutable = false) {
+    const seq = ++nativeOpenSeqRef.current;
+    const reqExpectedFileId = expectedFileId;
     setOpeningNative(true);
     setError(null);
     setExecConfirmWarning(null);
@@ -158,23 +168,26 @@ export function FilePreviewPane({
       await openFileInNativeApp(
         item.entry.path,
         allowExecutable,
-        expectedFileId,
+        reqExpectedFileId,
       );
     } catch (err) {
+      if (nativeOpenSeqRef.current !== seq) return;
       const uf = toUserFacingError(err);
       if (uf.code === "executable_blocked") {
         setExecConfirmWarning(uf.message);
       } else {
         setError(uf);
         if (
-          expectedFileId &&
+          reqExpectedFileId &&
           (uf.code === "not_found" || uf.code === "permission_denied")
         ) {
-          onPreviewErrorRef.current?.(uf);
+          onPreviewErrorRef.current?.(uf, reqExpectedFileId);
         }
       }
     } finally {
-      setOpeningNative(false);
+      if (nativeOpenSeqRef.current === seq) {
+        setOpeningNative(false);
+      }
     }
   }
 

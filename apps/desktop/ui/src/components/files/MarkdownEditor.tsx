@@ -59,7 +59,10 @@ interface MarkdownEditorProps {
   expectedFileId?: string | null;
   onSaved?: (newPath: string) => void;
   onDirtyChange?: (dirty: boolean) => void;
-  onIdentityError?: (error: UserFacingError) => void;
+  onIdentityError?: (
+    error: UserFacingError,
+    sourceFileId?: string | null,
+  ) => void;
 }
 
 function resolveRelativeCloudPath(
@@ -173,6 +176,7 @@ export function MarkdownEditor({
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [draftNotice, setDraftNotice] = useState<string | null>(null);
   const [conflictOpen, setConflictOpen] = useState(false);
+  const [identityMismatchOpen, setIdentityMismatchOpen] = useState(false);
   const [confirmOverwrite, setConfirmOverwrite] = useState(false);
   const [confirmDiscardDraft, setConfirmDiscardDraft] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
@@ -247,12 +251,14 @@ export function MarkdownEditor({
     dirty: boolean;
     hasDoc: boolean;
     path: string;
+    expectedFileId: string | null;
     markdown: string;
     etag: Etag | null;
   }>({
     dirty: false,
     hasDoc: false,
     path,
+    expectedFileId,
     markdown: "",
     etag: null,
   });
@@ -262,10 +268,11 @@ export function MarkdownEditor({
       dirty,
       hasDoc: Boolean(doc),
       path,
+      expectedFileId,
       markdown,
       etag,
     };
-  }, [dirty, doc, path, markdown, etag]);
+  }, [dirty, doc, path, expectedFileId, markdown, etag]);
 
   useEffect(() => {
     onDirtyChange?.(dirty);
@@ -315,51 +322,69 @@ export function MarkdownEditor({
 
   const onIdentityErrorRef = useRef(onIdentityError);
   onIdentityErrorRef.current = onIdentityError;
+  const loadSeqRef = useRef(0);
+  const activeTargetKeyRef = useRef(`${path}\0${expectedFileId ?? ""}`);
+  activeTargetKeyRef.current = `${path}\0${expectedFileId ?? ""}`;
 
   const loadDocument = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    const reqExpectedFileId = expectedFileId;
     setLoading(true);
     setError(null);
     setConflictOpen(false);
+    setIdentityMismatchOpen(false);
     try {
-      const loaded = await readMarkdownFile(path, expectedFileId);
+      const loaded = await readMarkdownFile(path, reqExpectedFileId);
+      if (loadSeqRef.current !== seq) return;
       setDoc(loaded);
       setMarkdown(loaded.content);
       setEtag(loaded.etag);
       setDirty(false);
       await applyMarkdownToEditor(loaded.content);
     } catch (err) {
+      if (loadSeqRef.current !== seq) return;
       const uf = toUserFacingError(err);
       setError(uf);
       if (
-        expectedFileId &&
+        reqExpectedFileId &&
         (uf.code === "not_found" || uf.code === "permission_denied")
       ) {
-        onIdentityErrorRef.current?.(uf);
+        onIdentityErrorRef.current?.(uf, reqExpectedFileId);
       }
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, [path, expectedFileId, applyMarkdownToEditor]);
 
   useEffect(() => {
     void loadDocument();
+    return () => {
+      loadSeqRef.current += 1;
+    };
   }, [loadDocument]);
 
   useEffect(() => {
     if (!dirty || !doc) return;
     const handle = window.setTimeout(() => {
-      void saveMarkdownDraft(path, markdown, etag)
+      void saveMarkdownDraft(path, markdown, etag, expectedFileId)
         .then(() => setDraftNotice("Draft saved"))
         .catch(() => {});
     }, 800);
     return () => window.clearTimeout(handle);
-  }, [dirty, doc, path, markdown, etag]);
+  }, [dirty, doc, path, expectedFileId, markdown, etag]);
 
   useEffect(() => {
     const flushNow = () => {
       const cur = latestDraftRef.current;
       if (cur.dirty && cur.hasDoc) {
-        void saveMarkdownDraft(cur.path, cur.markdown, cur.etag).catch(() => {});
+        void saveMarkdownDraft(
+          cur.path,
+          cur.markdown,
+          cur.etag,
+          cur.expectedFileId,
+        ).catch(() => {});
       }
     };
     window.addEventListener("beforeunload", flushNow);
@@ -367,7 +392,7 @@ export function MarkdownEditor({
       window.removeEventListener("beforeunload", flushNow);
       flushNow();
     };
-  }, [path]);
+  }, [path, expectedFileId]);
 
   const handleSave = useCallback(
     async (forceOverwrite = false) => {
@@ -375,6 +400,8 @@ export function MarkdownEditor({
         setConflictOpen(true);
         return;
       }
+      const targetKey = `${path}\0${expectedFileId ?? ""}`;
+      const reqExpectedFileId = expectedFileId;
       setSaving(true);
       setError(null);
       setSavedNotice(null);
@@ -384,36 +411,42 @@ export function MarkdownEditor({
           markdown,
           etag,
           forceOverwrite,
-          expectedFileId,
+          reqExpectedFileId,
         );
+        if (activeTargetKeyRef.current !== targetKey) return;
         setEtag(res.etag);
         setDirty(false);
         setDraftNotice(null);
         setConflictOpen(false);
+        setIdentityMismatchOpen(false);
         setSavedNotice("Saved");
         setTimeout(() => setSavedNotice(null), 2500);
         onSaved?.(res.path);
       } catch (err) {
+        if (activeTargetKeyRef.current !== targetKey) return;
         const uf = toUserFacingError(err);
         if (uf.code === "conflict") {
-          await saveMarkdownDraft(path, markdown, etag)
+          await saveMarkdownDraft(path, markdown, etag, reqExpectedFileId)
             .then(() => setDraftNotice("Draft saved"))
             .catch(() => {});
           setConflictOpen(true);
         } else if (
-          expectedFileId &&
+          reqExpectedFileId &&
           (uf.code === "not_found" || uf.code === "permission_denied")
         ) {
-          await saveMarkdownDraft(path, markdown, etag)
+          await saveMarkdownDraft(path, markdown, etag, reqExpectedFileId)
             .then(() => setDraftNotice("Draft saved"))
             .catch(() => {});
           setConflictOpen(false);
+          setIdentityMismatchOpen(true);
           setError(uf);
         } else {
           setError(uf);
         }
       } finally {
-        setSaving(false);
+        if (activeTargetKeyRef.current === targetKey) {
+          setSaving(false);
+        }
       }
     },
     [path, expectedFileId, markdown, etag, onSaved],
@@ -422,7 +455,7 @@ export function MarkdownEditor({
   const handleReloadAfterConflict = useCallback(async () => {
     if (dirty && doc) {
       try {
-        await saveMarkdownDraft(path, markdown, etag);
+        await saveMarkdownDraft(path, markdown, etag, expectedFileId);
         setDraftNotice("Draft saved");
       } catch (err) {
         setError(toUserFacingError(err));
@@ -430,7 +463,7 @@ export function MarkdownEditor({
       }
     }
     await loadDocument();
-  }, [dirty, doc, path, markdown, etag, loadDocument]);
+  }, [dirty, doc, path, expectedFileId, markdown, etag, loadDocument]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -452,8 +485,9 @@ export function MarkdownEditor({
     setSaving(true);
     setError(null);
     try {
-      const res = await saveMarkdownCopy(path, markdown);
+      const res = await saveMarkdownCopy(path, markdown, expectedFileId);
       setConflictOpen(false);
+      setIdentityMismatchOpen(false);
       setDirty(false);
       setDraftNotice(null);
       setSavedNotice(`Saved copy`);
@@ -483,7 +517,7 @@ export function MarkdownEditor({
   }
 
   async function handleDiscardDraft() {
-    await discardMarkdownDraft(path);
+    await discardMarkdownDraft(path, expectedFileId);
     if (doc) setDoc({ ...doc, draft: null });
     setDraftNotice(null);
   }
@@ -560,6 +594,41 @@ export function MarkdownEditor({
               triggerLabel="Discard"
               confirmLabel="Discard"
             />
+          </div>
+        </div>
+      )}
+
+      {identityMismatchOpen && (
+        <div
+          role="alert"
+          aria-label="Referenced file moved or replaced"
+          className="rounded-md border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] p-3 text-xs text-[var(--text-primary)]"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle
+              className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-danger-text)]"
+              strokeWidth={1.5}
+            />
+            <div className="flex-1">
+              <p className="font-medium">
+                Referenced file was moved or replaced on Nextcloud
+              </p>
+              <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                Your edits were kept safely in a local draft and will not
+                overwrite the replacement file. Save them as a separate copy or
+                reopen the original file from chat.
+              </p>
+              <div className="mt-2.5 flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void handleSaveCopy()}
+                  className="rounded bg-[var(--accent)] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                >
+                  Save copy
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

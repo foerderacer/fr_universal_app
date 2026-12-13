@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
 use fr_core::{FrError, Result};
-use fr_storage::{CloudPath, StorageBackend};
+use fr_storage::{CloudPath, Etag, FileKind, StorageBackend};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
@@ -37,17 +37,21 @@ struct CachedStat {
     fetched_at: Instant,
 }
 
+type StatCacheKey = (usize, String, Option<String>, Option<String>);
+
 #[derive(Clone)]
 struct ProxyState {
     token: String,
     backend_slot: SharedBackendSlot,
-    stat_cache: Arc<Mutex<HashMap<(usize, String), CachedStat>>>,
+    stat_cache: Arc<Mutex<HashMap<StatCacheKey, CachedStat>>>,
 }
 
 #[derive(Deserialize)]
 struct MediaQuery {
     path: String,
     transcode: Option<String>,
+    file_id: Option<String>,
+    etag: Option<String>,
 }
 
 /// Ephemeral loopback-only (`127.0.0.1:0`) HTTP server providing authenticated `Range`
@@ -122,22 +126,42 @@ impl MediaProxyServer {
 
     /// Builds an authenticated loopback URL for streaming `cloud_path` from the active backend.
     pub fn media_url(&self, cloud_path: &CloudPath, transcode_png: bool) -> String {
+        self.media_url_with_identity(cloud_path, transcode_png, None, None)
+    }
+
+    /// Builds an authenticated loopback URL pinned to a verified file identity and revision
+    /// (`file_id` + `etag`). Every subsequent HEAD/GET/Range request verifies identity and
+    /// enforces `If-Match` against the backend so delayed seeks never serve a replacement file.
+    pub fn media_url_with_identity(
+        &self,
+        cloud_path: &CloudPath,
+        transcode_png: bool,
+        expected_file_id: Option<&str>,
+        expected_etag: Option<&Etag>,
+    ) -> String {
         let encoded_path = utf8_percent_encode(cloud_path.as_str(), NON_ALPHANUMERIC);
+        let mut url = format!(
+            "http://127.0.0.1:{}/media/{}?path={}",
+            self.addr.port(),
+            self.token,
+            encoded_path
+        );
         if transcode_png {
-            format!(
-                "http://127.0.0.1:{}/media/{}?path={}&transcode=png",
-                self.addr.port(),
-                self.token,
-                encoded_path
-            )
-        } else {
-            format!(
-                "http://127.0.0.1:{}/media/{}?path={}",
-                self.addr.port(),
-                self.token,
-                encoded_path
-            )
+            url.push_str("&transcode=png");
         }
+        if let Some(id) = expected_file_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let encoded_id = utf8_percent_encode(id, NON_ALPHANUMERIC);
+            url.push_str(&format!("&file_id={encoded_id}"));
+        }
+        if let Some(etag) = expected_etag
+            .map(Etag::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let encoded_etag = utf8_percent_encode(etag, NON_ALPHANUMERIC);
+            url.push_str(&format!("&etag={encoded_etag}"));
+        }
+        url
     }
 }
 
@@ -309,15 +333,43 @@ fn range_not_satisfiable(total_len: u64, req_headers: &HeaderMap) -> Response {
     with_security_and_cors(resp, req_headers)
 }
 
+fn parse_identity_pin(
+    query: &MediaQuery,
+) -> std::result::Result<Option<(String, Etag)>, StatusCode> {
+    let file_id = query
+        .file_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let etag = query
+        .etag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (file_id, etag) {
+        (None, None) => Ok(None),
+        (Some(id), Some(e)) => Ok(Some((id.to_owned(), Etag::new(e)))),
+        // Fail closed if identity pinning is requested without a usable revision (or vice versa).
+        _ => Err(StatusCode::BAD_REQUEST),
+    }
+}
+
 async fn resolve_stat_cached(
     state: &ProxyState,
     backend: &Arc<dyn StorageBackend>,
     cloud_path: &CloudPath,
+    pin: Option<&(String, Etag)>,
 ) -> std::result::Result<(u64, String), StatusCode> {
     let backend_ptr = Arc::as_ptr(backend) as *const () as usize;
-    let key = (backend_ptr, cloud_path.as_str().to_owned());
+    let key: StatCacheKey = (
+        backend_ptr,
+        cloud_path.as_str().to_owned(),
+        pin.map(|(id, _)| id.clone()),
+        pin.map(|(_, e)| e.as_str().to_owned()),
+    );
 
-    if let Ok(cache) = state.stat_cache.lock()
+    if pin.is_none()
+        && let Ok(cache) = state.stat_cache.lock()
         && let Some(entry) = cache.get(&key)
         && entry.fetched_at.elapsed() < STAT_CACHE_TTL
     {
@@ -327,8 +379,17 @@ async fn resolve_stat_cached(
     let entry = backend.stat(cloud_path).await.map_err(|err| match err {
         FrError::NotFound(_) => StatusCode::NOT_FOUND,
         FrError::AuthRequired(_) => StatusCode::UNAUTHORIZED,
+        FrError::PermissionDenied(_) => StatusCode::FORBIDDEN,
         _ => StatusCode::BAD_GATEWAY,
     })?;
+    if let Some((expected_id, expected_etag)) = pin {
+        if entry.kind != FileKind::File || entry.id != *expected_id {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        if entry.etag.as_ref() != Some(expected_etag) {
+            return Err(StatusCode::PRECONDITION_FAILED);
+        }
+    }
     let content_type = guess_safe_content_type(cloud_path, entry.mime_type.as_deref());
     let size = entry.size;
 
@@ -375,6 +436,10 @@ async fn handle_media_head(
     let Ok(cloud_path) = CloudPath::parse(&query.path) else {
         return error_response(StatusCode::BAD_REQUEST, &req_headers);
     };
+    let pin = match parse_identity_pin(&query) {
+        Ok(pin) => pin,
+        Err(status) => return error_response(status, &req_headers),
+    };
     let backend = match state.backend_slot.read() {
         Ok(guard) => guard.clone(),
         Err(_) => None,
@@ -383,7 +448,7 @@ async fn handle_media_head(
         return error_response(StatusCode::UNAUTHORIZED, &req_headers);
     };
 
-    match resolve_stat_cached(&state, &backend, &cloud_path).await {
+    match resolve_stat_cached(&state, &backend, &cloud_path, pin.as_ref()).await {
         Ok((size, content_type)) => {
             let mut builder = Response::builder().status(StatusCode::OK);
             if query.transcode.as_deref() == Some("png") {
@@ -415,6 +480,10 @@ async fn handle_media_get(
     let Ok(cloud_path) = CloudPath::parse(&query.path) else {
         return error_response(StatusCode::BAD_REQUEST, &req_headers);
     };
+    let pin = match parse_identity_pin(&query) {
+        Ok(pin) => pin,
+        Err(status) => return error_response(status, &req_headers),
+    };
     let backend = match state.backend_slot.read() {
         Ok(guard) => guard.clone(),
         Err(_) => None,
@@ -423,17 +492,22 @@ async fn handle_media_get(
         return error_response(StatusCode::UNAUTHORIZED, &req_headers);
     };
 
-    let (total_len, content_type) = match resolve_stat_cached(&state, &backend, &cloud_path).await {
-        Ok(meta) => meta,
-        Err(status) => return error_response(status, &req_headers),
-    };
+    let (total_len, content_type) =
+        match resolve_stat_cached(&state, &backend, &cloud_path, pin.as_ref()).await {
+            Ok(meta) => meta,
+            Err(status) => return error_response(status, &req_headers),
+        };
 
     // Transcode TIFF/BMP to PNG on demand with bounded size + offloaded CPU decode.
     if query.transcode.as_deref() == Some("png") {
         if total_len as usize > MAX_TRANSCODE_INPUT_BYTES {
             return error_response(StatusCode::PAYLOAD_TOO_LARGE, &req_headers);
         }
-        return match backend.read(&cloud_path).await {
+        let read_res = match pin.as_ref() {
+            Some((_, expected_etag)) => backend.read_if_match(&cloud_path, expected_etag).await,
+            None => backend.read(&cloud_path).await,
+        };
+        return match read_res {
             Ok((bytes, _)) => {
                 let encoded = tokio::task::spawn_blocking(move || transcode_to_png(&bytes)).await;
                 match encoded {
@@ -451,6 +525,12 @@ async fn handle_media_get(
             }
             Err(FrError::NotFound(_)) => error_response(StatusCode::NOT_FOUND, &req_headers),
             Err(FrError::AuthRequired(_)) => error_response(StatusCode::UNAUTHORIZED, &req_headers),
+            Err(FrError::PermissionDenied(_)) => {
+                error_response(StatusCode::FORBIDDEN, &req_headers)
+            }
+            Err(FrError::Conflict { .. }) => {
+                error_response(StatusCode::PRECONDITION_FAILED, &req_headers)
+            }
             Err(_) => error_response(StatusCode::BAD_GATEWAY, &req_headers),
         };
     }
@@ -462,10 +542,19 @@ async fn handle_media_get(
 
         // Cap individual range responses to 4 MiB chunks for snappy video seeking & bounded RAM.
         let capped_end = end.min(start.saturating_add(RANGE_CHUNK_CAP - 1));
-        return match backend
-            .read_range(&cloud_path, start, Some(capped_end))
-            .await
-        {
+        let range_res = match pin.as_ref() {
+            Some((_, expected_etag)) => {
+                backend
+                    .read_range_if_match(&cloud_path, start, Some(capped_end), expected_etag)
+                    .await
+            }
+            None => {
+                backend
+                    .read_range(&cloud_path, start, Some(capped_end))
+                    .await
+            }
+        };
+        return match range_res {
             Ok(bytes) => {
                 if bytes.is_empty() {
                     return range_not_satisfiable(total_len, &req_headers);
@@ -485,6 +574,12 @@ async fn handle_media_get(
             }
             Err(FrError::NotFound(_)) => error_response(StatusCode::NOT_FOUND, &req_headers),
             Err(FrError::AuthRequired(_)) => error_response(StatusCode::UNAUTHORIZED, &req_headers),
+            Err(FrError::PermissionDenied(_)) => {
+                error_response(StatusCode::FORBIDDEN, &req_headers)
+            }
+            Err(FrError::Conflict { .. }) => {
+                error_response(StatusCode::PRECONDITION_FAILED, &req_headers)
+            }
             Err(_) => error_response(StatusCode::BAD_GATEWAY, &req_headers),
         };
     }
@@ -503,14 +598,24 @@ async fn handle_media_get(
     let (tx, rx) = mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(4);
     let backend_clone = backend.clone();
     let path_clone = cloud_path.clone();
+    let pinned_etag = pin.map(|(_, e)| e);
     tokio::spawn(async move {
         let mut offset = 0u64;
         while offset < total_len {
             let chunk_end = (offset.saturating_add(STREAM_CHUNK_SIZE - 1)).min(total_len - 1);
-            match backend_clone
-                .read_range(&path_clone, offset, Some(chunk_end))
-                .await
-            {
+            let chunk_res = match pinned_etag.as_ref() {
+                Some(expected_etag) => {
+                    backend_clone
+                        .read_range_if_match(&path_clone, offset, Some(chunk_end), expected_etag)
+                        .await
+                }
+                None => {
+                    backend_clone
+                        .read_range(&path_clone, offset, Some(chunk_end))
+                        .await
+                }
+            };
+            match chunk_res {
                 Ok(chunk) if !chunk.is_empty() => {
                     offset = offset.saturating_add(chunk.len() as u64);
                     if tx.send(Ok(chunk)).await.is_err() {
@@ -683,5 +788,59 @@ mod tests {
             oob.headers().get("access-control-allow-origin").unwrap(),
             "tauri://localhost"
         );
+    }
+
+    #[tokio::test]
+    async fn media_proxy_rejects_delayed_range_seek_after_file_replacement() {
+        let dir = tempdir().expect("tempdir");
+        let local = Arc::new(LocalFsBackend::new(dir.path()));
+        let video_path = CloudPath::parse("/demo.mp4").unwrap();
+        let v1_etag = local
+            .write(&video_path, Bytes::from_static(b"ORIGINAL_VIDEO!!"), None)
+            .await
+            .unwrap();
+        let v1_entry = local.stat(&video_path).await.unwrap();
+
+        let slot: SharedBackendSlot = Arc::new(RwLock::new(Some(local.clone())));
+        let proxy = MediaProxyServer::start(slot).await.unwrap();
+        let client = reqwest::Client::new();
+
+        // Pinned URL works while original identity & revision match.
+        let pinned_url =
+            proxy.media_url_with_identity(&video_path, false, Some(&v1_entry.id), Some(&v1_etag));
+        let ok_seek = client
+            .get(&pinned_url)
+            .header("Range", "bytes=0-7")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_seek.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(ok_seek.bytes().await.unwrap().as_ref(), b"ORIGINAL");
+
+        // Replace file at the same path with new contents/revision.
+        let _v2_etag = local
+            .write(&video_path, Bytes::from_static(b"REPLACED_SECRET!"), None)
+            .await
+            .unwrap();
+
+        // Delayed seek using the original pinned URL MUST fail (412/404) and never return
+        // replacement bytes, even within STAT_CACHE_TTL.
+        let delayed_seek = client
+            .get(&pinned_url)
+            .header("Range", "bytes=0-7")
+            .send()
+            .await
+            .unwrap();
+        assert!(matches!(
+            delayed_seek.status(),
+            reqwest::StatusCode::PRECONDITION_FAILED | reqwest::StatusCode::NOT_FOUND
+        ));
+        assert!(delayed_seek.bytes().await.unwrap().is_empty());
+
+        // Missing etag alongside file_id fails closed with 400 Bad Request.
+        let incomplete_url =
+            proxy.media_url_with_identity(&video_path, false, Some(&v1_entry.id), None);
+        let bad = client.get(&incomplete_url).send().await.unwrap();
+        assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
     }
 }

@@ -244,6 +244,8 @@ export function TalkView({
   const lastMessageIdRef = useRef<number>(0);
   const previewFileRefRef = useRef<TalkFileReference_Serialize | null>(null);
   previewFileRefRef.current = previewFileRef;
+  const previewItemRef = useRef<FileItemView_Serialize | null>(null);
+  previewItemRef.current = previewItem;
   const resolveFileReqSeqRef = useRef<number>(0);
   const selectedTokenRef = useRef<string | null>(null);
   selectedTokenRef.current = selectedToken;
@@ -293,21 +295,27 @@ export function TalkView({
     pendingDraftsRef.current.delete(token);
   }, []);
 
-  const handlePreviewError = useCallback((previewErr: UserFacingError) => {
-    const activeRef = previewFileRefRef.current;
-    if (!activeRef) return;
-    if (
-      previewErr.code === "not_found" ||
-      previewErr.code === "permission_denied"
-    ) {
-      setAccessDeniedFile(activeRef);
-      setPreviewItem(null);
-      setPreviewFileRef(null);
-      setPreviewExpanded(false);
-    } else if (previewErr.code === "auth_required") {
-      setError(previewErr);
-    }
-  }, []);
+  const handlePreviewError = useCallback(
+    (previewErr: UserFacingError, sourceFileId?: string | null) => {
+      const activeRef = previewFileRefRef.current;
+      const activeItem = previewItemRef.current;
+      if (!activeRef || !activeItem) return;
+      // Ignore stale asynchronous errors emitted after the user switched to another file.
+      if (sourceFileId && sourceFileId !== activeItem.entry.id) return;
+      if (
+        previewErr.code === "not_found" ||
+        previewErr.code === "permission_denied"
+      ) {
+        setAccessDeniedFile(activeRef);
+        setPreviewItem(null);
+        setPreviewFileRef(null);
+        setPreviewExpanded(false);
+      } else if (previewErr.code === "auth_required") {
+        setError(previewErr);
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     const pendingDrafts = pendingDraftsRef.current;
@@ -1247,8 +1255,9 @@ export function TalkView({
     </div>
   ) : previewItem ? (
     <FilePreviewPane
+      key={`${previewItem.entry.id}:${previewItem.entry.path}`}
       item={previewItem}
-      expectedFileId={previewFileRef?.fileId ?? previewItem.entry.id}
+      expectedFileId={previewItem.entry.id}
       expanded={previewExpanded}
       onToggleExpand={() => setPreviewExpanded((prev) => !prev)}
       onClose={() => {

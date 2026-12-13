@@ -117,23 +117,28 @@ export async function saveMarkdownFile(
 export async function saveMarkdownCopy(
   originalPath: string,
   content: string,
+  expectedFileId: string | null = null,
 ): Promise<SaveMarkdownResponse> {
   if (!isTauri()) requireDesktop("Saving a copy");
-  return commands.saveMarkdownCopy(originalPath, content);
+  return commands.saveMarkdownCopy(originalPath, content, expectedFileId);
 }
 
 export async function saveMarkdownDraft(
   path: string,
   content: string,
   baseEtag: Etag | null,
+  expectedFileId: string | null = null,
 ): Promise<void> {
   if (!isTauri()) return;
-  await commands.saveMarkdownDraft(path, content, baseEtag);
+  await commands.saveMarkdownDraft(path, content, baseEtag, expectedFileId);
 }
 
-export async function discardMarkdownDraft(path: string): Promise<void> {
+export async function discardMarkdownDraft(
+  path: string,
+  expectedFileId: string | null = null,
+): Promise<void> {
   if (!isTauri()) return;
-  await commands.discardMarkdownDraft(path);
+  await commands.discardMarkdownDraft(path, expectedFileId);
 }
 
 export async function getFilePreview(

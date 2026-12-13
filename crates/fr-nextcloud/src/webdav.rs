@@ -343,61 +343,14 @@ impl NextcloudBackend {
             .await;
         Ok(())
     }
-}
 
-#[async_trait]
-impl StorageBackend for NextcloudBackend {
-    async fn list(&self, path: &CloudPath) -> Result<Vec<FileEntry>> {
-        let mut entries = self.propfind(path, "1").await?;
-        entries.sort_by(|a, b| {
-            let rank = |k: FileKind| match k {
-                FileKind::Directory => 0_u8,
-                FileKind::File => 1_u8,
-            };
-            rank(a.kind)
-                .cmp(&rank(b.kind))
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
-        Ok(entries)
-    }
-
-    async fn stat(&self, path: &CloudPath) -> Result<FileEntry> {
-        let mut entries = self.propfind(path, "0").await?;
-        entries
-            .pop()
-            .ok_or_else(|| FrError::NotFound(path.to_string()))
-    }
-
-    async fn read(&self, path: &CloudPath) -> Result<(Bytes, Etag)> {
-        let url = self.dav_url(path);
-        let resp = self
-            .client
-            .get(&url)
-            .basic_auth(&self.creds.login_name, Some(&self.creds.app_password))
-            .send()
-            .await
-            .map_err(|err| FrError::Network(format!("WebDAV GET failed: {err}")))?;
-
-        if !resp.status().is_success() {
-            return Err(Self::map_status_error(resp.status(), path, None));
-        }
-
-        let etag = resp
-            .headers()
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .map(Self::normalize_etag)
-            .unwrap_or_else(|| Etag::new(""));
-
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|err| FrError::Network(format!("failed reading response body: {err}")))?;
-
-        Ok((bytes, etag))
-    }
-
-    async fn read_range(&self, path: &CloudPath, start: u64, end: Option<u64>) -> Result<Bytes> {
+    async fn read_range_internal(
+        &self,
+        path: &CloudPath,
+        start: u64,
+        end: Option<u64>,
+        expected_etag: Option<&Etag>,
+    ) -> Result<Bytes> {
         if let Some(inclusive_end) = end
             && inclusive_end < start
         {
@@ -422,20 +375,57 @@ impl StorageBackend for NextcloudBackend {
             None => format!("bytes={start}-"),
         };
 
-        let mut resp = self
+        let mut req = self
             .client
             .get(&url)
             .basic_auth(&self.creds.login_name, Some(&self.creds.app_password))
-            .header("Range", range_header)
+            .header("Range", range_header);
+        if let Some(etag) = expected_etag {
+            req = req.header("If-Match", Self::format_if_match(etag));
+        }
+
+        let mut resp = req
             .send()
             .await
             .map_err(|err| FrError::Network(format!("WebDAV range GET failed: {err}")))?;
 
         if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+            if let Some(expected) = expected_etag {
+                let actual = resp
+                    .headers()
+                    .get("etag")
+                    .and_then(|v| v.to_str().ok())
+                    .map(Self::normalize_etag);
+                if actual.as_ref() != Some(expected) {
+                    return Err(FrError::Conflict {
+                        path: path.to_string(),
+                        expected: expected.as_str().to_owned(),
+                        actual: actual
+                            .map(|e| e.as_str().to_owned())
+                            .unwrap_or_else(|| "missing-etag".into()),
+                    });
+                }
+            }
             return Ok(Bytes::new());
         }
         if !resp.status().is_success() {
-            return Err(Self::map_status_error(resp.status(), path, None));
+            return Err(Self::map_status_error(resp.status(), path, expected_etag));
+        }
+        if let Some(expected) = expected_etag {
+            let actual = resp
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .map(Self::normalize_etag);
+            if actual.as_ref() != Some(expected) {
+                return Err(FrError::Conflict {
+                    path: path.to_string(),
+                    expected: expected.as_str().to_owned(),
+                    actual: actual
+                        .map(|e| e.as_str().to_owned())
+                        .unwrap_or_else(|| "missing-etag".into()),
+                });
+            }
         }
 
         let status = resp.status();
@@ -506,6 +496,119 @@ impl StorageBackend for NextcloudBackend {
 
         Ok(bytes)
     }
+}
+
+#[async_trait]
+impl StorageBackend for NextcloudBackend {
+    async fn list(&self, path: &CloudPath) -> Result<Vec<FileEntry>> {
+        let mut entries = self.propfind(path, "1").await?;
+        entries.sort_by(|a, b| {
+            let rank = |k: FileKind| match k {
+                FileKind::Directory => 0_u8,
+                FileKind::File => 1_u8,
+            };
+            rank(a.kind)
+                .cmp(&rank(b.kind))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        Ok(entries)
+    }
+
+    async fn stat(&self, path: &CloudPath) -> Result<FileEntry> {
+        let mut entries = self.propfind(path, "0").await?;
+        entries
+            .pop()
+            .ok_or_else(|| FrError::NotFound(path.to_string()))
+    }
+
+    async fn read(&self, path: &CloudPath) -> Result<(Bytes, Etag)> {
+        let url = self.dav_url(path);
+        let resp = self
+            .client
+            .get(&url)
+            .basic_auth(&self.creds.login_name, Some(&self.creds.app_password))
+            .send()
+            .await
+            .map_err(|err| FrError::Network(format!("WebDAV GET failed: {err}")))?;
+
+        if !resp.status().is_success() {
+            return Err(Self::map_status_error(resp.status(), path, None));
+        }
+
+        let etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(Self::normalize_etag)
+            .unwrap_or_else(|| Etag::new(""));
+
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|err| FrError::Network(format!("failed reading response body: {err}")))?;
+
+        Ok((bytes, etag))
+    }
+
+    async fn read_if_match(&self, path: &CloudPath, expected_etag: &Etag) -> Result<(Bytes, Etag)> {
+        let url = self.dav_url(path);
+        let resp = self
+            .client
+            .get(&url)
+            .basic_auth(&self.creds.login_name, Some(&self.creds.app_password))
+            .header("If-Match", Self::format_if_match(expected_etag))
+            .send()
+            .await
+            .map_err(|err| FrError::Network(format!("WebDAV conditional GET failed: {err}")))?;
+
+        if !resp.status().is_success() {
+            return Err(Self::map_status_error(
+                resp.status(),
+                path,
+                Some(expected_etag),
+            ));
+        }
+
+        let actual_etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(Self::normalize_etag);
+
+        match actual_etag {
+            Some(ref actual) if actual == expected_etag => {
+                let bytes = resp.bytes().await.map_err(|err| {
+                    FrError::Network(format!("failed reading conditional GET body: {err}"))
+                })?;
+                Ok((bytes, actual.clone()))
+            }
+            Some(actual) => Err(FrError::Conflict {
+                path: path.to_string(),
+                expected: expected_etag.as_str().to_owned(),
+                actual: actual.as_str().to_owned(),
+            }),
+            None => Err(FrError::Conflict {
+                path: path.to_string(),
+                expected: expected_etag.as_str().to_owned(),
+                actual: "missing-etag".into(),
+            }),
+        }
+    }
+
+    async fn read_range(&self, path: &CloudPath, start: u64, end: Option<u64>) -> Result<Bytes> {
+        self.read_range_internal(path, start, end, None).await
+    }
+
+    async fn read_range_if_match(
+        &self,
+        path: &CloudPath,
+        start: u64,
+        end: Option<u64>,
+        expected_etag: &Etag,
+    ) -> Result<Bytes> {
+        self.read_range_internal(path, start, end, Some(expected_etag))
+            .await
+    }
 
     async fn write(
         &self,
@@ -517,8 +620,11 @@ impl StorageBackend for NextcloudBackend {
             return Err(FrError::InvalidPath("cannot write directly to root".into()));
         }
 
-        if data.len() > self.chunk_threshold {
-            return self.write_chunked(path, data, expected_etag, false).await;
+        // Only use chunked upload v2 for unconditional writes; SabreDAV evaluates `If-Match` on
+        // chunk-assemble `MOVE` against `.file` rather than the destination, so any ETag-guarded
+        // write MUST use an atomic single WebDAV `PUT` with `If-Match`.
+        if expected_etag.is_none() && data.len() > self.chunk_threshold {
+            return self.write_chunked(path, data, None, false).await;
         }
 
         let url = self.dav_url(path);
@@ -1590,5 +1696,91 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(expired, FrError::AuthRequired(_)));
+    }
+
+    #[tokio::test]
+    async fn webdav_conditional_reads_and_large_guarded_put_enforce_if_match() {
+        let server = MockServer::start().await;
+
+        // Conditional GET returns 412 Conflict when ETag changed.
+        Mock::given(method("GET"))
+            .and(path("/remote.php/dav/files/alice/replaced.md"))
+            .and(header("If-Match", "\"etag-old\""))
+            .respond_with(ResponseTemplate::new(412))
+            .mount(&server)
+            .await;
+
+        // Conditional Range GET enforces If-Match and validates returned ETag.
+        Mock::given(method("GET"))
+            .and(path("/remote.php/dav/files/alice/video.mp4"))
+            .and(header("Range", "bytes=0-3"))
+            .and(header("If-Match", "\"etag-v1\""))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("ETag", "\"etag-v1\"")
+                    .set_body_bytes(b"ftyp".as_slice()),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/remote.php/dav/files/alice/video.mp4"))
+            .and(header("Range", "bytes=0-3"))
+            .and(header("If-Match", "\"etag-stale\""))
+            .respond_with(ResponseTemplate::new(412))
+            .mount(&server)
+            .await;
+
+        // Guarded write exceeding chunk_threshold MUST use atomic single PUT with If-Match
+        // rather than chunked MKCOL/MOVE.
+        Mock::given(method("PUT"))
+            .and(path("/remote.php/dav/files/alice/large_doc.md"))
+            .and(header("If-Match", "\"etag-v1\""))
+            .respond_with(ResponseTemplate::new(204).insert_header("ETag", "\"etag-v2\""))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let backend = test_backend(server.uri()).with_chunk_config(5, 4);
+
+        let read_err = backend
+            .read_if_match(
+                &CloudPath::parse("/replaced.md").unwrap(),
+                &Etag::new("etag-old"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(read_err, FrError::Conflict { .. }));
+
+        let ok_range = backend
+            .read_range_if_match(
+                &CloudPath::parse("/video.mp4").unwrap(),
+                0,
+                Some(3),
+                &Etag::new("etag-v1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_range.as_ref(), b"ftyp");
+
+        let stale_range = backend
+            .read_range_if_match(
+                &CloudPath::parse("/video.mp4").unwrap(),
+                0,
+                Some(3),
+                &Etag::new("etag-stale"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(stale_range, FrError::Conflict { .. }));
+
+        let new_etag = backend
+            .write(
+                &CloudPath::parse("/large_doc.md").unwrap(),
+                Bytes::from_static(b"0123456789-bigger-than-threshold"),
+                Some(&Etag::new("etag-v1")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(new_etag, Etag::new("etag-v2"));
     }
 }

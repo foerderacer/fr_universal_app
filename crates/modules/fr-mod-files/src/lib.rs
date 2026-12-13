@@ -238,25 +238,82 @@ impl FilesService {
             .await
     }
 
-    /// Verifies that the file currently located at `path` still matches `expected_file_id`.
-    /// Returns `FrError::NotFound` on identity mismatch (independently of ETag conflicts) so
-    /// operations on a referenced file never read, preview, or overwrite a replacement file.
+    /// Normalizes pure base-10 numeric IDs (e.g. `"0009981"` -> `"9981"`) while preserving
+    /// non-numeric backend IDs verbatim so canonical and zero-padded inputs compare consistently.
+    fn canonicalize_file_id(raw: &str) -> String {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && trimmed.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(parsed) = trimmed.parse::<u64>()
+            && parsed > 0
+        {
+            return parsed.to_string();
+        }
+        trimmed.to_owned()
+    }
+
+    /// Verifies that the file currently located at `path` still matches `expected_file_id` and
+    /// carries a usable revision (ETag).
+    ///
+    /// - Returns `FrError::NotFound` on identity mismatch (independently of ETag conflicts).
+    /// - Fails closed with `FrError::Other` if the verified entry lacks a non-empty ETag so
+    ///   guarded reads, previews, and writes can never fall back to unconditional I/O.
     pub async fn verify_expected_file_id(
         &self,
         path: &CloudPath,
         expected_file_id: Option<&str>,
-    ) -> Result<Option<FileEntry>> {
-        let Some(expected) = expected_file_id.map(str::trim).filter(|s| !s.is_empty()) else {
+    ) -> Result<Option<(FileEntry, Etag)>> {
+        let Some(raw_expected) = expected_file_id.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(None);
         };
+        let expected = Self::canonicalize_file_id(raw_expected);
         let entry = self.storage.stat(path).await?;
-        if entry.kind != FileKind::File || entry.id != expected {
+        let actual_id = Self::canonicalize_file_id(&entry.id);
+        if entry.kind != FileKind::File || actual_id != expected {
             return Err(FrError::NotFound(format!(
                 "Referenced file #{expected} is no longer at '{path}' (found #{}).",
                 entry.id
             )));
         }
-        Ok(Some(entry))
+        let Some(etag) = entry.etag.clone().filter(|e| !e.as_str().trim().is_empty()) else {
+            return Err(FrError::Other(format!(
+                "Referenced file #{expected} at '{path}' has no server revision (ETag) and cannot be safely verified."
+            )));
+        };
+        Ok(Some((entry, etag)))
+    }
+
+    /// Reads file bytes while enforcing file identity and revision (`If-Match`) when
+    /// `expected_file_id` is supplied. If the file is replaced between `stat` and `GET`,
+    /// rejects the read before exposing any bytes (mapping identity change to `NotFound`).
+    pub async fn read_verified_bytes(
+        &self,
+        path: &CloudPath,
+        expected_file_id: Option<&str>,
+    ) -> Result<(Bytes, Etag)> {
+        let Some((_, verified_etag)) = self.verify_expected_file_id(path, expected_file_id).await?
+        else {
+            return self.storage.read(path).await;
+        };
+
+        match self.storage.read_if_match(path, &verified_etag).await {
+            Ok(res) => Ok(res),
+            Err(FrError::Conflict {
+                path: p,
+                expected,
+                actual,
+            }) => {
+                // Distinguish replacement by a different file ID (`NotFound`) from an in-place
+                // revision update to the same file (`Conflict`).
+                let _ = self.verify_expected_file_id(path, expected_file_id).await?;
+                Err(FrError::Conflict {
+                    path: p,
+                    expected,
+                    actual,
+                })
+            }
+            Err(other) => Err(other),
+        }
     }
 
     pub async fn read_markdown(&self, raw_path: &str) -> Result<(CloudPath, String, Etag)> {
@@ -269,10 +326,7 @@ impl FilesService {
         expected_file_id: Option<&str>,
     ) -> Result<(CloudPath, String, Etag)> {
         let path = CloudPath::parse(raw_path)?;
-        let _ = self
-            .verify_expected_file_id(&path, expected_file_id)
-            .await?;
-        let (bytes, etag) = self.storage.read(&path).await?;
+        let (bytes, etag) = self.read_verified_bytes(&path, expected_file_id).await?;
         let text = String::from_utf8(bytes.to_vec())
             .map_err(|_| FrError::Other("file is not valid UTF-8 text".into()))?;
         Ok((path, text, etag))
@@ -296,24 +350,42 @@ impl FilesService {
         expected_file_id: Option<&str>,
     ) -> Result<Etag> {
         let path = CloudPath::parse(raw_path)?;
-        let verified_entry = self
+        let verified = self
             .verify_expected_file_id(&path, expected_file_id)
             .await?;
-        // Even on force-overwrite (`expected_etag == None`), bind the write to the verified
-        // entry's ETag when an expected file ID is enforced so a concurrent replacement at the
-        // same path cannot be overwritten silently.
-        let effective_etag = expected_etag.or_else(|| {
-            verified_entry
-                .as_ref()
-                .and_then(|entry| entry.etag.as_ref())
-        });
-        self.storage
+        // When `expected_file_id` is supplied, `verify_expected_file_id` guarantees a usable
+        // ETag (failing closed if missing), so even force-overwrite (`expected_etag == None`)
+        // always executes an ETag-guarded write bound to the verified file revision.
+        let effective_etag = match (&verified, expected_etag) {
+            (Some((_, verified_etag)), None) => Some(verified_etag),
+            (_, supplied) => supplied,
+        };
+        match self
+            .storage
             .write(
                 &path,
                 Bytes::from(content.as_bytes().to_vec()),
                 effective_etag,
             )
             .await
+        {
+            Ok(etag) => Ok(etag),
+            Err(FrError::Conflict {
+                path: p,
+                expected,
+                actual,
+            }) if verified.is_some() => {
+                let _ = self
+                    .verify_expected_file_id(&path, expected_file_id)
+                    .await?;
+                Err(FrError::Conflict {
+                    path: p,
+                    expected,
+                    actual,
+                })
+            }
+            Err(other) => Err(other),
+        }
     }
 
     /// Writes `content` to a timestamped sibling conflict copy (e.g. `spec (copy 2026-11-25 143022).md`).
@@ -372,12 +444,15 @@ impl FilesService {
     where
         F: Fn(&CloudPath, bool) -> Option<String>,
     {
-        self.build_preview_with_expected_id(raw_path, None, media_url_builder)
-            .await
+        self.build_preview_with_expected_id(raw_path, None, |path, transcode, _, _| {
+            media_url_builder(path, transcode)
+        })
+        .await
     }
 
     /// Builds a preview payload while optionally verifying that the entry at `raw_path` still has
-    /// `expected_file_id`, rejecting identity changes independently of ETag conflicts.
+    /// `expected_file_id` and a usable revision (ETag), pinning both inline reads and generated
+    /// media-proxy URLs to that verified identity and revision.
     pub async fn build_preview_with_expected_id<F>(
         &self,
         raw_path: &str,
@@ -385,21 +460,25 @@ impl FilesService {
         media_url_builder: F,
     ) -> Result<FilePreviewPayload>
     where
-        F: Fn(&CloudPath, bool) -> Option<String>,
+        F: Fn(&CloudPath, bool, Option<&str>, Option<&Etag>) -> Option<String>,
     {
         let path = CloudPath::parse(raw_path)?;
-        let entry = self.storage.stat(&path).await?;
-        if let Some(expected) = expected_file_id.map(str::trim).filter(|s| !s.is_empty())
-            && (entry.kind != FileKind::File || entry.id != expected)
+        let (entry, verified_pin) = match self
+            .verify_expected_file_id(&path, expected_file_id)
+            .await?
         {
-            return Err(FrError::NotFound(format!(
-                "Referenced file #{expected} is no longer at '{path}' (found #{}).",
-                entry.id
-            )));
-        }
+            Some((verified_entry, verified_etag)) => {
+                let id = verified_entry.id.clone();
+                (verified_entry, Some((id, verified_etag)))
+            }
+            None => (self.storage.stat(&path).await?, None),
+        };
         if entry.kind == FileKind::Directory {
             return Err(FrError::InvalidPath("cannot preview a folder".into()));
         }
+
+        let pin_id = verified_pin.as_ref().map(|(id, _)| id.as_str());
+        let pin_etag = verified_pin.as_ref().map(|(_, etag)| etag);
 
         let kind = classify_preview(&entry.name);
         let mut payload = FilePreviewPayload {
@@ -416,16 +495,19 @@ impl FilesService {
         match kind {
             PreviewKind::Image => {
                 let transcode = needs_png_transcode(&entry.name);
-                payload.media_url = media_url_builder(&path, transcode);
-                if entry.size > 0
-                    && entry.size <= 32 * 1024 * 1024
-                    && let Ok((bytes, _)) = self.storage.read(&path).await
-                {
-                    payload.image_dimensions = inspect_image_dimensions(&bytes);
+                payload.media_url = media_url_builder(&path, transcode, pin_id, pin_etag);
+                if entry.size > 0 && entry.size <= 32 * 1024 * 1024 {
+                    let read_res = match pin_etag {
+                        Some(etag) => self.storage.read_if_match(&path, etag).await,
+                        None => self.storage.read(&path).await,
+                    };
+                    if let Ok((bytes, _)) = read_res {
+                        payload.image_dimensions = inspect_image_dimensions(&bytes);
+                    }
                 }
             }
             PreviewKind::Video | PreviewKind::Pdf | PreviewKind::VectorAi | PreviewKind::Cad3d => {
-                payload.media_url = media_url_builder(&path, false);
+                payload.media_url = media_url_builder(&path, false, pin_id, pin_etag);
                 if kind == PreviewKind::Video
                     && Path::new(&entry.name)
                         .extension()
@@ -448,7 +530,27 @@ impl FilesService {
                             .into(),
                     );
                 } else {
-                    let (bytes, _) = self.storage.read(&path).await?;
+                    let (bytes, _) = match pin_etag {
+                        Some(etag) => match self.storage.read_if_match(&path, etag).await {
+                            Ok(res) => res,
+                            Err(FrError::Conflict {
+                                path: p,
+                                expected,
+                                actual,
+                            }) => {
+                                let _ = self
+                                    .verify_expected_file_id(&path, expected_file_id)
+                                    .await?;
+                                return Err(FrError::Conflict {
+                                    path: p,
+                                    expected,
+                                    actual,
+                                });
+                            }
+                            Err(other) => return Err(other),
+                        },
+                        None => self.storage.read(&path).await?,
+                    };
                     payload.text_content = Some(String::from_utf8_lossy(&bytes).into_owned());
                 }
             }
@@ -459,7 +561,27 @@ impl FilesService {
                             .into(),
                     );
                 } else {
-                    let (bytes, _) = self.storage.read(&path).await?;
+                    let (bytes, _) = match pin_etag {
+                        Some(etag) => match self.storage.read_if_match(&path, etag).await {
+                            Ok(res) => res,
+                            Err(FrError::Conflict {
+                                path: p,
+                                expected,
+                                actual,
+                            }) => {
+                                let _ = self
+                                    .verify_expected_file_id(&path, expected_file_id)
+                                    .await?;
+                                return Err(FrError::Conflict {
+                                    path: p,
+                                    expected,
+                                    actual,
+                                });
+                            }
+                            Err(other) => return Err(other),
+                        },
+                        None => self.storage.read(&path).await?,
+                    };
                     let extracted =
                         tokio::task::spawn_blocking(move || extract_solidworks_preview(&bytes))
                             .await;
@@ -478,7 +600,7 @@ impl FilesService {
                 if let Ok(Some(thumb)) = self.fetch_thumbnail_data_url(&entry.id, 600, 600).await {
                     payload.thumbnail_data_url = Some(thumb);
                 }
-                payload.media_url = media_url_builder(&path, false);
+                payload.media_url = media_url_builder(&path, false, pin_id, pin_etag);
             }
         }
 
@@ -607,6 +729,9 @@ mod tests {
         entries: std::sync::Mutex<Vec<(FileEntry, String)>>,
         forbidden_paths: Vec<String>,
         auth_expired_paths: Vec<String>,
+        /// Optional hook invoked right after `stat` succeeds to simulate a concurrent replacement
+        /// occurring between `stat` verification and the subsequent `read_if_match` / `write`.
+        swap_on_next_read: std::sync::Mutex<Option<(FileEntry, String)>>,
     }
 
     impl MockIdBackend {
@@ -620,6 +745,7 @@ mod tests {
                 ),
                 forbidden_paths: Vec::new(),
                 auth_expired_paths: Vec::new(),
+                swap_on_next_read: std::sync::Mutex::new(None),
             }
         }
     }
@@ -653,6 +779,11 @@ mod tests {
                 .ok_or_else(|| FrError::NotFound(path.to_string()))
         }
         async fn read(&self, path: &CloudPath) -> Result<(Bytes, Etag)> {
+            if let Some(replacement) = self.swap_on_next_read.lock().unwrap().take() {
+                let mut guard = self.entries.lock().unwrap();
+                guard.retain(|(e, _)| e.path != replacement.0.path);
+                guard.push(replacement);
+            }
             self.entries
                 .lock()
                 .unwrap()
@@ -840,7 +971,9 @@ mod tests {
         // the identity mismatch independently of ETag conflicts and leave #4444 untouched.
         assert!(matches!(
             service
-                .build_preview_with_expected_id("/Projects/spec.md", Some("9981"), |_, _| None)
+                .build_preview_with_expected_id("/Projects/spec.md", Some("9981"), |_, _, _, _| {
+                    None
+                })
                 .await,
             Err(FrError::NotFound(_))
         ));
@@ -865,5 +998,60 @@ mod tests {
         // Verify the unrelated replacement file #4444 was never modified.
         let (_, untouched, _) = service.read_markdown("/Projects/spec.md").await.unwrap();
         assert_eq!(untouched, "# Unrelated replacement file");
+    }
+
+    #[tokio::test]
+    async fn guarded_io_rejects_replacement_between_stat_and_read_and_fails_closed_without_etag() {
+        // 1. Replacement occurs BETWEEN `stat` verification and `read_if_match`:
+        //    must return NotFound and NEVER expose the replacement bytes.
+        let backend = Arc::new(MockIdBackend::new(vec![(
+            mock_entry("9981", "/Projects/spec.md", FileKind::File),
+            "# Original spec",
+        )]));
+        *backend.swap_on_next_read.lock().unwrap() = Some((
+            mock_entry("4444", "/Projects/spec.md", FileKind::File),
+            "# Secret replacement".into(),
+        ));
+        let service = FilesService::new(backend);
+
+        // Zero-padded canonical ID `"0009981"` matches `"9981"` on stat, then catches the swap on read.
+        let raced_read = service
+            .read_markdown_with_expected_id("/Projects/spec.md", Some("0009981"))
+            .await;
+        assert!(matches!(raced_read, Err(FrError::NotFound(_))));
+
+        // 2. Entry missing ETag must fail closed on guarded read, preview, and force-overwrite.
+        let mut no_etag_entry = mock_entry("9981", "/Projects/no_etag.md", FileKind::File);
+        no_etag_entry.etag = None;
+        let backend_no_etag = Arc::new(MockIdBackend::new(vec![(no_etag_entry, "# Body")]));
+        let svc_no_etag = FilesService::new(backend_no_etag);
+
+        assert!(matches!(
+            svc_no_etag
+                .read_markdown_with_expected_id("/Projects/no_etag.md", Some("9981"))
+                .await,
+            Err(FrError::Other(_))
+        ));
+        assert!(matches!(
+            svc_no_etag
+                .write_markdown_with_expected_id(
+                    "/Projects/no_etag.md",
+                    "# Overwrite",
+                    None,
+                    Some("9981")
+                )
+                .await,
+            Err(FrError::Other(_))
+        ));
+        assert!(matches!(
+            svc_no_etag
+                .build_preview_with_expected_id(
+                    "/Projects/no_etag.md",
+                    Some("9981"),
+                    |_, _, _, _| { None }
+                )
+                .await,
+            Err(FrError::Other(_))
+        ));
     }
 }
