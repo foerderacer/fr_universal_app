@@ -1269,10 +1269,15 @@ pub async fn configure_mcp_server(
     let status = match state.sync_mcp_server_runtime(false).await {
         Ok(s) => s,
         Err(err) => {
-            // Roll back config AND restore previous runtime so config and live state never drift.
+            // Roll back ONLY MCP server fields (preserving any concurrent sign-out, Docs,
+            // or other preference saves) and restore previous runtime so config and live state never drift.
             if let Ok(mut guard) = state.config.lock() {
-                let _ = state.config_store.save(&previous);
-                *guard = previous;
+                let mut reverted = guard.clone();
+                reverted.mcp_server_enabled = previous.mcp_server_enabled;
+                reverted.mcp_server_port = previous.mcp_server_port;
+                reverted.mcp_require_write_approval = previous.mcp_require_write_approval;
+                let _ = state.config_store.save(&reverted);
+                *guard = reverted;
             }
             let _ = state.sync_mcp_server_runtime(false).await;
             return Err(mcp_error_to_user_facing(err));

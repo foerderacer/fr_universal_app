@@ -566,8 +566,10 @@ export function App() {
     setError(null);
     setLoginPendingUrl(null);
     try {
-      const updated = await cancelNextcloudLogin();
-      commitWorkspaceOverview(updated, setOverview);
+      await enqueueWorkspaceConfigMutation(async () => {
+        const updated = await cancelNextcloudLogin();
+        commitWorkspaceOverview(updated, setOverview);
+      });
     } catch (err) {
       setError(toUserFacingError(err));
     }
@@ -587,8 +589,10 @@ export function App() {
     setLoginPendingUrl(null);
     syncQuickChatAccount(null);
     try {
-      const updated = await signOutNextcloud();
-      commitWorkspaceOverview(updated, setOverview);
+      await enqueueWorkspaceConfigMutation(async () => {
+        const updated = await signOutNextcloud();
+        commitWorkspaceOverview(updated, setOverview);
+      });
     } catch (err) {
       syncQuickChatAccount(quickChatAccountKey);
       setError(toUserFacingError(err));
