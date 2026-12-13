@@ -32,6 +32,10 @@ pub trait StorageBackend: Send + Sync {
     /// Reads a byte range only if the current revision still matches `expected_etag`
     /// (e.g. WebDAV Range `GET` with `If-Match`), returning `FrError::Conflict` if the file was
     /// modified or replaced.
+    ///
+    /// Default implementation slices a single verified snapshot from [`Self::read_if_match`]
+    /// so backends without native conditional range support never suffer a `stat`->`read_range`
+    /// TOCTOU race.
     async fn read_range_if_match(
         &self,
         path: &CloudPath,
@@ -39,16 +43,16 @@ pub trait StorageBackend: Send + Sync {
         end: Option<u64>,
         expected_etag: &Etag,
     ) -> Result<Bytes> {
-        let entry = self.stat(path).await?;
-        let actual = entry.etag.as_ref().map(Etag::as_str).unwrap_or_default();
-        if actual != expected_etag.as_str() {
-            return Err(fr_core::FrError::Conflict {
-                path: path.to_string(),
-                expected: expected_etag.as_str().to_owned(),
-                actual: actual.to_owned(),
-            });
+        let (bytes, _) = self.read_if_match(path, expected_etag).await?;
+        let len = bytes.len() as u64;
+        if start >= len {
+            return Ok(Bytes::new());
         }
-        self.read_range(path, start, end).await
+        let inclusive_end = end.unwrap_or(len - 1).min(len - 1);
+        if inclusive_end < start {
+            return Ok(Bytes::new());
+        }
+        Ok(bytes.slice((start as usize)..=(inclusive_end as usize)))
     }
     async fn write(
         &self,

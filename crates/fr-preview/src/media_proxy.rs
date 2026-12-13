@@ -843,4 +843,114 @@ mod tests {
         let bad = client.get(&incomplete_url).send().await.unwrap();
         assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
     }
+
+    #[tokio::test]
+    async fn media_proxy_rejects_replacement_occurring_between_stat_and_range_read() {
+        /// Wraps `LocalFsBackend` and replaces the file right after `stat` succeeds, before
+        /// `read_range_if_match` runs, proving the range read rejects mid-request replacement.
+        struct SwapAfterStatBackend {
+            inner: LocalFsBackend,
+            target: CloudPath,
+            swapped: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl StorageBackend for SwapAfterStatBackend {
+            async fn list(&self, path: &CloudPath) -> Result<Vec<fr_storage::FileEntry>> {
+                self.inner.list(path).await
+            }
+            async fn stat(&self, path: &CloudPath) -> Result<fr_storage::FileEntry> {
+                let entry = self.inner.stat(path).await?;
+                if *path == self.target
+                    && !self.swapped.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    let _ = self
+                        .inner
+                        .write(path, Bytes::from_static(b"SWAPPED_MID_REQ!"), None)
+                        .await;
+                }
+                Ok(entry)
+            }
+            async fn read(&self, path: &CloudPath) -> Result<(Bytes, Etag)> {
+                self.inner.read(path).await
+            }
+            async fn read_range(
+                &self,
+                path: &CloudPath,
+                start: u64,
+                end: Option<u64>,
+            ) -> Result<Bytes> {
+                self.inner.read_range(path, start, end).await
+            }
+            async fn read_if_match(
+                &self,
+                path: &CloudPath,
+                expected_etag: &Etag,
+            ) -> Result<(Bytes, Etag)> {
+                self.inner.read_if_match(path, expected_etag).await
+            }
+            async fn read_range_if_match(
+                &self,
+                path: &CloudPath,
+                start: u64,
+                end: Option<u64>,
+                expected_etag: &Etag,
+            ) -> Result<Bytes> {
+                self.inner
+                    .read_range_if_match(path, start, end, expected_etag)
+                    .await
+            }
+            async fn write(
+                &self,
+                path: &CloudPath,
+                data: Bytes,
+                expected_etag: Option<&Etag>,
+            ) -> Result<Etag> {
+                self.inner.write(path, data, expected_etag).await
+            }
+            async fn create_new(&self, path: &CloudPath, data: Bytes) -> Result<Etag> {
+                self.inner.create_new(path, data).await
+            }
+            async fn mkdir(&self, path: &CloudPath) -> Result<()> {
+                self.inner.mkdir(path).await
+            }
+            async fn rename(&self, from: &CloudPath, to: &CloudPath) -> Result<()> {
+                self.inner.rename(from, to).await
+            }
+            async fn delete(&self, path: &CloudPath) -> Result<()> {
+                self.inner.delete(path).await
+            }
+            async fn thumbnail(&self, file_id: &str, w: u32, h: u32) -> Result<Option<Bytes>> {
+                self.inner.thumbnail(file_id, w, h).await
+            }
+        }
+
+        let dir = tempdir().expect("tempdir");
+        let local = LocalFsBackend::new(dir.path());
+        let video_path = CloudPath::parse("/raced.mp4").unwrap();
+        let v1_etag = local
+            .write(&video_path, Bytes::from_static(b"ORIGINAL_VIDEO!!"), None)
+            .await
+            .unwrap();
+        let v1_entry = local.stat(&video_path).await.unwrap();
+
+        let raced_backend: Arc<dyn StorageBackend> = Arc::new(SwapAfterStatBackend {
+            inner: local,
+            target: video_path.clone(),
+            swapped: std::sync::atomic::AtomicBool::new(false),
+        });
+        let slot: SharedBackendSlot = Arc::new(RwLock::new(Some(raced_backend)));
+        let proxy = MediaProxyServer::start(slot).await.unwrap();
+        let pinned_url =
+            proxy.media_url_with_identity(&video_path, false, Some(&v1_entry.id), Some(&v1_etag));
+
+        let resp = reqwest::Client::new()
+            .get(&pinned_url)
+            .header("Range", "bytes=0-7")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::PRECONDITION_FAILED);
+        assert!(resp.bytes().await.unwrap().is_empty());
+    }
 }

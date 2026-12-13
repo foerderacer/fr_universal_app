@@ -887,7 +887,13 @@ pub async fn save_markdown_draft(
         .map_err(UserFacingError::from)?;
     let cloud_path = CloudPath::parse(&path).map_err(UserFacingError::from)?;
     let Some(ref cache) = state.cache else {
-        return Ok(());
+        return Err(UserFacingError {
+            code: "draft_storage_unavailable".into(),
+            title: "Local draft storage unavailable".into(),
+            message: "Your changes could not be saved to a local draft.".into(),
+            recovery_hint: Some("Use \"Save copy\" to preserve your edits on Nextcloud.".into()),
+            technical_details: Some("Local cache store is not initialized.".into()),
+        });
     };
     let cache = cache.clone();
     tokio::task::spawn_blocking(move || {

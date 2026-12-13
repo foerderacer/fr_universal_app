@@ -177,6 +177,7 @@ export function MarkdownEditor({
   const [draftNotice, setDraftNotice] = useState<string | null>(null);
   const [conflictOpen, setConflictOpen] = useState(false);
   const [identityMismatchOpen, setIdentityMismatchOpen] = useState(false);
+  const [draftPersistFailed, setDraftPersistFailed] = useState(false);
   const [confirmOverwrite, setConfirmOverwrite] = useState(false);
   const [confirmDiscardDraft, setConfirmDiscardDraft] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
@@ -247,9 +248,11 @@ export function MarkdownEditor({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const syncingFromExternal = useRef(false);
   const renderSeqRef = useRef(0);
+  const editVersionRef = useRef(0);
   const latestDraftRef = useRef<{
     dirty: boolean;
     hasDoc: boolean;
+    draftPersistFailed: boolean;
     path: string;
     expectedFileId: string | null;
     markdown: string;
@@ -257,6 +260,7 @@ export function MarkdownEditor({
   }>({
     dirty: false,
     hasDoc: false,
+    draftPersistFailed: false,
     path,
     expectedFileId,
     markdown: "",
@@ -267,12 +271,13 @@ export function MarkdownEditor({
     latestDraftRef.current = {
       dirty,
       hasDoc: Boolean(doc),
+      draftPersistFailed,
       path,
       expectedFileId,
       markdown,
       etag,
     };
-  }, [dirty, doc, path, expectedFileId, markdown, etag]);
+  }, [dirty, doc, draftPersistFailed, path, expectedFileId, markdown, etag]);
 
   useEffect(() => {
     onDirtyChange?.(dirty);
@@ -296,6 +301,7 @@ export function MarkdownEditor({
     onUpdate: ({ editor: ed }) => {
       if (syncingFromExternal.current) return;
       const md = turndown.turndown(ed.getHTML());
+      editVersionRef.current += 1;
       setMarkdown(md);
       setDirty(true);
     },
@@ -329,13 +335,19 @@ export function MarkdownEditor({
   const loadDocument = useCallback(async () => {
     const seq = ++loadSeqRef.current;
     const reqExpectedFileId = expectedFileId;
+    editVersionRef.current = 0;
     setLoading(true);
+    setSaving(false);
     setError(null);
     setConflictOpen(false);
     setIdentityMismatchOpen(false);
+    setDraftPersistFailed(false);
+    setConfirmOverwrite(false);
+    setConfirmDiscardDraft(false);
     try {
       const loaded = await readMarkdownFile(path, reqExpectedFileId);
       if (loadSeqRef.current !== seq) return;
+      editVersionRef.current = 0;
       setDoc(loaded);
       setMarkdown(loaded.content);
       setEtag(loaded.etag);
@@ -367,16 +379,42 @@ export function MarkdownEditor({
 
   useEffect(() => {
     if (!dirty || !doc) return;
+    const targetKey = `${path}\0${expectedFileId ?? ""}`;
     const handle = window.setTimeout(() => {
       void saveMarkdownDraft(path, markdown, etag, expectedFileId)
-        .then(() => setDraftNotice("Draft saved"))
-        .catch(() => {});
+        .then(() => {
+          if (activeTargetKeyRef.current !== targetKey) return;
+          setDraftPersistFailed(false);
+          setDraftNotice("Draft saved");
+        })
+        .catch(() => {
+          if (activeTargetKeyRef.current !== targetKey) return;
+          setDraftPersistFailed(true);
+          setDraftNotice(null);
+        });
     }, 800);
     return () => window.clearTimeout(handle);
   }, [dirty, doc, path, expectedFileId, markdown, etag]);
 
   useEffect(() => {
-    const flushNow = () => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      const cur = latestDraftRef.current;
+      if (cur.dirty && cur.hasDoc) {
+        void saveMarkdownDraft(
+          cur.path,
+          cur.markdown,
+          cur.etag,
+          cur.expectedFileId,
+        ).catch(() => {});
+        if (cur.draftPersistFailed) {
+          e.preventDefault();
+          e.returnValue = "";
+        }
+      }
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
       const cur = latestDraftRef.current;
       if (cur.dirty && cur.hasDoc) {
         void saveMarkdownDraft(
@@ -386,11 +424,6 @@ export function MarkdownEditor({
           cur.expectedFileId,
         ).catch(() => {});
       }
-    };
-    window.addEventListener("beforeunload", flushNow);
-    return () => {
-      window.removeEventListener("beforeunload", flushNow);
-      flushNow();
     };
   }, [path, expectedFileId]);
 
@@ -402,6 +435,7 @@ export function MarkdownEditor({
       }
       const targetKey = `${path}\0${expectedFileId ?? ""}`;
       const reqExpectedFileId = expectedFileId;
+      const submittedVersion = editVersionRef.current;
       setSaving(true);
       setError(null);
       setSavedNotice(null);
@@ -415,28 +449,74 @@ export function MarkdownEditor({
         );
         if (activeTargetKeyRef.current !== targetKey) return;
         setEtag(res.etag);
-        setDirty(false);
-        setDraftNotice(null);
         setConflictOpen(false);
         setIdentityMismatchOpen(false);
-        setSavedNotice("Saved");
+        if (editVersionRef.current === submittedVersion) {
+          setDirty(false);
+          setDraftNotice(null);
+          setDraftPersistFailed(false);
+          setSavedNotice("Saved");
+        } else {
+          // User kept typing while save was in flight: preserve dirty state and persist newer
+          // edits against the updated base ETag so nothing can be silently lost.
+          setDirty(true);
+          setSavedNotice("Saved earlier edits");
+          const newerText = latestDraftRef.current.markdown;
+          void saveMarkdownDraft(path, newerText, res.etag, reqExpectedFileId)
+            .then(() => {
+              if (activeTargetKeyRef.current === targetKey) {
+                setDraftPersistFailed(false);
+                setDraftNotice("Draft saved");
+              }
+            })
+            .catch(() => {
+              if (activeTargetKeyRef.current === targetKey) {
+                setDraftPersistFailed(true);
+                setDraftNotice(null);
+              }
+            });
+        }
         setTimeout(() => setSavedNotice(null), 2500);
         onSaved?.(res.path);
       } catch (err) {
         if (activeTargetKeyRef.current !== targetKey) return;
         const uf = toUserFacingError(err);
         if (uf.code === "conflict") {
-          await saveMarkdownDraft(path, markdown, etag, reqExpectedFileId)
-            .then(() => setDraftNotice("Draft saved"))
-            .catch(() => {});
+          try {
+            await saveMarkdownDraft(
+              path,
+              latestDraftRef.current.markdown,
+              etag,
+              reqExpectedFileId,
+            );
+            if (activeTargetKeyRef.current !== targetKey) return;
+            setDraftPersistFailed(false);
+            setDraftNotice("Draft saved");
+          } catch {
+            if (activeTargetKeyRef.current !== targetKey) return;
+            setDraftPersistFailed(true);
+            setDraftNotice(null);
+          }
           setConflictOpen(true);
         } else if (
           reqExpectedFileId &&
           (uf.code === "not_found" || uf.code === "permission_denied")
         ) {
-          await saveMarkdownDraft(path, markdown, etag, reqExpectedFileId)
-            .then(() => setDraftNotice("Draft saved"))
-            .catch(() => {});
+          try {
+            await saveMarkdownDraft(
+              path,
+              latestDraftRef.current.markdown,
+              etag,
+              reqExpectedFileId,
+            );
+            if (activeTargetKeyRef.current !== targetKey) return;
+            setDraftPersistFailed(false);
+            setDraftNotice("Draft saved");
+          } catch {
+            if (activeTargetKeyRef.current !== targetKey) return;
+            setDraftPersistFailed(true);
+            setDraftNotice(null);
+          }
           setConflictOpen(false);
           setIdentityMismatchOpen(true);
           setError(uf);
@@ -453,17 +533,28 @@ export function MarkdownEditor({
   );
 
   const handleReloadAfterConflict = useCallback(async () => {
+    const targetKey = `${path}\0${expectedFileId ?? ""}`;
     if (dirty && doc) {
       try {
-        await saveMarkdownDraft(path, markdown, etag, expectedFileId);
+        await saveMarkdownDraft(
+          path,
+          latestDraftRef.current.markdown,
+          etag,
+          expectedFileId,
+        );
+        if (activeTargetKeyRef.current !== targetKey) return;
+        setDraftPersistFailed(false);
         setDraftNotice("Draft saved");
       } catch (err) {
+        if (activeTargetKeyRef.current !== targetKey) return;
+        setDraftPersistFailed(true);
+        setDraftNotice(null);
         setError(toUserFacingError(err));
         return;
       }
     }
     await loadDocument();
-  }, [dirty, doc, path, expectedFileId, markdown, etag, loadDocument]);
+  }, [dirty, doc, path, expectedFileId, etag, loadDocument]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -482,20 +573,47 @@ export function MarkdownEditor({
   }, [handleSave, saving, loading, etag]);
 
   async function handleSaveCopy() {
+    const targetKey = `${path}\0${expectedFileId ?? ""}`;
+    const reqExpectedFileId = expectedFileId;
+    const submittedVersion = editVersionRef.current;
     setSaving(true);
     setError(null);
     try {
-      const res = await saveMarkdownCopy(path, markdown, expectedFileId);
-      setConflictOpen(false);
-      setIdentityMismatchOpen(false);
-      setDirty(false);
-      setDraftNotice(null);
-      setSavedNotice(`Saved copy`);
+      const res = await saveMarkdownCopy(path, markdown, reqExpectedFileId);
+      if (activeTargetKeyRef.current !== targetKey) return;
+      if (editVersionRef.current === submittedVersion) {
+        setConflictOpen(false);
+        setIdentityMismatchOpen(false);
+        setDirty(false);
+        setDraftNotice(null);
+        setDraftPersistFailed(false);
+        setSavedNotice("Saved copy");
+      } else {
+        setDirty(true);
+        setSavedNotice("Saved copy (earlier edits)");
+        const newerText = latestDraftRef.current.markdown;
+        void saveMarkdownDraft(path, newerText, etag, reqExpectedFileId)
+          .then(() => {
+            if (activeTargetKeyRef.current === targetKey) {
+              setDraftPersistFailed(false);
+              setDraftNotice("Draft saved");
+            }
+          })
+          .catch(() => {
+            if (activeTargetKeyRef.current === targetKey) {
+              setDraftPersistFailed(true);
+              setDraftNotice(null);
+            }
+          });
+      }
       onSaved?.(res.path);
     } catch (err) {
+      if (activeTargetKeyRef.current !== targetKey) return;
       setError(toUserFacingError(err));
     } finally {
-      setSaving(false);
+      if (activeTargetKeyRef.current === targetKey) {
+        setSaving(false);
+      }
     }
   }
 
@@ -506,6 +624,7 @@ export function MarkdownEditor({
     const diverged = Boolean(
       draft.baseEtag && doc.etag && draft.baseEtag !== doc.etag,
     );
+    editVersionRef.current += 1;
     setMarkdown(draft.content);
     setEtag(draft.baseEtag ?? null);
     await applyMarkdownToEditor(draft.content);
@@ -543,6 +662,7 @@ export function MarkdownEditor({
           .setImage({ src: proxyUrl ?? relLink, alt: file.name })
           .run();
       } else {
+        editVersionRef.current += 1;
         setMarkdown((prev) => `${prev}\n\n![${file.name}](${relLink})\n`);
         setDirty(true);
       }
@@ -614,9 +734,9 @@ export function MarkdownEditor({
                 Referenced file was moved or replaced on Nextcloud
               </p>
               <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
-                Your edits were kept safely in a local draft and will not
-                overwrite the replacement file. Save them as a separate copy or
-                reopen the original file from chat.
+                {draftPersistFailed
+                  ? "Local draft storage failed — keep this editor open and click Save copy so your edits are not lost. The replacement file will not be overwritten."
+                  : "Your edits were kept safely in a local draft and will not overwrite the replacement file. Save them as a separate copy or reopen the original file from chat."}
               </p>
               <div className="mt-2.5 flex flex-wrap gap-1.5">
                 <button
@@ -647,7 +767,9 @@ export function MarkdownEditor({
             <div className="flex-1">
               <p className="font-medium">Remote file updated on Nextcloud</p>
               <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
-                Your edits are preserved locally. Choose how to resolve:
+                {draftPersistFailed
+                  ? "Local draft storage failed — keep this editor open and save a copy or resolve now so your edits are not lost:"
+                  : "Your edits are preserved locally. Choose how to resolve:"}
               </p>
               <div className="mt-2.5 flex flex-wrap gap-1.5">
                 <button
@@ -940,6 +1062,7 @@ export function MarkdownEditor({
             aria-label="Raw Markdown source"
             value={markdown}
             onChange={(e) => {
+              editVersionRef.current += 1;
               setMarkdown(e.target.value);
               setDirty(true);
             }}

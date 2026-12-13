@@ -118,6 +118,7 @@ export function FilePreviewPane({
 
   useEffect(() => {
     nativeOpenSeqRef.current += 1;
+    setOpeningNative(false);
     setError(null);
     setExecConfirmWarning(null);
     setImageZoom(1);

@@ -388,7 +388,9 @@ impl FilesService {
         }
     }
 
-    /// Writes `content` to a timestamped sibling conflict copy (e.g. `spec (copy 2026-11-25 143022).md`).
+    /// Writes `content` to a unique timestamped sibling copy (e.g. `spec (copy 2026-11-25 143022).md`)
+    /// using create-only semantics (`create_new`), retrying with a disambiguating suffix on
+    /// `AlreadyExists` so recovery copies can never overwrite an existing file.
     pub async fn save_markdown_as_copy(
         &self,
         original_raw_path: &str,
@@ -403,14 +405,26 @@ impl FilesService {
             None => (file_name, ".md".to_owned()),
         };
         let stamp = Utc::now().format("%Y-%m-%d %H%M%S");
-        let copy_name = format!("{stem} (copy {stamp}){ext}");
         let parent = original.parent().unwrap_or_else(CloudPath::root);
-        let copy_path = parent.join(&copy_name)?;
-        let etag = self
-            .storage
-            .write(&copy_path, Bytes::from(content.as_bytes().to_vec()), None)
-            .await?;
-        Ok((copy_path, etag))
+        let payload = Bytes::from(content.as_bytes().to_vec());
+
+        for attempt in 0u32..32 {
+            let copy_name = if attempt == 0 {
+                format!("{stem} (copy {stamp}){ext}")
+            } else {
+                format!("{stem} (copy {stamp} #{attempt}){ext}")
+            };
+            let copy_path = parent.join(&copy_name)?;
+            match self.storage.create_new(&copy_path, payload.clone()).await {
+                Ok(etag) => return Ok((copy_path, etag)),
+                Err(FrError::AlreadyExists(_)) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+
+        Err(FrError::AlreadyExists(format!(
+            "Could not allocate a unique copy name for '{original}'."
+        )))
     }
 
     pub async fn fetch_thumbnail_data_url(
@@ -692,6 +706,17 @@ mod tests {
         assert!(copy_path.as_str().starts_with("/Docs/guide (copy "));
         assert!(copy_path.as_str().ends_with(").md"));
 
+        // A second recovery copy in the same second MUST NOT overwrite the first copy.
+        let (copy_path_2, _) = service
+            .save_markdown_as_copy("/Docs/guide.md", "# Second Recovery Copy")
+            .await
+            .unwrap();
+        assert_ne!(copy_path_2, copy_path);
+        let (_, first_copy_body, _) = service.read_markdown(copy_path.as_str()).await.unwrap();
+        let (_, second_copy_body, _) = service.read_markdown(copy_path_2.as_str()).await.unwrap();
+        assert_eq!(first_copy_body, "# Conflict Copy");
+        assert_eq!(second_copy_body, "# Second Recovery Copy");
+
         // Stale ETag write fails with Conflict.
         let _ = service
             .write_markdown("/Docs/guide.md", "# v2", Some(&etag))
@@ -702,9 +727,9 @@ mod tests {
             .await;
         assert!(matches!(conflict, Err(FrError::Conflict { .. })));
 
-        // Search finds both guide files.
+        // Search finds original + both recovery copies.
         let found = service.search_folder("/", "guide", 2).await.unwrap();
-        assert_eq!(found.len(), 2);
+        assert_eq!(found.len(), 3);
 
         // Creating a note or uploading without overwrite refuses to clobber existing files.
         assert!(matches!(
