@@ -569,7 +569,9 @@ export function App() {
     try {
       const updated = await saveWorkspaceSettings(input);
       const serverChanged =
-        prevUrl !== undefined && updated.config.nextcloudUrl !== prevUrl;
+        input.nextcloudUrl != null &&
+        prevUrl !== undefined &&
+        updated.config.nextcloudUrl !== prevUrl;
       if (updated.connectionStatus.state !== "connected") {
         syncQuickChatAccount(null);
         if (serverChanged) {
