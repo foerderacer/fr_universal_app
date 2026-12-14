@@ -404,6 +404,82 @@ impl StorageBackend for LocalFsBackend {
         .map_err(|err| FrError::Other(format!("read_range task failed: {err}")))?
     }
 
+    async fn read_if_match(&self, path: &CloudPath, expected_etag: &Etag) -> Result<(Bytes, Etag)> {
+        let guard = self.root_lock().read_owned().await;
+        let root = self.root.clone();
+        let path = path.clone();
+        let expected_etag = expected_etag.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let fs_path = Self::resolve_contained_sync(&root, &path, false)?;
+            let data = std::fs::read(&fs_path).map_err(|err| {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    FrError::NotFound(path.to_string())
+                } else {
+                    FrError::Io(err)
+                }
+            })?;
+            let actual = Self::compute_etag(&data);
+            if actual != expected_etag {
+                return Err(FrError::Conflict {
+                    path: path.to_string(),
+                    expected: expected_etag.0,
+                    actual: actual.0,
+                });
+            }
+            Ok((Bytes::from(data), actual))
+        })
+        .await
+        .map_err(|err| FrError::Other(format!("read_if_match task failed: {err}")))?
+    }
+
+    async fn read_range_if_match(
+        &self,
+        path: &CloudPath,
+        start: u64,
+        end: Option<u64>,
+        expected_etag: &Etag,
+    ) -> Result<Bytes> {
+        let guard = self.root_lock().read_owned().await;
+        let root = self.root.clone();
+        let path = path.clone();
+        let expected_etag = expected_etag.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let fs_path = Self::resolve_contained_sync(&root, &path, false)?;
+            let data = std::fs::read(&fs_path).map_err(|err| {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    FrError::NotFound(path.to_string())
+                } else {
+                    FrError::Io(err)
+                }
+            })?;
+            let actual = Self::compute_etag(&data);
+            if actual != expected_etag {
+                return Err(FrError::Conflict {
+                    path: path.to_string(),
+                    expected: expected_etag.0,
+                    actual: actual.0,
+                });
+            }
+            let len = data.len() as u64;
+            if start >= len {
+                return Ok(Bytes::new());
+            }
+            let inclusive_end = end.unwrap_or(len - 1).min(len - 1);
+            if inclusive_end < start {
+                return Ok(Bytes::new());
+            }
+            Ok(Bytes::copy_from_slice(
+                &data[(start as usize)..=(inclusive_end as usize)],
+            ))
+        })
+        .await
+        .map_err(|err| FrError::Other(format!("read_range_if_match task failed: {err}")))?
+    }
+
     async fn write(
         &self,
         path: &CloudPath,
@@ -811,5 +887,36 @@ mod tests {
         let backend = LocalFsBackend::new(sandbox.path());
         let res = backend.read(&CloudPath::parse("/link.txt").unwrap()).await;
         assert!(matches!(res, Err(FrError::InvalidPath(_))));
+    }
+
+    #[tokio::test]
+    async fn local_fs_conditional_reads_verify_etag_atomically_under_root_lock() {
+        let dir = tempdir().expect("tempdir");
+        let backend = LocalFsBackend::new(dir.path());
+        let p = CloudPath::parse("/video.mp4").unwrap();
+        let etag_v1 = backend
+            .write(&p, Bytes::from_static(b"0123456789abcdef"), None)
+            .await
+            .unwrap();
+
+        let slice = backend
+            .read_range_if_match(&p, 4, Some(9), &etag_v1)
+            .await
+            .unwrap();
+        assert_eq!(slice.as_ref(), b"456789");
+
+        let _etag_v2 = backend
+            .write(&p, Bytes::from_static(b"REPLACED_CONTENT"), None)
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            backend.read_if_match(&p, &etag_v1).await,
+            Err(FrError::Conflict { .. })
+        ));
+        assert!(matches!(
+            backend.read_range_if_match(&p, 4, Some(9), &etag_v1).await,
+            Err(FrError::Conflict { .. })
+        ));
     }
 }

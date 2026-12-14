@@ -56,8 +56,130 @@ import { IconButton } from "../ui/Tooltip";
 
 interface MarkdownEditorProps {
   path: string;
+  expectedFileId?: string | null;
   onSaved?: (newPath: string) => void;
   onDirtyChange?: (dirty: boolean) => void;
+  onDraftPersistFailedChange?: (failed: boolean) => void;
+  onRegisterFlushDraft?: (flush: (() => Promise<boolean>) | null) => void;
+  onIdentityError?: (
+    error: UserFacingError,
+    sourceFileId?: string | null,
+  ) => void;
+}
+
+const draftMutationQueues = new Map<string, Promise<void>>();
+const draftEditGenerations = new Map<string, number>();
+const draftSavedGenerations = new Map<string, number>();
+
+function draftQueueKey(path: string, expectedFileId: string | null): string {
+  return expectedFileId ? `file-id:${expectedFileId}` : `path:${path}`;
+}
+
+function currentDraftEditGeneration(
+  path: string,
+  expectedFileId: string | null,
+): number {
+  return draftEditGenerations.get(draftQueueKey(path, expectedFileId)) ?? 0;
+}
+
+function nextDraftEditGeneration(
+  path: string,
+  expectedFileId: string | null,
+): number {
+  const key = draftQueueKey(path, expectedFileId);
+  const next = (draftEditGenerations.get(key) ?? 0) + 1;
+  draftEditGenerations.set(key, next);
+  return next;
+}
+
+function enqueueDraftMutation<T>(
+  path: string,
+  expectedFileId: string | null,
+  op: () => Promise<T>,
+  options?: { minUnSavedEditGeneration?: number },
+): Promise<T | undefined> {
+  const key = draftQueueKey(path, expectedFileId);
+  const run = (): Promise<T | undefined> => {
+    if (
+      options?.minUnSavedEditGeneration !== undefined &&
+      options.minUnSavedEditGeneration <= (draftSavedGenerations.get(key) ?? 0)
+    ) {
+      return Promise.resolve(undefined);
+    }
+    return op();
+  };
+  const prev = draftMutationQueues.get(key);
+  const next = prev ? prev.catch(() => undefined).then(run) : run();
+  const tail = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  draftMutationQueues.set(key, tail);
+  void tail.finally(() => {
+    if (draftMutationQueues.get(key) === tail) {
+      draftMutationQueues.delete(key);
+    }
+  });
+  return next;
+}
+
+async function awaitPendingDraftMutations(
+  path: string,
+  expectedFileId: string | null,
+): Promise<void> {
+  const key = draftQueueKey(path, expectedFileId);
+  while (true) {
+    const pending = draftMutationQueues.get(key);
+    if (!pending) return;
+    await pending;
+    if (draftMutationQueues.get(key) === pending) return;
+  }
+}
+
+function reconcileDraftQueueAfterRemoteSave(
+  path: string,
+  expectedFileId: string | null,
+  savedEditGeneration: number,
+): void {
+  const key = draftQueueKey(path, expectedFileId);
+  const prevSaved = draftSavedGenerations.get(key) ?? 0;
+  if (savedEditGeneration > prevSaved) {
+    draftSavedGenerations.set(key, savedEditGeneration);
+  }
+  // Unconditionally queue post-save draft cleanup behind any in-flight or queued
+  // draft writes so obsolete snapshots (whether drained during save or written by
+  // a debounce firing with the same edit generation) are deleted, while genuinely
+  // newer edit generations (> savedEditGeneration) are always preserved.
+  void enqueueDraftMutation(path, expectedFileId, () => {
+    if ((draftEditGenerations.get(key) ?? 0) > savedEditGeneration) {
+      return Promise.resolve();
+    }
+    return discardMarkdownDraft(path, expectedFileId);
+  }).catch(() => {});
+}
+
+function saveMarkdownDraftSerialized(
+  path: string,
+  content: string,
+  baseEtag: Etag | null,
+  expectedFileId: string | null,
+  editGeneration: number,
+): Promise<void> {
+  return enqueueDraftMutation(
+    path,
+    expectedFileId,
+    () => saveMarkdownDraft(path, content, baseEtag, expectedFileId),
+    { minUnSavedEditGeneration: editGeneration },
+  ).then(() => undefined);
+}
+
+function discardMarkdownDraftSerialized(
+  path: string,
+  expectedFileId: string | null,
+): Promise<void> {
+  return enqueueDraftMutation(path, expectedFileId, () =>
+    discardMarkdownDraft(path, expectedFileId),
+  ).then(() => undefined);
 }
 
 function resolveRelativeCloudPath(
@@ -156,8 +278,12 @@ function createTurndown(docParentDir: string): TurndownService {
 
 export function MarkdownEditor({
   path,
+  expectedFileId = null,
   onSaved,
   onDirtyChange,
+  onDraftPersistFailedChange,
+  onRegisterFlushDraft,
+  onIdentityError,
 }: MarkdownEditorProps) {
   const [doc, setDoc] = useState<MarkdownDocument_Serialize | null>(null);
   const [markdown, setMarkdown] = useState("");
@@ -169,6 +295,8 @@ export function MarkdownEditor({
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [draftNotice, setDraftNotice] = useState<string | null>(null);
   const [conflictOpen, setConflictOpen] = useState(false);
+  const [identityMismatchOpen, setIdentityMismatchOpen] = useState(false);
+  const [draftPersistFailed, setDraftPersistFailed] = useState(false);
   const [confirmOverwrite, setConfirmOverwrite] = useState(false);
   const [confirmDiscardDraft, setConfirmDiscardDraft] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
@@ -239,35 +367,123 @@ export function MarkdownEditor({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const syncingFromExternal = useRef(false);
   const renderSeqRef = useRef(0);
+  const editVersionRef = useRef(0);
+  const lastFlushedVersionRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const loadedTargetKeyRef = useRef<string | null>(null);
   const latestDraftRef = useRef<{
     dirty: boolean;
     hasDoc: boolean;
+    draftPersistFailed: boolean;
     path: string;
+    expectedFileId: string | null;
     markdown: string;
     etag: Etag | null;
   }>({
     dirty: false,
     hasDoc: false,
+    draftPersistFailed: false,
     path,
+    expectedFileId,
     markdown: "",
     etag: null,
   });
 
   useEffect(() => {
-    latestDraftRef.current = {
-      dirty,
-      hasDoc: Boolean(doc),
-      path,
-      markdown,
-      etag,
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
     };
-  }, [dirty, doc, path, markdown, etag]);
+  }, []);
 
   useEffect(() => {
     onDirtyChange?.(dirty);
   }, [dirty, onDirtyChange]);
 
+  useEffect(() => {
+    onDraftPersistFailedChange?.(draftPersistFailed);
+  }, [draftPersistFailed, onDraftPersistFailedChange]);
+
+  const flushDraftNow = useCallback(async (): Promise<boolean> => {
+    const cur = latestDraftRef.current;
+    if (!cur.dirty) return true;
+    if (!cur.hasDoc) return false;
+    const targetKey = `${cur.path}\0${cur.expectedFileId ?? ""}`;
+    const submittedVersion = editVersionRef.current;
+    try {
+      await saveMarkdownDraftSerialized(
+        cur.path,
+        cur.markdown,
+        cur.etag,
+        cur.expectedFileId,
+        submittedVersion,
+      );
+      if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) {
+        return true;
+      }
+      if (!latestDraftRef.current.dirty) {
+        return true;
+      }
+      if (editVersionRef.current !== submittedVersion) {
+        // Newer edits arrived while the flush was in flight; persist them and keep the editor open.
+        void saveMarkdownDraftSerialized(
+          cur.path,
+          latestDraftRef.current.markdown,
+          latestDraftRef.current.etag,
+          cur.expectedFileId,
+          editVersionRef.current,
+        )
+          .then(() => {
+            if (
+              mountedRef.current &&
+              activeTargetKeyRef.current === targetKey
+            ) {
+              latestDraftRef.current.draftPersistFailed = false;
+              setDraftPersistFailed(false);
+              setDraftNotice("Draft saved");
+            }
+          })
+          .catch(() => {
+            if (
+              mountedRef.current &&
+              activeTargetKeyRef.current === targetKey
+            ) {
+              latestDraftRef.current.draftPersistFailed = true;
+              setDraftPersistFailed(true);
+              setDraftNotice(null);
+            }
+          });
+        return false;
+      }
+      lastFlushedVersionRef.current = submittedVersion;
+      latestDraftRef.current.draftPersistFailed = false;
+      setDraftPersistFailed(false);
+      setDraftNotice("Draft saved");
+      return true;
+    } catch {
+      if (mountedRef.current && activeTargetKeyRef.current === targetKey) {
+        latestDraftRef.current.draftPersistFailed = true;
+        setDraftPersistFailed(true);
+        setDraftNotice(null);
+      }
+      return false;
+    }
+  }, []);
+
+  useEffect(() => {
+    onRegisterFlushDraft?.(flushDraftNow);
+    return () => {
+      onRegisterFlushDraft?.(null);
+    };
+  }, [onRegisterFlushDraft, flushDraftNow]);
+
+  const hasPendingRecoveryDraft = Boolean(doc?.draft);
+  const canEdit = Boolean(doc) && !loading && !hasPendingRecoveryDraft;
+  const canEditRef = useRef(canEdit);
+  canEditRef.current = canEdit;
+
   const editor = useEditor({
+    editable: false,
     extensions: [
       StarterKit.configure({
         link: { openOnClick: false },
@@ -283,12 +499,40 @@ export function MarkdownEditor({
     ],
     content: "",
     onUpdate: ({ editor: ed }) => {
-      if (syncingFromExternal.current) return;
+      if (
+        syncingFromExternal.current ||
+        !latestDraftRef.current.hasDoc ||
+        !canEditRef.current
+      ) {
+        return;
+      }
       const md = turndown.turndown(ed.getHTML());
+      editVersionRef.current = nextDraftEditGeneration(
+        latestDraftRef.current.path,
+        latestDraftRef.current.expectedFileId,
+      );
+      latestDraftRef.current = {
+        ...latestDraftRef.current,
+        markdown: md,
+        dirty: true,
+      };
       setMarkdown(md);
       setDirty(true);
     },
   });
+
+  useEffect(() => {
+    if (!canEdit) {
+      setMoreMenuOpen(false);
+    }
+    if (!editor || editor.isDestroyed) return;
+    syncingFromExternal.current = true;
+    try {
+      editor.setEditable(canEdit, false);
+    } finally {
+      syncingFromExternal.current = false;
+    }
+  }, [editor, canEdit]);
 
   const applyMarkdownToEditor = useCallback(
     async (mdText: string) => {
@@ -309,99 +553,407 @@ export function MarkdownEditor({
     [editor, docParentDir],
   );
 
+  const onIdentityErrorRef = useRef(onIdentityError);
+  onIdentityErrorRef.current = onIdentityError;
+  const loadSeqRef = useRef(0);
+  const activeTargetKeyRef = useRef(`${path}\0${expectedFileId ?? ""}`);
+  activeTargetKeyRef.current = `${path}\0${expectedFileId ?? ""}`;
+
   const loadDocument = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    const reqExpectedFileId = expectedFileId;
+    const targetKey = `${path}\0${reqExpectedFileId ?? ""}`;
+    editVersionRef.current = currentDraftEditGeneration(path, reqExpectedFileId);
+    lastFlushedVersionRef.current = null;
+    loadedTargetKeyRef.current = null;
+    latestDraftRef.current = {
+      dirty: false,
+      hasDoc: false,
+      draftPersistFailed: false,
+      path,
+      expectedFileId: reqExpectedFileId,
+      markdown: "",
+      etag: null,
+    };
+    setDoc(null);
+    setMarkdown("");
+    setEtag(null);
+    setDirty(false);
     setLoading(true);
+    setSaving(false);
     setError(null);
     setConflictOpen(false);
+    setIdentityMismatchOpen(false);
+    setDraftPersistFailed(false);
+    setDraftNotice(null);
+    setConfirmOverwrite(false);
+    setConfirmDiscardDraft(false);
     try {
-      const loaded = await readMarkdownFile(path);
+      await awaitPendingDraftMutations(path, reqExpectedFileId);
+      if (loadSeqRef.current !== seq) return;
+      const loaded = await readMarkdownFile(path, reqExpectedFileId);
+      if (loadSeqRef.current !== seq) return;
+      editVersionRef.current = currentDraftEditGeneration(
+        path,
+        reqExpectedFileId,
+      );
+      loadedTargetKeyRef.current = targetKey;
+      latestDraftRef.current = {
+        dirty: false,
+        hasDoc: true,
+        draftPersistFailed: false,
+        path,
+        expectedFileId: reqExpectedFileId,
+        markdown: loaded.content,
+        etag: loaded.etag,
+      };
       setDoc(loaded);
       setMarkdown(loaded.content);
       setEtag(loaded.etag);
       setDirty(false);
       await applyMarkdownToEditor(loaded.content);
     } catch (err) {
-      setError(toUserFacingError(err));
+      if (loadSeqRef.current !== seq) return;
+      const uf = toUserFacingError(err);
+      setError(uf);
+      if (
+        reqExpectedFileId &&
+        (uf.code === "not_found" || uf.code === "permission_denied")
+      ) {
+        onIdentityErrorRef.current?.(uf, reqExpectedFileId);
+      }
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
-  }, [path, applyMarkdownToEditor]);
+  }, [path, expectedFileId, applyMarkdownToEditor]);
 
   useEffect(() => {
     void loadDocument();
+    return () => {
+      loadSeqRef.current += 1;
+    };
   }, [loadDocument]);
 
   useEffect(() => {
-    if (!dirty || !doc) return;
+    const targetKey = `${path}\0${expectedFileId ?? ""}`;
+    if (!dirty || !doc || loadedTargetKeyRef.current !== targetKey) return;
+    const snapVersion = editVersionRef.current;
     const handle = window.setTimeout(() => {
-      void saveMarkdownDraft(path, markdown, etag)
-        .then(() => setDraftNotice("Draft saved"))
-        .catch(() => {});
+      void saveMarkdownDraftSerialized(
+        path,
+        markdown,
+        etag,
+        expectedFileId,
+        snapVersion,
+      )
+        .then(() => {
+          if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) {
+            return;
+          }
+          latestDraftRef.current.draftPersistFailed = false;
+          setDraftPersistFailed(false);
+          setDraftNotice("Draft saved");
+        })
+        .catch(() => {
+          if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) {
+            return;
+          }
+          latestDraftRef.current.draftPersistFailed = true;
+          setDraftPersistFailed(true);
+          setDraftNotice(null);
+        });
     }, 800);
     return () => window.clearTimeout(handle);
-  }, [dirty, doc, path, markdown, etag]);
+  }, [dirty, doc, path, expectedFileId, markdown, etag]);
 
   useEffect(() => {
-    const flushNow = () => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
       const cur = latestDraftRef.current;
-      if (cur.dirty && cur.hasDoc) {
-        void saveMarkdownDraft(cur.path, cur.markdown, cur.etag).catch(() => {});
+      if (
+        cur.dirty &&
+        cur.hasDoc &&
+        cur.path === path &&
+        cur.expectedFileId === expectedFileId
+      ) {
+        void saveMarkdownDraftSerialized(
+          cur.path,
+          cur.markdown,
+          cur.etag,
+          cur.expectedFileId,
+          editVersionRef.current,
+        ).catch(() => {});
+        if (cur.draftPersistFailed) {
+          e.preventDefault();
+          e.returnValue = "";
+        }
       }
     };
-    window.addEventListener("beforeunload", flushNow);
+    window.addEventListener("beforeunload", onBeforeUnload);
     return () => {
-      window.removeEventListener("beforeunload", flushNow);
-      flushNow();
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      const cur = latestDraftRef.current;
+      if (
+        cur.dirty &&
+        cur.hasDoc &&
+        cur.path === path &&
+        cur.expectedFileId === expectedFileId &&
+        (lastFlushedVersionRef.current !== editVersionRef.current ||
+          cur.draftPersistFailed)
+      ) {
+        void saveMarkdownDraftSerialized(
+          cur.path,
+          cur.markdown,
+          cur.etag,
+          cur.expectedFileId,
+          editVersionRef.current,
+        ).catch(() => {});
+      }
     };
-  }, [path]);
+  }, [path, expectedFileId]);
 
   const handleSave = useCallback(
     async (forceOverwrite = false) => {
-      if (!forceOverwrite && !etag) {
-        setConflictOpen(true);
+      if (!forceOverwrite && (!etag || !latestDraftRef.current.dirty)) {
+        if (!etag) {
+          setConflictOpen(true);
+        }
         return;
       }
+      const targetKey = `${path}\0${expectedFileId ?? ""}`;
+      const reqExpectedFileId = expectedFileId;
+      const submittedVersion = editVersionRef.current;
+      const submittedText = latestDraftRef.current.markdown;
       setSaving(true);
       setError(null);
       setSavedNotice(null);
       try {
-        const res = await saveMarkdownFile(path, markdown, etag, forceOverwrite);
+        const res = await saveMarkdownFile(
+          path,
+          submittedText,
+          etag,
+          forceOverwrite,
+          reqExpectedFileId,
+        );
+        const sameDraftTarget =
+          latestDraftRef.current.path === path &&
+          latestDraftRef.current.expectedFileId === reqExpectedFileId;
+        const editedDuringSave =
+          sameDraftTarget && editVersionRef.current !== submittedVersion;
+        const isActive =
+          mountedRef.current && activeTargetKeyRef.current === targetKey;
+
+        reconcileDraftQueueAfterRemoteSave(
+          path,
+          reqExpectedFileId,
+          submittedVersion,
+        );
+
+        if (!isActive) {
+          // Do not unconditionally overwrite the draft store from an unmounted editor;
+          // the leaving/unmount flush already persisted B and backend reconciliation
+          // preserves newer drafts (including a reopened session's C) and rebases ETag.
+          return;
+        }
+
+        latestDraftRef.current.etag = res.etag;
         setEtag(res.etag);
-        setDirty(false);
-        setDraftNotice(null);
         setConflictOpen(false);
-        setSavedNotice("Saved");
-        setTimeout(() => setSavedNotice(null), 2500);
+        setIdentityMismatchOpen(false);
+        if (!editedDuringSave) {
+          latestDraftRef.current.dirty = false;
+          latestDraftRef.current.draftPersistFailed = false;
+          setDirty(false);
+          setDraftNotice(null);
+          setDraftPersistFailed(false);
+          setSavedNotice("Saved");
+        } else {
+          // User kept typing while save was in flight: preserve dirty state and persist newer
+          // edits against the updated base ETag so nothing can be silently lost.
+          latestDraftRef.current.dirty = true;
+          setDirty(true);
+          setSavedNotice("Saved earlier edits");
+          const newerText = latestDraftRef.current.markdown;
+          void saveMarkdownDraftSerialized(
+            path,
+            newerText,
+            res.etag,
+            reqExpectedFileId,
+            editVersionRef.current,
+          )
+            .then(() => {
+              if (
+                mountedRef.current &&
+                activeTargetKeyRef.current === targetKey
+              ) {
+                latestDraftRef.current.draftPersistFailed = false;
+                setDraftPersistFailed(false);
+                setDraftNotice("Draft saved");
+              }
+            })
+            .catch(() => {
+              if (
+                mountedRef.current &&
+                activeTargetKeyRef.current === targetKey
+              ) {
+                latestDraftRef.current.draftPersistFailed = true;
+                setDraftPersistFailed(true);
+                setDraftNotice(null);
+              }
+            });
+        }
+        setTimeout(() => {
+          if (mountedRef.current) setSavedNotice(null);
+        }, 2500);
         onSaved?.(res.path);
       } catch (err) {
         const uf = toUserFacingError(err);
+        const sameDraftTarget =
+          latestDraftRef.current.path === path &&
+          latestDraftRef.current.expectedFileId === reqExpectedFileId;
+        const isActive =
+          mountedRef.current && activeTargetKeyRef.current === targetKey;
+        const fallbackText = sameDraftTarget
+          ? latestDraftRef.current.markdown
+          : submittedText;
+
+        if (!isActive) {
+          // Unmounted editor must not overwrite a potentially newer reopened session's draft.
+          return;
+        }
+
         if (uf.code === "conflict") {
-          await saveMarkdownDraft(path, markdown, etag)
-            .then(() => setDraftNotice("Draft saved"))
-            .catch(() => {});
+          try {
+            await saveMarkdownDraftSerialized(
+              path,
+              fallbackText,
+              etag,
+              reqExpectedFileId,
+              editVersionRef.current,
+            );
+            if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) {
+              return;
+            }
+            latestDraftRef.current.draftPersistFailed = false;
+            setDraftPersistFailed(false);
+            setDraftNotice("Draft saved");
+          } catch {
+            if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) {
+              return;
+            }
+            latestDraftRef.current.draftPersistFailed = true;
+            setDraftPersistFailed(true);
+            setDraftNotice(null);
+          }
           setConflictOpen(true);
+        } else if (
+          reqExpectedFileId &&
+          (uf.code === "not_found" || uf.code === "permission_denied")
+        ) {
+          try {
+            await saveMarkdownDraftSerialized(
+              path,
+              fallbackText,
+              etag,
+              reqExpectedFileId,
+              editVersionRef.current,
+            );
+            if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) {
+              return;
+            }
+            latestDraftRef.current.draftPersistFailed = false;
+            setDraftPersistFailed(false);
+            setDraftNotice("Draft saved");
+          } catch {
+            if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) {
+              return;
+            }
+            latestDraftRef.current.draftPersistFailed = true;
+            setDraftPersistFailed(true);
+            setDraftNotice(null);
+          }
+          setConflictOpen(false);
+          setIdentityMismatchOpen(true);
+          setError(uf);
         } else {
           setError(uf);
         }
       } finally {
-        setSaving(false);
+        if (mountedRef.current && activeTargetKeyRef.current === targetKey) {
+          setSaving(false);
+        }
       }
     },
-    [path, markdown, etag, onSaved],
+    [path, expectedFileId, etag, onSaved],
   );
 
   const handleReloadAfterConflict = useCallback(async () => {
+    const targetKey = `${path}\0${expectedFileId ?? ""}`;
+    const submittedVersion = editVersionRef.current;
     if (dirty && doc) {
       try {
-        await saveMarkdownDraft(path, markdown, etag);
+        await saveMarkdownDraftSerialized(
+          path,
+          latestDraftRef.current.markdown,
+          etag,
+          expectedFileId,
+          submittedVersion,
+        );
+        if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) {
+          return;
+        }
+        latestDraftRef.current.draftPersistFailed = false;
+        setDraftPersistFailed(false);
         setDraftNotice("Draft saved");
       } catch (err) {
+        if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) {
+          return;
+        }
+        latestDraftRef.current.draftPersistFailed = true;
+        setDraftPersistFailed(true);
+        setDraftNotice(null);
         setError(toUserFacingError(err));
+        return;
+      }
+      if (
+        latestDraftRef.current.dirty &&
+        editVersionRef.current !== submittedVersion
+      ) {
+        // User typed newer edits while the pre-reload draft save was pending;
+        // abort the reload and persist the newer text so edits are never lost.
+        void saveMarkdownDraftSerialized(
+          path,
+          latestDraftRef.current.markdown,
+          etag,
+          expectedFileId,
+          editVersionRef.current,
+        )
+          .then(() => {
+            if (
+              mountedRef.current &&
+              activeTargetKeyRef.current === targetKey
+            ) {
+              latestDraftRef.current.draftPersistFailed = false;
+              setDraftPersistFailed(false);
+              setDraftNotice("Draft saved");
+            }
+          })
+          .catch(() => {
+            if (
+              mountedRef.current &&
+              activeTargetKeyRef.current === targetKey
+            ) {
+              latestDraftRef.current.draftPersistFailed = true;
+              setDraftPersistFailed(true);
+              setDraftNotice(null);
+            }
+          });
         return;
       }
     }
     await loadDocument();
-  }, [dirty, doc, path, markdown, etag, loadDocument]);
+  }, [dirty, doc, path, expectedFileId, etag, loadDocument]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -410,29 +962,95 @@ export function MarkdownEditor({
           return;
         }
         e.preventDefault();
-        if (!saving && !loading && etag) {
+        if (!saving && !loading && dirty && etag) {
           void handleSave(false);
         }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleSave, saving, loading, etag]);
+  }, [handleSave, saving, loading, dirty, etag]);
 
   async function handleSaveCopy() {
+    const targetKey = `${path}\0${expectedFileId ?? ""}`;
+    const reqExpectedFileId = expectedFileId;
+    const submittedVersion = editVersionRef.current;
+    const submittedText = latestDraftRef.current.markdown;
     setSaving(true);
     setError(null);
     try {
-      const res = await saveMarkdownCopy(path, markdown);
-      setConflictOpen(false);
-      setDirty(false);
-      setDraftNotice(null);
-      setSavedNotice(`Saved copy`);
+      const res = await saveMarkdownCopy(path, submittedText, reqExpectedFileId);
+      const sameDraftTarget =
+        latestDraftRef.current.path === path &&
+        latestDraftRef.current.expectedFileId === reqExpectedFileId;
+      const editedDuringSave =
+        sameDraftTarget && editVersionRef.current !== submittedVersion;
+      const isActive =
+        mountedRef.current && activeTargetKeyRef.current === targetKey;
+
+      reconcileDraftQueueAfterRemoteSave(
+        path,
+        reqExpectedFileId,
+        submittedVersion,
+      );
+
+      if (!isActive) {
+        // Unmounted editor must not overwrite a potentially newer reopened session's draft.
+        return;
+      }
+
+      if (!editedDuringSave) {
+        latestDraftRef.current.dirty = false;
+        latestDraftRef.current.draftPersistFailed = false;
+        setConflictOpen(false);
+        setIdentityMismatchOpen(false);
+        setDirty(false);
+        setDraftNotice(null);
+        setDraftPersistFailed(false);
+        setSavedNotice("Saved copy");
+      } else {
+        latestDraftRef.current.dirty = true;
+        setDirty(true);
+        setSavedNotice("Saved copy (earlier edits)");
+        const newerText = latestDraftRef.current.markdown;
+        void saveMarkdownDraftSerialized(
+          path,
+          newerText,
+          etag,
+          reqExpectedFileId,
+          editVersionRef.current,
+        )
+          .then(() => {
+            if (
+              mountedRef.current &&
+              activeTargetKeyRef.current === targetKey
+            ) {
+              latestDraftRef.current.draftPersistFailed = false;
+              setDraftPersistFailed(false);
+              setDraftNotice("Draft saved");
+            }
+          })
+          .catch(() => {
+            if (
+              mountedRef.current &&
+              activeTargetKeyRef.current === targetKey
+            ) {
+              latestDraftRef.current.draftPersistFailed = true;
+              setDraftPersistFailed(true);
+              setDraftNotice(null);
+            }
+          });
+      }
       onSaved?.(res.path);
     } catch (err) {
+      if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) {
+        return;
+      }
       setError(toUserFacingError(err));
     } finally {
-      setSaving(false);
+      if (mountedRef.current && activeTargetKeyRef.current === targetKey) {
+        setSaving(false);
+      }
     }
   }
 
@@ -443,6 +1061,13 @@ export function MarkdownEditor({
     const diverged = Boolean(
       draft.baseEtag && doc.etag && draft.baseEtag !== doc.etag,
     );
+    editVersionRef.current = nextDraftEditGeneration(path, expectedFileId);
+    latestDraftRef.current = {
+      ...latestDraftRef.current,
+      markdown: draft.content,
+      etag: draft.baseEtag ?? null,
+      dirty: true,
+    };
     setMarkdown(draft.content);
     setEtag(draft.baseEtag ?? null);
     await applyMarkdownToEditor(draft.content);
@@ -454,12 +1079,17 @@ export function MarkdownEditor({
   }
 
   async function handleDiscardDraft() {
-    await discardMarkdownDraft(path);
-    if (doc) setDoc({ ...doc, draft: null });
-    setDraftNotice(null);
+    try {
+      await discardMarkdownDraftSerialized(path, expectedFileId);
+      if (doc) setDoc({ ...doc, draft: null });
+      setDraftNotice(null);
+    } catch (err) {
+      setError(toUserFacingError(err));
+    }
   }
 
   async function handleInsertImage(file: File) {
+    if (!latestDraftRef.current.hasDoc || !canEditRef.current) return;
     try {
       const parent = path.includes("/")
         ? path.slice(0, path.lastIndexOf("/")) || "/"
@@ -480,7 +1110,14 @@ export function MarkdownEditor({
           .setImage({ src: proxyUrl ?? relLink, alt: file.name })
           .run();
       } else {
-        setMarkdown((prev) => `${prev}\n\n![${file.name}](${relLink})\n`);
+        editVersionRef.current = nextDraftEditGeneration(path, expectedFileId);
+        const next = `${latestDraftRef.current.markdown}\n\n![${file.name}](${relLink})\n`;
+        latestDraftRef.current = {
+          ...latestDraftRef.current,
+          markdown: next,
+          dirty: true,
+        };
+        setMarkdown(next);
         setDirty(true);
       }
     } catch (err) {
@@ -510,7 +1147,10 @@ export function MarkdownEditor({
 
       {doc?.draft && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--status-warning)]/40 bg-[var(--status-warning-soft)] px-3 py-2 text-xs text-[var(--text-primary)]">
-          <span>Unsaved local draft found from an earlier session.</span>
+          <span>
+            Unsaved local draft found from an earlier session. Restore or
+            discard it before editing.
+          </span>
           <div className="flex items-center gap-1.5">
             <button
               type="button"
@@ -535,6 +1175,41 @@ export function MarkdownEditor({
         </div>
       )}
 
+      {identityMismatchOpen && (
+        <div
+          role="alert"
+          aria-label="Referenced file moved or replaced"
+          className="rounded-md border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] p-3 text-xs text-[var(--text-primary)]"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle
+              className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-danger-text)]"
+              strokeWidth={1.5}
+            />
+            <div className="flex-1">
+              <p className="font-medium">
+                Referenced file was moved or replaced on Nextcloud
+              </p>
+              <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                {draftPersistFailed
+                  ? "Local draft storage failed — keep this editor open and click Save copy so your edits are not lost. The replacement file will not be overwritten."
+                  : "Your edits were kept safely in a local draft and will not overwrite the replacement file. Save them as a separate copy or reopen the original file from chat."}
+              </p>
+              <div className="mt-2.5 flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void handleSaveCopy()}
+                  className="rounded bg-[var(--accent)] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                >
+                  Save copy
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {conflictOpen && (
         <div
           role="alert"
@@ -549,7 +1224,9 @@ export function MarkdownEditor({
             <div className="flex-1">
               <p className="font-medium">Remote file updated on Nextcloud</p>
               <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
-                Your edits are preserved locally. Choose how to resolve:
+                {draftPersistFailed
+                  ? "Local draft storage failed — keep this editor open and save a copy or resolve now so your edits are not lost:"
+                  : "Your edits are preserved locally. Choose how to resolve:"}
               </p>
               <div className="mt-2.5 flex flex-wrap gap-1.5">
                 <button
@@ -602,8 +1279,12 @@ export function MarkdownEditor({
                 size="xs"
                 label="Bold"
                 shortcut={`${MOD_KEY}B`}
+                disabled={!canEdit}
                 active={editor.isActive("bold")}
-                onClick={() => editor.chain().focus().toggleBold().run()}
+                onClick={() => {
+                  if (!canEdit) return;
+                  editor.chain().focus().toggleBold().run();
+                }}
               >
                 <Bold className="h-3.5 w-3.5" strokeWidth={1.5} />
               </IconButton>
@@ -611,32 +1292,48 @@ export function MarkdownEditor({
                 size="xs"
                 label="Italic"
                 shortcut={`${MOD_KEY}I`}
+                disabled={!canEdit}
                 active={editor.isActive("italic")}
-                onClick={() => editor.chain().focus().toggleItalic().run()}
+                onClick={() => {
+                  if (!canEdit) return;
+                  editor.chain().focus().toggleItalic().run();
+                }}
               >
                 <Italic className="h-3.5 w-3.5" strokeWidth={1.5} />
               </IconButton>
               <IconButton
                 size="xs"
                 label="Bullet list"
+                disabled={!canEdit}
                 active={editor.isActive("bulletList")}
-                onClick={() => editor.chain().focus().toggleBulletList().run()}
+                onClick={() => {
+                  if (!canEdit) return;
+                  editor.chain().focus().toggleBulletList().run();
+                }}
               >
                 <List className="h-3.5 w-3.5" strokeWidth={1.5} />
               </IconButton>
               <IconButton
                 size="xs"
                 label="Numbered list"
+                disabled={!canEdit}
                 active={editor.isActive("orderedList")}
-                onClick={() => editor.chain().focus().toggleOrderedList().run()}
+                onClick={() => {
+                  if (!canEdit) return;
+                  editor.chain().focus().toggleOrderedList().run();
+                }}
               >
                 <ListOrdered className="h-3.5 w-3.5" strokeWidth={1.5} />
               </IconButton>
               <IconButton
                 size="xs"
                 label="Checklist"
+                disabled={!canEdit}
                 active={editor.isActive("taskList")}
-                onClick={() => editor.chain().focus().toggleTaskList().run()}
+                onClick={() => {
+                  if (!canEdit) return;
+                  editor.chain().focus().toggleTaskList().run();
+                }}
               >
                 <ListChecks className="h-3.5 w-3.5" strokeWidth={1.5} />
               </IconButton>
@@ -649,14 +1346,18 @@ export function MarkdownEditor({
               <IconButton
                 size="xs"
                 label="More blocks & insert"
+                disabled={!canEdit}
                 aria-haspopup="menu"
                 aria-expanded={moreMenuOpen}
-                onClick={() => setMoreMenuOpen((v) => !v)}
+                onClick={() => {
+                  if (!canEdit) return;
+                  setMoreMenuOpen((v) => !v);
+                }}
               >
                 <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.5} />
               </IconButton>
             </span>
-            {moreMenuOpen && (
+            {moreMenuOpen && canEdit && (
               <div
                 ref={moreMenuListRef}
                 role="menu"
@@ -668,11 +1369,13 @@ export function MarkdownEditor({
                     <button
                       type="button"
                       role="menuitem"
+                      disabled={!canEdit}
                       onClick={() => {
+                        if (!canEdit) return;
                         editor.chain().focus().toggleHeading({ level: 1 }).run();
                         setMoreMenuOpen(false);
                       }}
-                      className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors ${
+                      className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors disabled:opacity-40 ${
                         editor.isActive("heading", { level: 1 })
                           ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
                           : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -684,11 +1387,13 @@ export function MarkdownEditor({
                     <button
                       type="button"
                       role="menuitem"
+                      disabled={!canEdit}
                       onClick={() => {
+                        if (!canEdit) return;
                         editor.chain().focus().toggleHeading({ level: 2 }).run();
                         setMoreMenuOpen(false);
                       }}
-                      className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors ${
+                      className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors disabled:opacity-40 ${
                         editor.isActive("heading", { level: 2 })
                           ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
                           : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -700,11 +1405,13 @@ export function MarkdownEditor({
                     <button
                       type="button"
                       role="menuitem"
+                      disabled={!canEdit}
                       onClick={() => {
+                        if (!canEdit) return;
                         editor.chain().focus().toggleBlockquote().run();
                         setMoreMenuOpen(false);
                       }}
-                      className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors ${
+                      className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors disabled:opacity-40 ${
                         editor.isActive("blockquote")
                           ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
                           : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -716,11 +1423,13 @@ export function MarkdownEditor({
                     <button
                       type="button"
                       role="menuitem"
+                      disabled={!canEdit}
                       onClick={() => {
+                        if (!canEdit) return;
                         editor.chain().focus().toggleCodeBlock().run();
                         setMoreMenuOpen(false);
                       }}
-                      className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors ${
+                      className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors disabled:opacity-40 ${
                         editor.isActive("codeBlock")
                           ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
                           : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -732,7 +1441,9 @@ export function MarkdownEditor({
                     <button
                       type="button"
                       role="menuitem"
+                      disabled={!canEdit}
                       onClick={() => {
+                        if (!canEdit) return;
                         editor
                           .chain()
                           .focus()
@@ -740,7 +1451,7 @@ export function MarkdownEditor({
                           .run();
                         setMoreMenuOpen(false);
                       }}
-                      className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors ${
+                      className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors disabled:opacity-40 ${
                         editor.isActive("table")
                           ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
                           : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -758,11 +1469,12 @@ export function MarkdownEditor({
                 <button
                   type="button"
                   role="menuitem"
+                  disabled={!canEdit}
                   onClick={() => {
                     setMoreMenuOpen(false);
                     fileInputRef.current?.click();
                   }}
-                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
                 >
                   <ImagePlus className="h-3.5 w-3.5" strokeWidth={1.5} />
                   Insert image…
@@ -835,14 +1547,44 @@ export function MarkdownEditor({
 
       {/* Editor Surface */}
       <div className="min-h-0 flex-1 overflow-auto rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] p-4 focus-within:border-[var(--accent)]">
-        {mode === "rich" ? (
+        {!doc ? (
+          <div className="flex h-full min-h-[240px] flex-col items-center justify-center gap-2 text-center text-xs text-[var(--text-muted)]">
+            <p>
+              {loading
+                ? "Loading Markdown document…"
+                : "Editing is disabled until this document loads successfully."}
+            </p>
+            {!loading && (
+              <button
+                type="button"
+                onClick={() => void loadDocument()}
+                className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <RotateCcw className="h-3 w-3" strokeWidth={1.5} />
+                Retry loading
+              </button>
+            )}
+          </div>
+        ) : mode === "rich" ? (
           <EditorContent editor={editor} className="fr-prose min-h-[340px]" />
         ) : (
           <textarea
             aria-label="Raw Markdown source"
             value={markdown}
+            readOnly={!canEdit}
             onChange={(e) => {
-              setMarkdown(e.target.value);
+              if (!canEditRef.current) return;
+              const next = e.target.value;
+              editVersionRef.current = nextDraftEditGeneration(
+                path,
+                expectedFileId,
+              );
+              latestDraftRef.current = {
+                ...latestDraftRef.current,
+                markdown: next,
+                dirty: true,
+              };
+              setMarkdown(next);
               setDirty(true);
             }}
             spellCheck={false}

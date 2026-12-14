@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::models::{
-    CreateTalkRoomRequest, TalkCapabilities, TalkFileReference, TalkMessage, TalkMessagesPage,
-    TalkParentMessage, TalkRoom, TalkRoomType, TalkRoomsPage,
+    CreateTalkRoomRequest, ShareTalkFileReferenceRequest, TalkCapabilities, TalkFileReference,
+    TalkMessage, TalkMessagesPage, TalkParentMessage, TalkRoom, TalkRoomType, TalkRoomsPage,
 };
 
 pub const MAX_ATTACHMENT_UPLOAD_BYTES: usize = 50 * 1024 * 1024; // 50 MiB
@@ -139,6 +139,67 @@ fn extract_ocs_message(body: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn extract_ocs_error_code(body: &str) -> Option<String> {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v["ocs"]["data"]["error"].as_str().map(ToOwned::to_owned))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn format_ocs_diagnostic(status: StatusCode, body: &str) -> String {
+    let meta_msg = extract_ocs_message(body);
+    let data_err = extract_ocs_error_code(body);
+    match (meta_msg, data_err) {
+        (Some(msg), Some(code)) => {
+            format!("HTTP {} (message={msg}, error={code})", status.as_u16())
+        }
+        (Some(msg), None) => format!("HTTP {} (message={msg})", status.as_u16()),
+        (None, Some(code)) => format!("HTTP {} (error={code})", status.as_u16()),
+        (None, None) => format!("HTTP {}", status.as_u16()),
+    }
+}
+
+/// Validates a positive base-10 Nextcloud file ID that fits in `u64`, returning its canonical
+/// decimal representation (rejecting empty strings, `"0"`, non-digits, and integer overflow).
+fn validate_positive_file_id(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(FrError::InvalidInput(
+            "This file does not have a valid numeric Nextcloud file ID and cannot be referenced directly."
+                .into(),
+        ));
+    }
+    let parsed = trimmed.parse::<u64>().map_err(|_| {
+        FrError::InvalidInput(
+            "This file does not have a valid numeric Nextcloud file ID and cannot be referenced directly."
+                .into(),
+        )
+    })?;
+    if parsed == 0 {
+        return Err(FrError::InvalidInput(
+            "This file does not have a valid numeric Nextcloud file ID and cannot be referenced directly."
+                .into(),
+        ));
+    }
+    Ok(parsed.to_string())
+}
+
+fn parse_mtime_unix_seconds(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(ts) = trimmed.parse::<i64>() {
+        return (ts >= 0).then(|| ts.to_string());
+    }
+    chrono::DateTime::parse_from_rfc3339(trimmed)
+        .ok()
+        .map(|dt| dt.timestamp())
+        .filter(|&ts| ts >= 0)
+        .map(|ts| ts.to_string())
+}
+
 impl TalkClient {
     pub fn new(http: reqwest::Client, creds: NextcloudCredentials) -> Self {
         Self { http, creds }
@@ -162,6 +223,7 @@ impl TalkClient {
             );
         }
         let server_hint = extract_ocs_message(body);
+        let error_code = extract_ocs_error_code(body);
         match status {
             StatusCode::UNAUTHORIZED => FrError::AuthRequired(
                 "Your Nextcloud session expired. Please sign in again.".into(),
@@ -169,10 +231,21 @@ impl TalkClient {
             StatusCode::FORBIDDEN => FrError::PermissionDenied(server_hint.unwrap_or_else(|| {
                 "You don't have permission to perform this action in Nextcloud Talk.".into()
             })),
-            StatusCode::BAD_REQUEST => FrError::InvalidInput(
-                server_hint
-                    .unwrap_or_else(|| "Nextcloud Talk could not process that request.".into()),
-            ),
+            StatusCode::BAD_REQUEST => {
+                // Prefer known structured `ocs.data.error` mappings over raw server messages so
+                // technical backend text never leaks into primary UI copy or MCP tool errors.
+                let friendly = match error_code.as_deref() {
+                    Some("object") => "Nextcloud Talk rejected this file reference. Some conversations (such as bridged rooms) do not support linked files.".into(),
+                    Some("link") => "Nextcloud Talk rejected the file link because it did not match a trusted server domain.".into(),
+                    Some("message") => "Nextcloud Talk could not post this message right now.".into(),
+                    _ => "Nextcloud Talk could not process that request.".into(),
+                };
+                let diag = format_ocs_diagnostic(status, body);
+                FrError::RemoteRejected {
+                    message: friendly,
+                    details: Some(diag),
+                }
+            }
             StatusCode::NOT_FOUND => {
                 FrError::NotFound("This conversation or message was not found on Nextcloud.".into())
             }
@@ -267,8 +340,7 @@ impl TalkClient {
 
         Ok(TalkCapabilities {
             enabled: true,
-            rich_object_sharing: has_feature("rich-object-sharing")
-                || has_feature("rich-object-list-media"),
+            rich_object_sharing: has_feature("rich-object-sharing"),
             reactions_supported: has_feature("reactions"),
             edit_messages_supported: has_feature("edit-messages"),
             delete_messages_supported: has_feature("delete-messages"),
@@ -680,26 +752,81 @@ impl TalkClient {
     /// **Flow A2 (default per Plan 06 Decision ③):** shares a pure file-ID reference into a Talk
     /// conversation (`POST /v1/chat/{token}/share`, `objectType: "file"`) with **zero copies**
     /// and **no share-granting** (access control remains enforced by Nextcloud).
+    ///
+    /// Populates `metaData` with all required `OCP\RichObjectStrings\Definitions['file']` keys
+    /// (`name`, slashless `path`) and optional fields (`link`, `size`, `mimetype`, `etag`, `mtime`)
+    /// encoded strictly as JSON strings as enforced by `OC\RichObjectStrings\Validator`.
     pub async fn share_file_reference(
         &self,
-        token: &str,
-        file_id: &str,
-        reference_id: Option<&str>,
+        req: &ShareTalkFileReferenceRequest,
     ) -> Result<TalkMessage> {
-        let token = validate_room_token(token)?;
-        let clean_id = file_id.trim();
-        if clean_id.is_empty() || !clean_id.chars().all(|c| c.is_ascii_digit()) {
+        let token = validate_room_token(&req.token)?;
+        let clean_id = validate_positive_file_id(&req.file_id)?;
+
+        let cloud_path = CloudPath::parse(&req.path)?;
+        if cloud_path.is_root() {
             return Err(FrError::InvalidInput(
-                "This file does not have a numeric Nextcloud file ID and cannot be referenced directly."
-                    .into(),
+                "Cannot reference the root folder as a file.".into(),
             ));
         }
+
+        let trimmed_name = req.name.trim();
+        let effective_name = if trimmed_name.is_empty() {
+            cloud_path.file_name().unwrap_or("")
+        } else {
+            trimmed_name
+        };
+        if effective_name.is_empty() {
+            return Err(FrError::InvalidInput(
+                "This file is missing a name and cannot be referenced.".into(),
+            ));
+        }
+
+        // Nextcloud `OCP\RichObjectStrings\Definitions['file']['parameters']['path']` expects
+        // the full user-relative path without a leading slash (e.g. `CAD/wing_mount.sldprt`),
+        // and `OC\RichObjectStrings\Validator` requires every metadata value to be a string.
+        let rel_path = cloud_path.as_str().trim_start_matches('/');
+        let file_link = format!(
+            "{}/index.php/f/{clean_id}",
+            self.creds.server_url.trim_end_matches('/')
+        );
+
+        let mut meta: BTreeMap<String, String> = BTreeMap::new();
+        meta.insert("name".into(), effective_name.to_owned());
+        meta.insert("path".into(), rel_path.to_owned());
+        meta.insert("link".into(), file_link);
+        if let Some(size) = req.size {
+            meta.insert("size".into(), size.to_string());
+        }
+        if let Some(mime) = req
+            .mime_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            meta.insert("mimetype".into(), mime.to_owned());
+        }
+        if let Some(etag) = req.etag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            meta.insert("etag".into(), etag.to_owned());
+        }
+        if let Some(raw_mtime) = req
+            .modified_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(epoch_str) = parse_mtime_unix_seconds(raw_mtime)
+        {
+            meta.insert("mtime".into(), epoch_str);
+        }
+        let meta_json = serde_json::to_string(&meta)?;
 
         let url = format!(
             "{}/ocs/v2.php/apps/spreed/api/v1/chat/{token}/share?format=json",
             self.creds.server_url
         );
-        let ref_id = reference_id
+        let ref_id = req
+            .reference_id
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
@@ -709,7 +836,7 @@ impl TalkClient {
             "objectType": "file",
             "objectId": clean_id,
             "referenceId": ref_id,
-            "metaData": "{}",
+            "metaData": meta_json,
         });
 
         let resp = self
@@ -1077,8 +1204,28 @@ mod tests {
             .await;
 
         // Pure file-ID reference (Flow A2: zero copies, no share grant).
+        // Real Nextcloud Talk (`ChatController::shareObjectToChat`) validates `metaData` via
+        // `OC\RichObjectStrings\Validator` (requiring `name`, slashless `path`, all-string values)
+        // and returns the message under `messageParameters.object` with `{object}` placeholder.
+        let expected_link = format!("{}/index.php/f/9981", server.uri());
+        let expected_meta = serde_json::to_string(&BTreeMap::from([
+            ("etag", "abc123"),
+            ("link", expected_link.as_str()),
+            ("mimetype", "application/octet-stream"),
+            ("mtime", "1700000000"),
+            ("name", "wing_mount.sldprt"),
+            ("path", "CAD/wing_mount.sldprt"),
+            ("size", "524288"),
+        ]))
+        .unwrap();
+
         Mock::given(method("POST"))
             .and(path("/ocs/v2.php/apps/spreed/api/v1/chat/team-eng/share"))
+            .and(wiremock::matchers::body_partial_json(json!({
+                "objectType": "file",
+                "objectId": "9981",
+                "metaData": expected_meta,
+            })))
             .respond_with(ResponseTemplate::new(201).set_body_json(json!({
                 "ocs": {
                     "data": {
@@ -1088,16 +1235,16 @@ mod tests {
                         "actorId": "alice",
                         "actorDisplayName": "Alice",
                         "timestamp": 1700000200,
-                        "message": "{file}",
+                        "message": "{object}",
                         "messageParameters": {
-                            "file": {
+                            "object": {
                                 "type": "file",
                                 "id": "9981",
                                 "name": "wing_mount.sldprt",
-                                "path": "/CAD/wing_mount.sldprt",
+                                "path": "CAD/wing_mount.sldprt",
                                 "mimetype": "application/octet-stream",
-                                "size": 524288,
-                                "link": "https://cloud.example/f/9981"
+                                "size": "524288",
+                                "link": expected_link
                             }
                         },
                         "messageType": "comment",
@@ -1130,7 +1277,17 @@ mod tests {
         assert_eq!(poll.last_given, Some(105));
 
         let shared = client
-            .share_file_reference("team-eng", "9981", None)
+            .share_file_reference(&ShareTalkFileReferenceRequest {
+                token: "team-eng".into(),
+                file_id: "9981".into(),
+                name: "wing_mount.sldprt".into(),
+                path: "/CAD/wing_mount.sldprt".into(),
+                size: Some(524_288),
+                mime_type: Some("application/octet-stream".into()),
+                etag: Some("abc123".into()),
+                modified_at: Some("2023-11-14T22:13:20Z".into()),
+                reference_id: None,
+            })
             .await
             .unwrap();
         assert_eq!(shared.id, 106);
@@ -1138,14 +1295,53 @@ mod tests {
         let file_ref = shared.file_reference.unwrap();
         assert_eq!(file_ref.file_id, "9981");
         assert_eq!(file_ref.path.as_deref(), Some("/CAD/wing_mount.sldprt"));
+        assert_eq!(file_ref.size, Some(524_288));
+        assert_eq!(file_ref.link.as_deref(), Some(expected_link.as_str()));
 
         // Non-numeric file ID (such as a fallback path) must be rejected.
         assert!(
             client
-                .share_file_reference("team-eng", "/CAD/wing_mount.sldprt", None)
+                .share_file_reference(&ShareTalkFileReferenceRequest {
+                    token: "team-eng".into(),
+                    file_id: "/CAD/wing_mount.sldprt".into(),
+                    name: "wing_mount.sldprt".into(),
+                    path: "/CAD/wing_mount.sldprt".into(),
+                    size: None,
+                    mime_type: None,
+                    etag: None,
+                    modified_at: None,
+                    reference_id: None,
+                })
                 .await
                 .is_err()
         );
+
+        // Root path, zero ID, and overflowing numeric IDs must be rejected before hitting the server.
+        for (bad_id, bad_path) in [
+            ("9981", "/"),
+            ("0", "/CAD/wing_mount.sldprt"),
+            ("00000000", "/CAD/wing_mount.sldprt"),
+            ("99999999999999999999999999999999", "/CAD/wing_mount.sldprt"),
+            ("123garbage", "/CAD/wing_mount.sldprt"),
+        ] {
+            assert!(
+                client
+                    .share_file_reference(&ShareTalkFileReferenceRequest {
+                        token: "team-eng".into(),
+                        file_id: bad_id.into(),
+                        name: "wing_mount.sldprt".into(),
+                        path: bad_path.into(),
+                        size: None,
+                        mime_type: None,
+                        etag: None,
+                        modified_at: None,
+                        reference_id: None,
+                    })
+                    .await
+                    .is_err(),
+                "expected rejection for id={bad_id}, path={bad_path}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1266,5 +1462,79 @@ mod tests {
         assert!(
             matches!(client.send_message("maint", "hi", None, None).await, Err(FrError::Network(m)) if m.contains("talk_maintenance"))
         );
+
+        // HTTP 400 with technical `ocs.meta.message` containing ` | ` and `ocs.data.error = "object"`
+        // must keep primary `message` / `Display` non-technical while preserving exact server
+        // diagnostics structurally in `details`.
+        Mock::given(method("POST"))
+            .and(path("/ocs/v2.php/apps/spreed/api/v1/chat/matrix/share"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "ocs": {
+                    "meta": {
+                        "status": "failure",
+                        "statuscode": 400,
+                        "message": "InvalidObjectExeption | missing keys | raw detail"
+                    },
+                    "data": { "error": "object" }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let bad_ref = client
+            .share_file_reference(&ShareTalkFileReferenceRequest {
+                token: "matrix".into(),
+                file_id: "9981".into(),
+                name: "part.sldprt".into(),
+                path: "/CAD/part.sldprt".into(),
+                size: None,
+                mime_type: None,
+                etag: None,
+                modified_at: None,
+                reference_id: None,
+            })
+            .await;
+        match bad_ref {
+            Err(err @ FrError::RemoteRejected { .. }) => {
+                // MCP / Display output stays clean and non-technical without delimiter artifacts.
+                let display = err.to_string();
+                assert!(display.contains("Nextcloud Talk rejected this file reference"));
+                assert!(!display.contains("InvalidObjectExeption"));
+                assert!(!display.contains(" | "));
+                if let FrError::RemoteRejected { details, .. } = err {
+                    let diag = details.expect("diagnostic details present");
+                    assert!(diag.contains("HTTP 400"));
+                    assert!(diag.contains("InvalidObjectExeption | missing keys | raw detail"));
+                    assert!(diag.contains("error=object"));
+                }
+            }
+            other => panic!("expected FrError::RemoteRejected, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn rich_object_sharing_capability_requires_explicit_feature() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/ocs/v1.php/cloud/capabilities"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ocs": {
+                    "data": {
+                        "capabilities": {
+                            "spreed": {
+                                "features": ["rich-object-list-media"],
+                                "config": {}
+                            }
+                        }
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let client = test_client(server.uri());
+        let caps = client.fetch_capabilities().await.unwrap();
+        assert!(caps.enabled);
+        assert!(!caps.rich_object_sharing);
     }
 }

@@ -38,6 +38,14 @@ pub enum FrError {
     #[error("network error: {0}")]
     Network(String),
 
+    /// Remote service rejected a request with a non-technical summary plus optional
+    /// technical diagnostics (e.g. HTTP status / server error code) kept out of primary UI text.
+    #[error("{message}")]
+    RemoteRejected {
+        message: String,
+        details: Option<String>,
+    },
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -135,6 +143,15 @@ impl From<FrError> for UserFacingError {
                 message: "Check your internet connection or server address and try again.".into(),
                 recovery_hint: Some("Verify your Nextcloud server URL in Settings.".into()),
                 technical_details: Some(err.to_string()),
+            },
+            FrError::RemoteRejected { message, details } => Self {
+                code: "remote_rejected".into(),
+                title: "Nextcloud couldn't complete that action".into(),
+                message: message.clone(),
+                recovery_hint: Some(
+                    "Try again, or expand technical details if the problem persists.".into(),
+                ),
+                technical_details: details.clone(),
             },
             FrError::Io(_) | FrError::Serialization(_) | FrError::Other(_) => Self {
                 code: "unexpected".into(),

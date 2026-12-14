@@ -23,15 +23,15 @@ export const commands = {
 	uploadFileBase64: (path: string, dataBase64: string, overwrite: boolean, options?: InvokeOptions) => __TAURI_INVOKE<Etag>("upload_file_base64", { path, dataBase64, overwrite }, options),
 	togglePinFolder: (folderPath: string, options?: InvokeOptions) => __TAURI_INVOKE<WorkspaceOverview_Serialize>("toggle_pin_folder", { folderPath }, options),
 	createMarkdownFile: (path: string, content: string, options?: InvokeOptions) => __TAURI_INVOKE<SaveMarkdownResponse>("create_markdown_file", { path, content }, options),
-	readMarkdownFile: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<MarkdownDocument_Serialize>("read_markdown_file", { path }, options),
-	saveMarkdownFile: (path: string, content: string, expectedEtag: Etag | null, forceOverwrite: boolean, options?: InvokeOptions) => __TAURI_INVOKE<SaveMarkdownResponse>("save_markdown_file", { path, content, expectedEtag, forceOverwrite }, options),
-	saveMarkdownCopy: (originalPath: string, content: string, options?: InvokeOptions) => __TAURI_INVOKE<SaveMarkdownResponse>("save_markdown_copy", { originalPath, content }, options),
-	saveMarkdownDraft: (path: string, content: string, baseEtag: Etag | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("save_markdown_draft", { path, content, baseEtag }, options),
-	discardMarkdownDraft: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("discard_markdown_draft", { path }, options),
-	getFilePreview: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<FilePreviewPayload_Serialize>("get_file_preview", { path }, options),
+	readMarkdownFile: (path: string, expectedFileId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<MarkdownDocument_Serialize>("read_markdown_file", { path, expectedFileId }, options),
+	saveMarkdownFile: (path: string, content: string, expectedEtag: Etag | null, forceOverwrite: boolean, expectedFileId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<SaveMarkdownResponse>("save_markdown_file", { path, content, expectedEtag, forceOverwrite, expectedFileId }, options),
+	saveMarkdownCopy: (originalPath: string, content: string, expectedFileId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<SaveMarkdownResponse>("save_markdown_copy", { originalPath, content, expectedFileId }, options),
+	saveMarkdownDraft: (path: string, content: string, baseEtag: Etag | null, expectedFileId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("save_markdown_draft", { path, content, baseEtag, expectedFileId }, options),
+	discardMarkdownDraft: (path: string, expectedFileId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("discard_markdown_draft", { path, expectedFileId }, options),
+	getFilePreview: (path: string, expectedFileId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<FilePreviewPayload_Serialize>("get_file_preview", { path, expectedFileId }, options),
 	getFileThumbnail: (fileId: string, width: number, height: number, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("get_file_thumbnail", { fileId, width, height }, options),
 	getMediaProxyUrl: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("get_media_proxy_url", { path }, options),
-	openFileInNativeApp: (path: string, allowExecutable: boolean, options?: InvokeOptions) => __TAURI_INVOKE<string>("open_file_in_native_app", { path, allowExecutable }, options),
+	openFileInNativeApp: (path: string, allowExecutable: boolean, expectedFileId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<string>("open_file_in_native_app", { path, allowExecutable, expectedFileId }, options),
 	getMcpServerStatus: (options?: InvokeOptions) => __TAURI_INVOKE<McpServerStatus_Serialize>("get_mcp_server_status", undefined, options),
 	configureMcpServer: (input: ConfigureMcpServerRequest, options?: InvokeOptions) => __TAURI_INVOKE<ConfigureMcpServerResponse_Serialize>("configure_mcp_server", { input }, options),
 	/**
@@ -80,7 +80,12 @@ export const commands = {
 	deleteTalkMessage: (token: string, messageId: number | null, options?: InvokeOptions) => __TAURI_INVOKE<TalkMessage_Serialize>("delete_talk_message", { token, messageId }, options),
 	markTalkRead: (token: string, lastReadMessageId: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("mark_talk_read", { token, lastReadMessageId }, options),
 	toggleTalkReaction: (token: string, messageId: number | null, reaction: string, add: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("toggle_talk_reaction", { token, messageId, reaction, add }, options),
-	shareTalkFileReference: (token: string, fileId: string, options?: InvokeOptions) => __TAURI_INVOKE<TalkMessage_Serialize>("share_talk_file_reference", { token, fileId }, options),
+	shareTalkFileReference: (input: ShareTalkFileReferenceRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<TalkMessage_Serialize>("share_talk_file_reference", { input }, options),
+	/**
+	 *  Resolves a Talk file reference by its numeric Nextcloud file ID before previewing or editing,
+	 *  ensuring recipients never open an unrelated local file that happens to share the sender's path.
+	 */
+	resolveTalkFileReference: (fileId: string, hintPath: string | null, options?: InvokeOptions) => __TAURI_INVOKE<FileItemView_Serialize>("resolve_talk_file_reference", { fileId, hintPath }, options),
 	uploadTalkAttachmentBase64: (token: string, roomDisplayName: string, fileName: string, dataBase64: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("upload_talk_attachment_base64", { token, roomDisplayName, fileName, dataBase64 }, options),
 	getTalkDraft: (token: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("get_talk_draft", { token }, options),
 	saveTalkDraft: (token: string, text: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("save_talk_draft", { token, text }, options),
@@ -825,6 +830,37 @@ export type SendTalkMessageRequest_Serialize = {
 	token: string,
 	message: string,
 	replyTo: number | null,
+	referenceId: string | null,
+};
+
+/**  Request payload to reference an existing Nextcloud file in a Talk conversation (zero copies). */
+export type ShareTalkFileReferenceRequest = ShareTalkFileReferenceRequest_Serialize | ShareTalkFileReferenceRequest_Deserialize;
+
+/**  Request payload to reference an existing Nextcloud file in a Talk conversation (zero copies). */
+export type ShareTalkFileReferenceRequest_Deserialize = {
+	token: string,
+	fileId: string,
+	name: string,
+	path: string,
+	size?: number | null,
+	mimeType?: string | null,
+	etag?: string | null,
+	/**  Optional RFC 3339 timestamp (as returned by `FileEntry::modified_at`) or Unix epoch seconds. */
+	modifiedAt?: string | null,
+	referenceId?: string | null,
+};
+
+/**  Request payload to reference an existing Nextcloud file in a Talk conversation (zero copies). */
+export type ShareTalkFileReferenceRequest_Serialize = {
+	token: string,
+	fileId: string,
+	name: string,
+	path: string,
+	size: number | null,
+	mimeType: string | null,
+	etag: string | null,
+	/**  Optional RFC 3339 timestamp (as returned by `FileEntry::modified_at`) or Unix epoch seconds. */
+	modifiedAt: string | null,
 	referenceId: string | null,
 };
 

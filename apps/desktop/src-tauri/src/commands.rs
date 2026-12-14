@@ -32,8 +32,9 @@ use fr_slicer::{
 };
 use fr_storage::{CloudPath, Etag};
 use fr_talk::{
-    CreateTalkRoomRequest, MAX_ATTACHMENT_UPLOAD_BYTES, SendTalkMessageRequest, TalkCapabilities,
-    TalkMessage, TalkMessagesPage, TalkRoom, TalkRoomsPage, validate_room_token,
+    CreateTalkRoomRequest, MAX_ATTACHMENT_UPLOAD_BYTES, SendTalkMessageRequest,
+    ShareTalkFileReferenceRequest, TalkCapabilities, TalkMessage, TalkMessagesPage, TalkRoom,
+    TalkRoomsPage, validate_room_token,
 };
 use fr_workflows::{WorkflowDefinition, WorkflowRunRecord, WorkflowSyncReport};
 use serde::{Deserialize, Serialize};
@@ -731,21 +732,25 @@ pub async fn create_markdown_file(
 pub async fn read_markdown_file(
     state: State<'_, AppState>,
     path: String,
+    expected_file_id: Option<String>,
 ) -> Result<MarkdownDocument, UserFacingError> {
     let (service, account_scope) = require_authenticated_files_service(&state)?;
     let (cloud_path, content, etag) = service
-        .read_markdown(&path)
+        .read_markdown_with_expected_id(&path, expected_file_id.as_deref())
         .await
         .map_err(UserFacingError::from)?;
 
     let draft = if let Some(ref cache) = state.cache {
         let cache = cache.clone();
         let p = cloud_path.clone();
-        tokio::task::spawn_blocking(move || cache.get_markdown_draft(&account_scope, &p))
-            .await
-            .ok()
-            .and_then(|res| res.ok())
-            .flatten()
+        let file_id_scope = expected_file_id.clone();
+        tokio::task::spawn_blocking(move || {
+            cache.get_markdown_draft_scoped(&account_scope, &p, file_id_scope.as_deref())
+        })
+        .await
+        .ok()
+        .and_then(|res| res.ok())
+        .flatten()
     } else {
         None
     };
@@ -768,6 +773,7 @@ pub async fn save_markdown_file(
     content: String,
     expected_etag: Option<Etag>,
     force_overwrite: bool,
+    expected_file_id: Option<String>,
 ) -> Result<SaveMarkdownResponse, UserFacingError> {
     let (service, account_scope) = require_authenticated_files_service(&state)?;
     let cloud_path = CloudPath::parse(&path).map_err(UserFacingError::from)?;
@@ -785,7 +791,12 @@ pub async fn save_markdown_file(
 
     let save_started_at_ms = Utc::now().timestamp_millis();
     let new_etag = service
-        .write_markdown(cloud_path.as_str(), &content, etag_arg)
+        .write_markdown_with_expected_id(
+            cloud_path.as_str(),
+            &content,
+            etag_arg,
+            expected_file_id.as_deref(),
+        )
         .await
         .map_err(UserFacingError::from)?;
 
@@ -793,11 +804,18 @@ pub async fn save_markdown_file(
         let cache = cache.clone();
         let p = cloud_path.clone();
         let saved_snapshot = content.clone();
+        let file_id_scope = expected_file_id.clone();
+        let prev_etag_for_rebase = etag_arg.cloned();
+        let next_etag_for_rebase = new_etag.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            cache.delete_markdown_draft_if_not_newer(
+            cache.reconcile_markdown_draft_after_save(
                 &account_scope,
                 &p,
+                file_id_scope.as_deref(),
                 &saved_snapshot,
+                prev_etag_for_rebase
+                    .as_ref()
+                    .map(|prev| (prev, &next_etag_for_rebase)),
                 save_started_at_ms,
             )
         })
@@ -822,6 +840,7 @@ pub async fn save_markdown_copy(
     state: State<'_, AppState>,
     original_path: String,
     content: String,
+    expected_file_id: Option<String>,
 ) -> Result<SaveMarkdownResponse, UserFacingError> {
     let (service, account_scope) = require_authenticated_files_service(&state)?;
     let save_started_at_ms = Utc::now().timestamp_millis();
@@ -835,10 +854,12 @@ pub async fn save_markdown_copy(
     {
         let cache = cache.clone();
         let saved_snapshot = content.clone();
+        let file_id_scope = expected_file_id.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            cache.delete_markdown_draft_if_not_newer(
+            cache.delete_markdown_draft_if_not_newer_scoped(
                 &account_scope,
                 &orig,
+                file_id_scope.as_deref(),
                 &saved_snapshot,
                 save_started_at_ms,
             )
@@ -864,17 +885,30 @@ pub async fn save_markdown_draft(
     path: String,
     content: String,
     base_etag: Option<Etag>,
+    expected_file_id: Option<String>,
 ) -> Result<(), UserFacingError> {
     let account_scope = state
         .require_active_account_scope()
         .map_err(UserFacingError::from)?;
     let cloud_path = CloudPath::parse(&path).map_err(UserFacingError::from)?;
     let Some(ref cache) = state.cache else {
-        return Ok(());
+        return Err(UserFacingError {
+            code: "draft_storage_unavailable".into(),
+            title: "Local draft storage unavailable".into(),
+            message: "Your changes could not be saved to a local draft.".into(),
+            recovery_hint: Some("Use \"Save copy\" to preserve your edits on Nextcloud.".into()),
+            technical_details: Some("Local cache store is not initialized.".into()),
+        });
     };
     let cache = cache.clone();
     tokio::task::spawn_blocking(move || {
-        cache.save_markdown_draft(&account_scope, &cloud_path, &content, base_etag.as_ref())
+        cache.save_markdown_draft_scoped(
+            &account_scope,
+            &cloud_path,
+            expected_file_id.as_deref(),
+            &content,
+            base_etag.as_ref(),
+        )
     })
     .await
     .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
@@ -886,6 +920,7 @@ pub async fn save_markdown_draft(
 pub async fn discard_markdown_draft(
     state: State<'_, AppState>,
     path: String,
+    expected_file_id: Option<String>,
 ) -> Result<(), UserFacingError> {
     let account_scope = state
         .require_active_account_scope()
@@ -895,10 +930,12 @@ pub async fn discard_markdown_draft(
         return Ok(());
     };
     let cache = cache.clone();
-    tokio::task::spawn_blocking(move || cache.delete_markdown_draft(&account_scope, &cloud_path))
-        .await
-        .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
-        .map_err(UserFacingError::from)
+    tokio::task::spawn_blocking(move || {
+        cache.delete_markdown_draft_scoped(&account_scope, &cloud_path, expected_file_id.as_deref())
+    })
+    .await
+    .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
+    .map_err(UserFacingError::from)
 }
 
 #[tauri::command]
@@ -906,15 +943,20 @@ pub async fn discard_markdown_draft(
 pub async fn get_file_preview(
     state: State<'_, AppState>,
     path: String,
+    expected_file_id: Option<String>,
 ) -> Result<FilePreviewPayload, UserFacingError> {
     let service = require_files_service(&state)?;
     let proxy = state.current_media_proxy();
     service
-        .build_preview(&path, move |cloud_path, transcode_png| {
-            proxy
-                .as_ref()
-                .map(|p| p.media_url(cloud_path, transcode_png))
-        })
+        .build_preview_with_expected_id(
+            &path,
+            expected_file_id.as_deref(),
+            move |cloud_path, transcode_png, pin_file_id, pin_etag| {
+                proxy.as_ref().map(|p| {
+                    p.media_url_with_identity(cloud_path, transcode_png, pin_file_id, pin_etag)
+                })
+            },
+        )
         .await
         .map_err(UserFacingError::from)
 }
@@ -1067,6 +1109,7 @@ pub async fn open_file_in_native_app(
     state: State<'_, AppState>,
     path: String,
     allow_executable: bool,
+    expected_file_id: Option<String>,
 ) -> Result<String, UserFacingError> {
     let service = require_files_service(&state)?;
     let cloud_path = CloudPath::parse(&path).map_err(UserFacingError::from)?;
@@ -1094,11 +1137,21 @@ pub async fn open_file_in_native_app(
     let safe_file_name =
         sanitize_native_open_filename(&file_name).map_err(UserFacingError::from)?;
 
-    let meta = service
-        .storage()
-        .stat(&cloud_path)
+    let (meta, verified_etag) = match service
+        .verify_expected_file_id(&cloud_path, expected_file_id.as_deref())
         .await
-        .map_err(UserFacingError::from)?;
+        .map_err(UserFacingError::from)?
+    {
+        Some((verified, etag)) => (verified, Some(etag)),
+        None => (
+            service
+                .storage()
+                .stat(&cloud_path)
+                .await
+                .map_err(UserFacingError::from)?,
+            None,
+        ),
+    };
     if meta.size > MAX_NATIVE_OPEN_BYTES {
         return Err(UserFacingError {
             code: "file_too_large".into(),
@@ -1109,11 +1162,36 @@ pub async fn open_file_in_native_app(
         });
     }
 
-    let (bytes, etag) = service
-        .storage()
-        .read(&cloud_path)
-        .await
-        .map_err(UserFacingError::from)?;
+    let (bytes, etag) = match verified_etag {
+        Some(ref expected_etag) => match service
+            .storage()
+            .read_if_match(&cloud_path, expected_etag)
+            .await
+        {
+            Ok(res) => res,
+            Err(FrError::Conflict {
+                path: p,
+                expected,
+                actual,
+            }) => {
+                service
+                    .verify_expected_file_id(&cloud_path, expected_file_id.as_deref())
+                    .await
+                    .map_err(UserFacingError::from)?;
+                return Err(UserFacingError::from(FrError::Conflict {
+                    path: p,
+                    expected,
+                    actual,
+                }));
+            }
+            Err(other) => return Err(UserFacingError::from(other)),
+        },
+        None => service
+            .storage()
+            .read(&cloud_path)
+            .await
+            .map_err(UserFacingError::from)?,
+    };
 
     let safe_etag: String = etag
         .as_str()
@@ -2286,6 +2364,15 @@ fn talk_error_to_user_facing(err: FrError) -> UserFacingError {
                 technical_details: Some(msg.clone()),
             }
         }
+        FrError::RemoteRejected { message, details } => UserFacingError {
+            code: "talk_bad_request".into(),
+            title: "Nextcloud Talk couldn't complete that action".into(),
+            message: message.clone(),
+            recovery_hint: Some(
+                "Try again, or expand technical details if the problem persists.".into(),
+            ),
+            technical_details: details.clone(),
+        },
         _ => UserFacingError::from(err),
     }
 }
@@ -2413,6 +2500,9 @@ pub async fn get_talk_messages(
     before_message_id: Option<f64>,
     limit: u32,
 ) -> Result<TalkMessagesPage, UserFacingError> {
+    let token = validate_room_token(&token)
+        .map_err(talk_error_to_user_facing)?
+        .to_owned();
     let client = state.talk_client().map_err(talk_error_to_user_facing)?;
     let scope = state
         .require_active_account_scope()
@@ -2457,13 +2547,16 @@ pub async fn send_talk_message(
     state: State<'_, AppState>,
     input: SendTalkMessageRequest,
 ) -> Result<TalkMessage, UserFacingError> {
+    let tok = validate_room_token(&input.token)
+        .map_err(talk_error_to_user_facing)?
+        .to_owned();
     let client = state.talk_client().map_err(talk_error_to_user_facing)?;
     let scope = state
         .require_active_account_scope()
         .map_err(talk_error_to_user_facing)?;
     let sent = client
         .send_message(
-            &input.token,
+            &tok,
             &input.message,
             input.reply_to,
             input.reference_id.as_deref(),
@@ -2471,7 +2564,6 @@ pub async fn send_talk_message(
         .await
         .map_err(talk_error_to_user_facing)?;
     let cache = state.talk_cache.clone();
-    let tok = input.token;
     let msg_clone = sent.clone();
     let _ = tokio::task::spawn_blocking(move || {
         let _ = cache.put_messages(&scope, &tok, &[msg_clone]);
@@ -2489,17 +2581,19 @@ pub async fn edit_talk_message(
     message_id: f64,
     message: String,
 ) -> Result<TalkMessage, UserFacingError> {
+    let tok = validate_room_token(&token)
+        .map_err(talk_error_to_user_facing)?
+        .to_owned();
     let client = state.talk_client().map_err(talk_error_to_user_facing)?;
     let scope = state
         .require_active_account_scope()
         .map_err(talk_error_to_user_facing)?;
     let id = f64_to_i64_id(message_id)?;
     let edited = client
-        .edit_message(&token, id, &message)
+        .edit_message(&tok, id, &message)
         .await
         .map_err(talk_error_to_user_facing)?;
     let cache = state.talk_cache.clone();
-    let tok = token;
     let msg_clone = edited.clone();
     let _ =
         tokio::task::spawn_blocking(move || cache.put_messages(&scope, &tok, &[msg_clone])).await;
@@ -2513,17 +2607,19 @@ pub async fn delete_talk_message(
     token: String,
     message_id: f64,
 ) -> Result<TalkMessage, UserFacingError> {
+    let tok = validate_room_token(&token)
+        .map_err(talk_error_to_user_facing)?
+        .to_owned();
     let client = state.talk_client().map_err(talk_error_to_user_facing)?;
     let scope = state
         .require_active_account_scope()
         .map_err(talk_error_to_user_facing)?;
     let id = f64_to_i64_id(message_id)?;
     let deleted = client
-        .delete_message(&token, id)
+        .delete_message(&tok, id)
         .await
         .map_err(talk_error_to_user_facing)?;
     let cache = state.talk_cache.clone();
-    let tok = token;
     let msg_clone = deleted.clone();
     let _ =
         tokio::task::spawn_blocking(move || cache.put_messages(&scope, &tok, &[msg_clone])).await;
@@ -2566,23 +2662,40 @@ pub async fn toggle_talk_reaction(
 #[specta::specta]
 pub async fn share_talk_file_reference(
     state: State<'_, AppState>,
-    token: String,
-    file_id: String,
+    input: ShareTalkFileReferenceRequest,
 ) -> Result<TalkMessage, UserFacingError> {
+    let tok = validate_room_token(&input.token)
+        .map_err(talk_error_to_user_facing)?
+        .to_owned();
     let client = state.talk_client().map_err(talk_error_to_user_facing)?;
     let scope = state
         .require_active_account_scope()
         .map_err(talk_error_to_user_facing)?;
     let sent = client
-        .share_file_reference(&token, &file_id, None)
+        .share_file_reference(&input)
         .await
         .map_err(talk_error_to_user_facing)?;
     let cache = state.talk_cache.clone();
-    let tok = token;
     let msg_clone = sent.clone();
     let _ =
         tokio::task::spawn_blocking(move || cache.put_messages(&scope, &tok, &[msg_clone])).await;
     Ok(sent)
+}
+
+/// Resolves a Talk file reference by its numeric Nextcloud file ID before previewing or editing,
+/// ensuring recipients never open an unrelated local file that happens to share the sender's path.
+#[tauri::command]
+#[specta::specta]
+pub async fn resolve_talk_file_reference(
+    state: State<'_, AppState>,
+    file_id: String,
+    hint_path: Option<String>,
+) -> Result<FileItemView, UserFacingError> {
+    let service = require_files_service(&state)?;
+    service
+        .resolve_file_reference(&file_id, hint_path.as_deref())
+        .await
+        .map_err(UserFacingError::from)
 }
 
 #[tauri::command]
@@ -2648,7 +2761,9 @@ pub async fn get_talk_draft(
     state: State<'_, AppState>,
     token: String,
 ) -> Result<Option<String>, UserFacingError> {
-    validate_room_token(&token).map_err(UserFacingError::from)?;
+    let token = validate_room_token(&token)
+        .map_err(talk_error_to_user_facing)?
+        .to_owned();
     let scope = state
         .require_active_account_scope()
         .map_err(UserFacingError::from)?;
@@ -2666,7 +2781,9 @@ pub async fn save_talk_draft(
     token: String,
     text: String,
 ) -> Result<(), UserFacingError> {
-    validate_room_token(&token).map_err(UserFacingError::from)?;
+    let token = validate_room_token(&token)
+        .map_err(talk_error_to_user_facing)?
+        .to_owned();
     let scope = state
         .require_active_account_scope()
         .map_err(UserFacingError::from)?;
@@ -2687,7 +2804,9 @@ pub async fn start_talk_polling(
     token: String,
     last_known_message_id: Option<f64>,
 ) -> Result<(), UserFacingError> {
-    validate_room_token(&token).map_err(talk_error_to_user_facing)?;
+    let token = validate_room_token(&token)
+        .map_err(talk_error_to_user_facing)?
+        .to_owned();
     let client = state.talk_client().map_err(talk_error_to_user_facing)?;
     let scope = state
         .require_active_account_scope()
@@ -3731,5 +3850,19 @@ mod tests {
                 .ends_with("-setup.exe")
         );
         assert!(parsed["platforms"]["darwin-aarch64"]["signature"].is_string());
+    }
+
+    #[test]
+    fn talk_remote_rejected_keeps_primary_message_clean_and_preserves_details() {
+        let uf = talk_error_to_user_facing(FrError::RemoteRejected {
+            message: "Nextcloud Talk rejected this file reference.".into(),
+            details: Some("HTTP 400 (message=raw | detail | stack, error=object)".into()),
+        });
+        assert_eq!(uf.code, "talk_bad_request");
+        assert_eq!(uf.message, "Nextcloud Talk rejected this file reference.");
+        assert_eq!(
+            uf.technical_details.as_deref(),
+            Some("HTTP 400 (message=raw | detail | stack, error=object)")
+        );
     }
 }

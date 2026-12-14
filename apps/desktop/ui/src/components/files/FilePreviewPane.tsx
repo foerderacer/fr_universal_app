@@ -12,7 +12,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import type {
   FileItemView_Serialize,
   FilePreviewPayload_Serialize,
@@ -56,22 +56,31 @@ function ViewerFallback({ label }: { label: string }) {
 
 interface FilePreviewPaneProps {
   item: FileItemView_Serialize;
+  expectedFileId?: string | null;
   expanded: boolean;
   onToggleExpand: () => void;
   onClose: () => void;
   onRefreshFolder: () => void;
   onDirtyChange?: (dirty: boolean) => void;
-  onPreviewError?: (error: UserFacingError) => void;
+  onDraftPersistFailedChange?: (failed: boolean) => void;
+  onRegisterFlushDraft?: (flush: (() => Promise<boolean>) | null) => void;
+  onPreviewError?: (
+    error: UserFacingError,
+    sourceFileId?: string | null,
+  ) => void;
   onOpenInDocs?: (path: string) => void;
 }
 
 export function FilePreviewPane({
   item,
+  expectedFileId = null,
   expanded,
   onToggleExpand,
   onClose,
   onRefreshFolder,
   onDirtyChange,
+  onDraftPersistFailedChange,
+  onRegisterFlushDraft,
   onPreviewError,
   onOpenInDocs,
 }: FilePreviewPaneProps) {
@@ -86,17 +95,126 @@ export function FilePreviewPane({
   const [error, setError] = useState<UserFacingError | null>(null);
   const [imageZoom, setImageZoom] = useState(1);
   const [imageRotation, setImageRotation] = useState(0);
+  const [markdownDirty, setMarkdownDirty] = useState(false);
+  const [markdownDraftPersistFailed, setMarkdownDraftPersistFailed] =
+    useState(false);
+  const [confirmDiscardClose, setConfirmDiscardClose] = useState(false);
+  const [flushingCloseDraft, setFlushingCloseDraft] = useState(false);
 
   const isMarkdown = item.previewKind === "markdown";
   const onPreviewErrorRef = useRef(onPreviewError);
   onPreviewErrorRef.current = onPreviewError;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  onDirtyChangeRef.current = onDirtyChange;
+  const onDraftPersistFailedChangeRef = useRef(onDraftPersistFailedChange);
+  onDraftPersistFailedChangeRef.current = onDraftPersistFailedChange;
+  const onRegisterFlushDraftRef = useRef(onRegisterFlushDraft);
+  onRegisterFlushDraftRef.current = onRegisterFlushDraft;
+  const flushDraftRef = useRef<(() => Promise<boolean>) | null>(null);
+  const markdownDirtyRef = useRef(false);
+  const markdownDraftPersistFailedRef = useRef(false);
+  const confirmDiscardCloseRef = useRef(false);
+  confirmDiscardCloseRef.current = confirmDiscardClose;
+  const nativeOpenSeqRef = useRef(0);
+  const closeFlushSeqRef = useRef(0);
+
+  const cancelPendingClose = useCallback(() => {
+    closeFlushSeqRef.current += 1;
+    setConfirmDiscardClose(false);
+    setFlushingCloseDraft(false);
+  }, []);
+
+  const handleMarkdownDirtyChange = useCallback((dirty: boolean) => {
+    markdownDirtyRef.current = dirty;
+    setMarkdownDirty(dirty);
+    if (!dirty) {
+      closeFlushSeqRef.current += 1;
+      setConfirmDiscardClose(false);
+      setFlushingCloseDraft(false);
+    }
+    onDirtyChangeRef.current?.(dirty);
+  }, []);
+
+  const handleMarkdownDraftPersistFailedChange = useCallback(
+    (failed: boolean) => {
+      markdownDraftPersistFailedRef.current = failed;
+      setMarkdownDraftPersistFailed(failed);
+      onDraftPersistFailedChangeRef.current?.(failed);
+    },
+    [],
+  );
+
+  const handleRegisterFlushDraft = useCallback(
+    (flush: (() => Promise<boolean>) | null) => {
+      flushDraftRef.current = flush;
+      onRegisterFlushDraftRef.current?.(flush);
+    },
+    [],
+  );
+
+  const requestClose = () => {
+    const hostManagesCloseGuard = Boolean(
+      onDirtyChangeRef.current && onRegisterFlushDraftRef.current,
+    );
+    if (
+      isMarkdown &&
+      markdownDirtyRef.current &&
+      !hostManagesCloseGuard
+    ) {
+      setConfirmDiscardClose(true);
+      return;
+    }
+    onCloseRef.current();
+  };
+  const requestCloseRef = useRef(requestClose);
+  requestCloseRef.current = requestClose;
+
+  const handleConfirmClose = async () => {
+    const seq = ++closeFlushSeqRef.current;
+    if (markdownDraftPersistFailedRef.current) {
+      setConfirmDiscardClose(false);
+      setFlushingCloseDraft(false);
+      onCloseRef.current();
+      return;
+    }
+    const flush = flushDraftRef.current;
+    if (!flush) {
+      handleMarkdownDraftPersistFailedChange(true);
+      return;
+    }
+    setFlushingCloseDraft(true);
+    try {
+      const persisted = await flush();
+      if (closeFlushSeqRef.current !== seq) return;
+      if (persisted) {
+        setConfirmDiscardClose(false);
+        onCloseRef.current();
+      }
+    } finally {
+      if (closeFlushSeqRef.current === seq) {
+        setFlushingCloseDraft(false);
+      }
+    }
+  };
 
   // Consistently honor the advertised Esc shortcut in every module hosting FilePreviewPane (Files, Finance, Chat)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+      if (confirmDiscardCloseRef.current) {
+        e.preventDefault();
+        cancelPendingClose();
+        return;
+      }
+      if (
+        document.querySelector(
+          '[role="alert"][aria-label="Confirm leaving unsaved note"]',
+        )
+      ) {
+        return;
+      }
       if (hasActiveOverlay()) {
         return;
       }
@@ -104,31 +222,44 @@ export function FilePreviewPane({
         return;
       }
       e.preventDefault();
-      onCloseRef.current();
+      requestCloseRef.current();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [cancelPendingClose]);
 
   useEffect(() => {
+    nativeOpenSeqRef.current += 1;
+    closeFlushSeqRef.current += 1;
+    setOpeningNative(false);
     setError(null);
     setExecConfirmWarning(null);
+    setConfirmDiscardClose(false);
+    setFlushingCloseDraft(false);
     setImageZoom(1);
     setImageRotation(0);
+    markdownDirtyRef.current = false;
+    markdownDraftPersistFailedRef.current = false;
+    setMarkdownDirty(false);
+    setMarkdownDraftPersistFailed(false);
 
     if (isMarkdown) {
       setPayload(null);
       setLoading(false);
-      return;
+      return () => {
+        nativeOpenSeqRef.current += 1;
+        closeFlushSeqRef.current += 1;
+      };
     }
 
     onDirtyChange?.(false);
+    onDraftPersistFailedChangeRef.current?.(false);
 
     let cancelled = false;
     setLoading(true);
     setPayload(null);
 
-    getFilePreview(item.entry.path)
+    getFilePreview(item.entry.path, expectedFileId)
       .then((res) => {
         if (!cancelled) setPayload(res);
       })
@@ -136,7 +267,7 @@ export function FilePreviewPane({
         if (!cancelled) {
           const uf = toUserFacingError(err);
           setError(uf);
-          onPreviewErrorRef.current?.(uf);
+          onPreviewErrorRef.current?.(uf, expectedFileId);
         }
       })
       .finally(() => {
@@ -145,24 +276,43 @@ export function FilePreviewPane({
 
     return () => {
       cancelled = true;
+      nativeOpenSeqRef.current += 1;
+      closeFlushSeqRef.current += 1;
     };
-  }, [item.entry.path, isMarkdown, onDirtyChange]);
+  }, [item.entry.path, expectedFileId, isMarkdown, onDirtyChange]);
 
   async function handleOpenNative(allowExecutable = false) {
+    const seq = ++nativeOpenSeqRef.current;
+    const reqExpectedFileId = expectedFileId;
     setOpeningNative(true);
     setError(null);
     setExecConfirmWarning(null);
     try {
-      await openFileInNativeApp(item.entry.path, allowExecutable);
+      await openFileInNativeApp(
+        item.entry.path,
+        allowExecutable,
+        reqExpectedFileId,
+      );
     } catch (err) {
+      if (nativeOpenSeqRef.current !== seq) return;
       const uf = toUserFacingError(err);
       if (uf.code === "executable_blocked") {
         setExecConfirmWarning(uf.message);
       } else {
         setError(uf);
+        // Never tear down an open Markdown editor with unsaved edits on a native-open identity error.
+        if (
+          reqExpectedFileId &&
+          !(isMarkdown && markdownDirtyRef.current) &&
+          (uf.code === "not_found" || uf.code === "permission_denied")
+        ) {
+          onPreviewErrorRef.current?.(uf, reqExpectedFileId);
+        }
       }
     } finally {
-      setOpeningNative(false);
+      if (nativeOpenSeqRef.current === seq) {
+        setOpeningNative(false);
+      }
     }
   }
 
@@ -223,7 +373,12 @@ export function FilePreviewPane({
             )}
           </IconButton>
 
-          <IconButton label="Close preview" shortcut="Esc" size="xs" onClick={onClose}>
+          <IconButton
+            label="Close preview"
+            shortcut="Esc"
+            size="xs"
+            onClick={requestClose}
+          >
             <X className="h-3.5 w-3.5" strokeWidth={1.5} />
           </IconButton>
         </div>
@@ -231,6 +386,53 @@ export function FilePreviewPane({
 
       {/* Body */}
       <div className="min-h-0 flex-1 overflow-auto p-3">
+        {confirmDiscardClose && markdownDirty && (
+          <div
+            role="alert"
+            aria-label="Confirm closing unsaved note"
+            className="mb-3 rounded-md border border-[var(--status-warning)]/40 bg-[var(--status-warning-soft)] p-3 text-xs text-[var(--text-primary)]"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle
+                className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-warning-text)]"
+                strokeWidth={1.5}
+              />
+              <div className="flex-1">
+                <p className="font-medium">
+                  {markdownDraftPersistFailed
+                    ? "Unsaved edits could not be backed up locally"
+                    : "Unsaved edits in Markdown note"}
+                </p>
+                <p className="mt-0.5 text-[var(--text-secondary)]">
+                  {markdownDraftPersistFailed
+                    ? "Local draft storage failed — closing now will permanently discard your unsaved edits. Keep editing and use Save copy to keep them."
+                    : "A local draft will be kept if you close now."}
+                </p>
+                <div className="mt-2.5 flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={cancelPendingClose}
+                    className="rounded-md border border-[var(--border-strong)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                  >
+                    Keep editing
+                  </button>
+                  <button
+                    type="button"
+                    disabled={flushingCloseDraft}
+                    onClick={() => void handleConfirmClose()}
+                    className="rounded-md bg-[var(--status-warning)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-warning-fg)] disabled:opacity-50"
+                  >
+                    {flushingCloseDraft
+                      ? "Saving draft…"
+                      : markdownDraftPersistFailed
+                        ? "Discard & close"
+                        : "Close & keep draft"}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
         {error && (
           <div className="mb-3">
             <ErrorBanner error={error} onDismiss={() => setError(null)} />
@@ -278,9 +480,14 @@ export function FilePreviewPane({
         {isMarkdown ? (
           <Suspense fallback={<ViewerFallback label="Loading editor…" />}>
             <MarkdownEditor
+              key={`${item.entry.path}\0${expectedFileId ?? ""}`}
               path={item.entry.path}
+              expectedFileId={expectedFileId}
               onSaved={() => onRefreshFolder()}
-              onDirtyChange={onDirtyChange}
+              onDirtyChange={handleMarkdownDirtyChange}
+              onDraftPersistFailedChange={handleMarkdownDraftPersistFailedChange}
+              onRegisterFlushDraft={handleRegisterFlushDraft}
+              onIdentityError={onPreviewError}
             />
           </Suspense>
         ) : loading ? (

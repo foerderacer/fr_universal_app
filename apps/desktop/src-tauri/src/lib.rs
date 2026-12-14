@@ -85,6 +85,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::mark_talk_read,
         commands::toggle_talk_reaction,
         commands::share_talk_file_reference,
+        commands::resolve_talk_file_reference,
         commands::upload_talk_attachment_base64,
         commands::get_talk_draft,
         commands::save_talk_draft,

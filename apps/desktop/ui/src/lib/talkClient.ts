@@ -2,7 +2,9 @@ import { isTauri } from "@tauri-apps/api/core";
 import {
   commands,
   type CreateTalkRoomRequest_Deserialize,
+  type FileItemView_Serialize,
   type SendTalkMessageRequest_Deserialize,
+  type ShareTalkFileReferenceRequest_Deserialize,
   type TalkCapabilities,
   type TalkMessage_Serialize,
   type TalkMessagesPage_Serialize,
@@ -11,6 +13,7 @@ import {
 } from "../bindings/tauri";
 
 import {
+  PREVIEW_FILES_BY_DIR,
   PREVIEW_TALK_CAPS,
   PREVIEW_TALK_MESSAGES,
   PREVIEW_TALK_ROOMS,
@@ -122,11 +125,34 @@ export async function toggleTalkReaction(
 }
 
 export async function shareTalkFileReference(
-  token: string,
-  fileId: string,
+  input: ShareTalkFileReferenceRequest_Deserialize,
 ): Promise<TalkMessage_Serialize> {
   if (!isTauri()) requireDesktop("Referencing Nextcloud files in Talk");
-  return commands.shareTalkFileReference(token, fileId);
+  return commands.shareTalkFileReference(input);
+}
+
+export async function resolveTalkFileReference(
+  fileId: string,
+  hintPath: string | null,
+): Promise<FileItemView_Serialize> {
+  if (!isTauri()) {
+    const match = Object.values(PREVIEW_FILES_BY_DIR)
+      .flat()
+      .find(
+        (item) => item.entry.kind === "file" && item.entry.id === fileId,
+      );
+    if (!match) {
+      throw {
+        code: "not_found",
+        title: "Item not found",
+        message: "The referenced file could not be found in your account.",
+        recoveryHint: null,
+        technicalDetails: null,
+      };
+    }
+    return match;
+  }
+  return commands.resolveTalkFileReference(fileId, hintPath);
 }
 
 export async function uploadTalkAttachmentBytes(

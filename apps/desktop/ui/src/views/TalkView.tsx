@@ -28,7 +28,6 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   FileItemView_Serialize,
-  PreviewKind,
   TalkCapabilities,
   TalkFileReference_Serialize,
   TalkMessage_Serialize,
@@ -62,6 +61,7 @@ import {
   getTalkMessages,
   listTalkRooms,
   markTalkRead,
+  resolveTalkFileReference,
   saveTalkDraft,
   sendTalkMessage,
   shareTalkFileReference,
@@ -96,25 +96,6 @@ interface TalkMessagesEventPayload {
 
 const QUICK_REACTIONS = ["👍", "❤️", "👀"];
 const MAX_TALK_UPLOAD_BYTES = 50 * 1024 * 1024;
-
-function inferPreviewKind(name: string): PreviewKind {
-  const ext = name.split(".").pop()?.toLowerCase() ?? "";
-  if (ext === "md" || ext === "markdown") return "markdown";
-  if (ext === "pdf") return "pdf";
-  if (["png", "jpg", "jpeg", "webp", "gif", "bmp", "tiff"].includes(ext))
-    return "image";
-  if (["mp4", "webm", "mov", "mkv"].includes(ext)) return "video";
-  if (ext === "svg") return "vectorSvg";
-  if (ext === "ai") return "vectorAi";
-  if (ext === "dxf") return "vectorDxf";
-  if (ext === "eps") return "vectorEps";
-  if (["sldprt", "sldasm", "slddrw"].includes(ext)) return "solidWorks";
-  if (["stl", "glb", "gltf", "obj", "step", "stp"].includes(ext))
-    return "cad3d";
-  if (["txt", "json", "csv", "yml", "yaml", "log"].includes(ext))
-    return "plainText";
-  return "unsupported";
-}
 
 function mergeMessages(
   existing: TalkMessage_Serialize[],
@@ -241,7 +222,16 @@ export function TalkView({
   );
   const [previewFileRef, setPreviewFileRef] =
     useState<TalkFileReference_Serialize | null>(null);
+  const [resolvingFileRef, setResolvingFileRef] =
+    useState<TalkFileReference_Serialize | null>(null);
   const [previewExpanded, setPreviewExpanded] = useState(false);
+  const [previewEditorDirty, setPreviewEditorDirty] = useState(false);
+  const [previewDraftPersistFailed, setPreviewDraftPersistFailed] =
+    useState(false);
+  const [pendingPreviewNavAction, setPendingPreviewNavAction] = useState<
+    (() => void) | null
+  >(null);
+  const [flushingPreviewDraft, setFlushingPreviewDraft] = useState(false);
   const [accessDeniedFile, setAccessDeniedFile] =
     useState<TalkFileReference_Serialize | null>(null);
 
@@ -261,6 +251,98 @@ export function TalkView({
   const lastMessageIdRef = useRef<number>(0);
   const previewFileRefRef = useRef<TalkFileReference_Serialize | null>(null);
   previewFileRefRef.current = previewFileRef;
+  const previewItemRef = useRef<FileItemView_Serialize | null>(null);
+  previewItemRef.current = previewItem;
+  const previewEditorDirtyRef = useRef(false);
+  previewEditorDirtyRef.current = previewEditorDirty;
+  const previewFlushDraftRef = useRef<(() => Promise<boolean>) | null>(null);
+  const previewNavFlushSeqRef = useRef(0);
+  const handleRegisterPreviewFlushDraft = useCallback(
+    (flush: (() => Promise<boolean>) | null) => {
+      previewFlushDraftRef.current = flush;
+    },
+    [],
+  );
+  const cancelPendingPreviewNav = useCallback(() => {
+    previewNavFlushSeqRef.current += 1;
+    setPendingPreviewNavAction(null);
+    setFlushingPreviewDraft(false);
+  }, []);
+  const handlePreviewEditorDirtyChange = useCallback(
+    (dirty: boolean) => {
+      previewEditorDirtyRef.current = dirty;
+      setPreviewEditorDirty(dirty);
+      if (!dirty) {
+        cancelPendingPreviewNav();
+      }
+    },
+    [cancelPendingPreviewNav],
+  );
+  useEffect(() => {
+    cancelPendingPreviewNav();
+  }, [previewItem?.entry.id, previewItem?.entry.path, cancelPendingPreviewNav]);
+  useEffect(() => {
+    if (!pendingPreviewNavAction) return;
+    const onEscapeCapture = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+      if (document.querySelector('[role="tooltip"]')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      cancelPendingPreviewNav();
+    };
+    window.addEventListener("keydown", onEscapeCapture, true);
+    return () => window.removeEventListener("keydown", onEscapeCapture, true);
+  }, [pendingPreviewNavAction, cancelPendingPreviewNav]);
+  useEffect(() => {
+    return () => {
+      previewNavFlushSeqRef.current += 1;
+    };
+  }, []);
+  const guardUnsavedPreviewEditor = useCallback(
+    (action: () => void) => {
+      if (
+        previewEditorDirtyRef.current &&
+        previewItemRef.current?.previewKind === "markdown"
+      ) {
+        previewNavFlushSeqRef.current += 1;
+        setFlushingPreviewDraft(false);
+        setPendingPreviewNavAction(() => action);
+        return;
+      }
+      action();
+    },
+    [],
+  );
+  const handleConfirmPendingPreviewNav = useCallback(async () => {
+    const fn = pendingPreviewNavAction;
+    if (!fn) return;
+    const seq = ++previewNavFlushSeqRef.current;
+    if (previewDraftPersistFailed) {
+      setPendingPreviewNavAction(null);
+      setFlushingPreviewDraft(false);
+      fn();
+      return;
+    }
+    const flush = previewFlushDraftRef.current;
+    if (!flush) {
+      setPreviewDraftPersistFailed(true);
+      return;
+    }
+    setFlushingPreviewDraft(true);
+    try {
+      const persisted = await flush();
+      if (previewNavFlushSeqRef.current !== seq) return;
+      if (persisted) {
+        setPendingPreviewNavAction(null);
+        fn();
+      }
+    } finally {
+      if (previewNavFlushSeqRef.current === seq) {
+        setFlushingPreviewDraft(false);
+      }
+    }
+  }, [pendingPreviewNavAction, previewDraftPersistFailed]);
+  const resolveFileReqSeqRef = useRef<number>(0);
   const selectedTokenRef = useRef<string | null>(null);
   selectedTokenRef.current = selectedToken;
   const roomsRef = useRef<TalkRoom_Serialize[]>([]);
@@ -309,21 +391,37 @@ export function TalkView({
     pendingDraftsRef.current.delete(token);
   }, []);
 
-  const handlePreviewError = useCallback((previewErr: UserFacingError) => {
-    const activeRef = previewFileRefRef.current;
-    if (!activeRef) return;
-    if (
-      previewErr.code === "not_found" ||
-      previewErr.code === "permission_denied"
-    ) {
-      setAccessDeniedFile(activeRef);
-      setPreviewItem(null);
-      setPreviewFileRef(null);
-      setPreviewExpanded(false);
-    } else if (previewErr.code === "auth_required") {
-      setError(previewErr);
-    }
-  }, []);
+  const handlePreviewError = useCallback(
+    (previewErr: UserFacingError, sourceFileId?: string | null) => {
+      const activeRef = previewFileRefRef.current;
+      const activeItem = previewItemRef.current;
+      if (!activeRef || !activeItem) return;
+      // Ignore stale asynchronous errors emitted after the user switched to another file.
+      if (sourceFileId && sourceFileId !== activeItem.entry.id) return;
+      // Never tear down an open Markdown editor with unsaved edits; let the editor's
+      // in-place identity-mismatch recovery banner protect the user's changes.
+      if (
+        activeItem.previewKind === "markdown" &&
+        previewEditorDirtyRef.current
+      ) {
+        return;
+      }
+      if (
+        previewErr.code === "not_found" ||
+        previewErr.code === "permission_denied"
+      ) {
+        setAccessDeniedFile(activeRef);
+        setPreviewItem(null);
+        setPreviewFileRef(null);
+        setPreviewExpanded(false);
+        setPreviewEditorDirty(false);
+        setPreviewDraftPersistFailed(false);
+      } else if (previewErr.code === "auth_required") {
+        setError(previewErr);
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     const pendingDrafts = pendingDraftsRef.current;
@@ -344,6 +442,11 @@ export function TalkView({
       }
       if (e.key === "Escape") {
         if (e.defaultPrevented || document.querySelector('[role="tooltip"]')) {
+          return;
+        }
+        if (pendingPreviewNavAction) {
+          e.preventDefault();
+          cancelPendingPreviewNav();
           return;
         }
         if (editingMsg) {
@@ -408,12 +511,15 @@ export function TalkView({
               ? 0
               : curIdx - 1;
         const nextToken = list[nextIdx].token;
-        setSelectedToken(nextToken);
-        const btn = document.querySelector<HTMLElement>(
-          `button[data-room-token="${CSS.escape(nextToken)}"]`,
-        );
-        btn?.focus({ preventScroll: false });
-        btn?.scrollIntoView({ block: "nearest" });
+        if (nextToken === selectedToken) return;
+        guardUnsavedPreviewEditor(() => {
+          setSelectedToken(nextToken);
+          const btn = document.querySelector<HTMLElement>(
+            `button[data-room-token="${CSS.escape(nextToken)}"]`,
+          );
+          btn?.focus({ preventScroll: false });
+          btn?.scrollIntoView({ block: "nearest" });
+        });
       }
     };
     window.addEventListener("keydown", handleKeyDown);
@@ -421,6 +527,9 @@ export function TalkView({
   }, [
     showFilePicker,
     showNewRoomModal,
+    pendingPreviewNavAction,
+    cancelPendingPreviewNav,
+    guardUnsavedPreviewEditor,
     selectedToken,
     confirmDeleteMsgId,
     editingMsg,
@@ -434,8 +543,10 @@ export function TalkView({
       setRooms([]);
       setSelectedToken(null);
       setMessages([]);
+      resolveFileReqSeqRef.current += 1;
       setPreviewItem(null);
       setPreviewFileRef(null);
+      setResolvingFileRef(null);
       setAccessDeniedFile(null);
       setLoadingRooms(false);
       return;
@@ -444,12 +555,23 @@ export function TalkView({
     setError(null);
     try {
       const caps = await getTalkCapabilities();
-      setCapabilities(caps);
       if (!caps.enabled) {
-        setRooms([]);
-        setSelectedToken(null);
+        guardUnsavedPreviewEditor(() => {
+          setCapabilities(caps);
+          setRooms([]);
+          setSelectedToken(null);
+          resolveFileReqSeqRef.current += 1;
+          setPreviewItem(null);
+          setPreviewFileRef(null);
+          setResolvingFileRef(null);
+          setPreviewExpanded(false);
+          setPreviewEditorDirty(false);
+          setPreviewDraftPersistFailed(false);
+          setAccessDeniedFile(null);
+        });
         return;
       }
+      setCapabilities(caps);
       const page = await listTalkRooms(null);
       setRooms(page.rooms);
       setRoomsFromCache(page.fromCache);
@@ -458,16 +580,27 @@ export function TalkView({
         (!selectedTokenRef.current ||
           !page.rooms.some((r) => r.token === selectedTokenRef.current))
       ) {
-        setSelectedToken(page.rooms[0].token);
-      } else if (page.rooms.length === 0) {
-        setSelectedToken(null);
+        const nextToken = page.rooms[0].token;
+        guardUnsavedPreviewEditor(() => setSelectedToken(nextToken));
+      } else if (page.rooms.length === 0 && selectedTokenRef.current !== null) {
+        guardUnsavedPreviewEditor(() => {
+          setSelectedToken(null);
+          resolveFileReqSeqRef.current += 1;
+          setPreviewItem(null);
+          setPreviewFileRef(null);
+          setResolvingFileRef(null);
+          setPreviewExpanded(false);
+          setPreviewEditorDirty(false);
+          setPreviewDraftPersistFailed(false);
+          setAccessDeniedFile(null);
+        });
       }
     } catch (err) {
       setError(toUserFacingError(err));
     } finally {
       setLoadingRooms(false);
     }
-  }, [isNextcloudConnected]);
+  }, [isNextcloudConnected, guardUnsavedPreviewEditor]);
 
   useEffect(() => {
     if (currentActorId === null && !isNextcloudConnected) {
@@ -504,7 +637,22 @@ export function TalkView({
   }, []);
 
   useEffect(() => {
+    resolveFileReqSeqRef.current += 1;
+    previewNavFlushSeqRef.current += 1;
+    setPreviewItem(null);
+    setPreviewFileRef(null);
+    setResolvingFileRef(null);
+    setPreviewExpanded(false);
+    setPreviewEditorDirty(false);
+    setPreviewDraftPersistFailed(false);
+    setPendingPreviewNavAction(null);
+    setFlushingPreviewDraft(false);
+    setAccessDeniedFile(null);
+    setReplyTo(null);
+    setEditingMsg(null);
     if (!isNextcloudConnected || !selectedToken) {
+      setMessages([]);
+      setMessagesFromCache(false);
       void stopTalkPolling().catch(() => {});
       return;
     }
@@ -515,12 +663,6 @@ export function TalkView({
     setLoadingOlder(false);
     setMessages([]);
     setMessagesFromCache(false);
-    setPreviewItem(null);
-    setPreviewFileRef(null);
-    setPreviewExpanded(false);
-    setAccessDeniedFile(null);
-    setReplyTo(null);
-    setEditingMsg(null);
     setHasOlder(true);
     setComposerText(pendingDraftsRef.current.get(token) ?? "");
 
@@ -768,10 +910,10 @@ export function TalkView({
         created,
         ...prev.filter((r) => r.token !== created.token),
       ]);
-      setSelectedToken(created.token);
       setShowNewRoomModal(false);
       setNewRoomName("");
       setNewRoomInvite("");
+      guardUnsavedPreviewEditor(() => setSelectedToken(created.token));
     } catch (err) {
       setError(toUserFacingError(err));
     } finally {
@@ -818,7 +960,17 @@ export function TalkView({
     setReferencingFileId(item.entry.id);
     setError(null);
     try {
-      const shared = await shareTalkFileReference(token, item.entry.id);
+      const shared = await shareTalkFileReference({
+        token,
+        fileId: item.entry.id,
+        name: item.entry.name,
+        path: item.entry.path,
+        size: item.entry.size,
+        mimeType: item.entry.mimeType,
+        etag: item.entry.etag,
+        modifiedAt: item.entry.modifiedAt,
+        referenceId: null,
+      });
       if (selectedTokenRef.current !== token) return;
       setMessages((prev) => mergeMessages(prev, [shared]));
       setShowFilePicker(false);
@@ -875,28 +1027,59 @@ export function TalkView({
     }
   }
 
-  function handleOpenFileReference(fileRef: TalkFileReference_Serialize) {
+  async function openFileReferenceNow(fileRef: TalkFileReference_Serialize) {
+    const seq = ++resolveFileReqSeqRef.current;
+    const roomToken = selectedTokenRef.current;
     setAccessDeniedFile(null);
+    setError(null);
+    setPreviewItem(null);
+    setPreviewFileRef(null);
+    setPreviewExpanded(false);
+    setPreviewEditorDirty(false);
+    setPreviewDraftPersistFailed(false);
+    setResolvingFileRef(fileRef);
     onSetInspectorOpen(true);
-    if (!fileRef.path) {
-      setAccessDeniedFile(fileRef);
-      return;
+
+    try {
+      const resolved = await resolveTalkFileReference(
+        fileRef.fileId,
+        fileRef.path,
+      );
+      if (
+        resolveFileReqSeqRef.current !== seq ||
+        selectedTokenRef.current !== roomToken
+      ) {
+        return;
+      }
+      setPreviewFileRef(fileRef);
+      setPreviewItem(resolved);
+    } catch (err) {
+      if (
+        resolveFileReqSeqRef.current !== seq ||
+        selectedTokenRef.current !== roomToken
+      ) {
+        return;
+      }
+      const uf = toUserFacingError(err);
+      if (
+        uf.code === "not_found" ||
+        uf.code === "permission_denied" ||
+        uf.code === "invalid_input"
+      ) {
+        setAccessDeniedFile(fileRef);
+      } else {
+        setError(uf);
+      }
+    } finally {
+      if (resolveFileReqSeqRef.current === seq) {
+        setResolvingFileRef(null);
+      }
     }
-    const kind = inferPreviewKind(fileRef.name);
-    setPreviewFileRef(fileRef);
-    setPreviewItem({
-      entry: {
-        id: fileRef.fileId,
-        name: fileRef.name,
-        path: fileRef.path,
-        kind: "file",
-        size: fileRef.size,
-        mimeType: fileRef.mimeType,
-        etag: null,
-        modifiedAt: null,
-      },
-      previewKind: kind,
-      editable: kind === "markdown",
+  }
+
+  function handleOpenFileReference(fileRef: TalkFileReference_Serialize) {
+    guardUnsavedPreviewEditor(() => {
+      void openFileReferenceNow(fileRef);
     });
   }
 
@@ -1045,7 +1228,10 @@ export function TalkView({
               ? 0
               : -1
           }
-          onClick={() => setSelectedToken(room.token)}
+          onClick={() => {
+            if (room.token === selectedToken) return;
+            guardUnsavedPreviewEditor(() => setSelectedToken(room.token));
+          }}
           onKeyDown={(e) => {
             if (e.key === "ArrowDown" || e.key === "ArrowUp") {
               const list = filteredRoomsRef.current;
@@ -1058,12 +1244,14 @@ export function TalkView({
               if (nextIdx !== idx) {
                 e.preventDefault();
                 const nextToken = list[nextIdx].token;
-                setSelectedToken(nextToken);
-                const btn = document.querySelector<HTMLElement>(
-                  `button[data-room-token="${CSS.escape(nextToken)}"]`,
-                );
-                btn?.focus({ preventScroll: false });
-                btn?.scrollIntoView({ block: "nearest" });
+                guardUnsavedPreviewEditor(() => {
+                  setSelectedToken(nextToken);
+                  const btn = document.querySelector<HTMLElement>(
+                    `button[data-room-token="${CSS.escape(nextToken)}"]`,
+                  );
+                  btn?.focus({ preventScroll: false });
+                  btn?.scrollIntoView({ block: "nearest" });
+                });
               }
             }
           }}
@@ -1198,17 +1386,54 @@ export function TalkView({
     </div>
   );
 
-  const inspectorNode = previewItem ? (
+  const inspectorNode = resolvingFileRef ? (
+    <div className="flex h-full flex-col bg-[var(--bg-sidebar)]">
+      <div className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] px-3">
+        <span className="truncate text-xs font-medium text-[var(--text-primary)]">
+          {resolvingFileRef.name}
+        </span>
+        <IconButton
+          size="xs"
+          label="Cancel"
+          onClick={() => {
+            resolveFileReqSeqRef.current += 1;
+            setResolvingFileRef(null);
+          }}
+        >
+          <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+        </IconButton>
+      </div>
+      <div
+        role="status"
+        aria-live="polite"
+        className="flex flex-1 items-center justify-center gap-2 p-6 text-xs text-[var(--text-muted)]"
+      >
+        <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.5} />
+        Locating file in your Nextcloud account…
+      </div>
+    </div>
+  ) : previewItem ? (
     <FilePreviewPane
+      key={`${previewItem.entry.id}:${previewItem.entry.path}`}
       item={previewItem}
+      expectedFileId={previewItem.entry.id}
       expanded={previewExpanded}
       onToggleExpand={() => setPreviewExpanded((prev) => !prev)}
-      onClose={() => {
-        setPreviewItem(null);
-        setPreviewFileRef(null);
-        setPreviewExpanded(false);
-      }}
+      onClose={() =>
+        guardUnsavedPreviewEditor(() => {
+          resolveFileReqSeqRef.current += 1;
+          setPreviewItem(null);
+          setPreviewFileRef(null);
+          setResolvingFileRef(null);
+          setPreviewExpanded(false);
+          setPreviewEditorDirty(false);
+          setPreviewDraftPersistFailed(false);
+        })
+      }
       onRefreshFolder={() => {}}
+      onDirtyChange={handlePreviewEditorDirtyChange}
+      onDraftPersistFailedChange={setPreviewDraftPersistFailed}
+      onRegisterFlushDraft={handleRegisterPreviewFlushDraft}
       onPreviewError={handlePreviewError}
     />
   ) : (
@@ -1247,7 +1472,7 @@ export function TalkView({
                     <button
                       key={`${f.fileId}-${f.name}`}
                       type="button"
-                      onClick={() => handleOpenFileReference(f)}
+                      onClick={() => void handleOpenFileReference(f)}
                       className="flex w-full items-center gap-2 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-elevated)]"
                     >
                       <FileIcon
@@ -1376,7 +1601,46 @@ export function TalkView({
       inspectorOpen={inspectorOpen}
       onToggleInspector={onToggleInspector}
       inspectorExpanded={Boolean(previewItem && previewExpanded)}
-      banners={banners}
+      banners={
+        <>
+          {banners}
+          {pendingPreviewNavAction && (
+            <div
+              role="alert"
+              aria-label="Confirm leaving unsaved note"
+              className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] px-4 py-2 text-xs text-[var(--text-primary)]"
+            >
+              <span>
+                {previewDraftPersistFailed
+                  ? "Local draft storage failed — leaving now will permanently discard your unsaved Markdown edits."
+                  : "Unsaved edits in Markdown note. A local draft will be kept."}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={flushingPreviewDraft}
+                  onClick={() => void handleConfirmPendingPreviewNav()}
+                  className="rounded bg-[var(--status-warning)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-warning-fg)] disabled:opacity-50"
+                >
+                  {flushingPreviewDraft
+                    ? "Saving draft…"
+                    : previewDraftPersistFailed
+                      ? "Discard & leave"
+                      : "Leave & keep draft"}
+                </button>
+                <button
+                  type="button"
+                  autoFocus
+                  onClick={cancelPendingPreviewNav}
+                  className="rounded border border-[var(--border-strong)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                >
+                  Stay
+                </button>
+              </div>
+            </div>
+          )}
+        </>
+      }
     >
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
         {error && (
@@ -1622,7 +1886,9 @@ export function TalkView({
                                 <button
                                   type="button"
                                   onClick={() =>
-                                    handleOpenFileReference(msg.fileReference!)
+                                    void handleOpenFileReference(
+                                      msg.fileReference!,
+                                    )
                                   }
                                   className="mt-1.5 flex w-full max-w-md items-center gap-2.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-sidebar)] px-3 py-2 text-left transition-colors hover:bg-[var(--bg-elevated)]"
                                 >

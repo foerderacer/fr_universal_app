@@ -157,8 +157,11 @@ impl NextcloudBackend {
         expected_etag: Option<&Etag>,
     ) -> FrError {
         match status {
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            StatusCode::UNAUTHORIZED => {
                 FrError::AuthRequired("Nextcloud session expired or unauthorized".into())
+            }
+            StatusCode::FORBIDDEN => {
+                FrError::PermissionDenied(format!("Access denied for '{path}'"))
             }
             StatusCode::NOT_FOUND => FrError::NotFound(path.to_string()),
             StatusCode::METHOD_NOT_ALLOWED | StatusCode::CONFLICT => {
@@ -340,61 +343,14 @@ impl NextcloudBackend {
             .await;
         Ok(())
     }
-}
 
-#[async_trait]
-impl StorageBackend for NextcloudBackend {
-    async fn list(&self, path: &CloudPath) -> Result<Vec<FileEntry>> {
-        let mut entries = self.propfind(path, "1").await?;
-        entries.sort_by(|a, b| {
-            let rank = |k: FileKind| match k {
-                FileKind::Directory => 0_u8,
-                FileKind::File => 1_u8,
-            };
-            rank(a.kind)
-                .cmp(&rank(b.kind))
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
-        Ok(entries)
-    }
-
-    async fn stat(&self, path: &CloudPath) -> Result<FileEntry> {
-        let mut entries = self.propfind(path, "0").await?;
-        entries
-            .pop()
-            .ok_or_else(|| FrError::NotFound(path.to_string()))
-    }
-
-    async fn read(&self, path: &CloudPath) -> Result<(Bytes, Etag)> {
-        let url = self.dav_url(path);
-        let resp = self
-            .client
-            .get(&url)
-            .basic_auth(&self.creds.login_name, Some(&self.creds.app_password))
-            .send()
-            .await
-            .map_err(|err| FrError::Network(format!("WebDAV GET failed: {err}")))?;
-
-        if !resp.status().is_success() {
-            return Err(Self::map_status_error(resp.status(), path, None));
-        }
-
-        let etag = resp
-            .headers()
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .map(Self::normalize_etag)
-            .unwrap_or_else(|| Etag::new(""));
-
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|err| FrError::Network(format!("failed reading response body: {err}")))?;
-
-        Ok((bytes, etag))
-    }
-
-    async fn read_range(&self, path: &CloudPath, start: u64, end: Option<u64>) -> Result<Bytes> {
+    async fn read_range_internal(
+        &self,
+        path: &CloudPath,
+        start: u64,
+        end: Option<u64>,
+        expected_etag: Option<&Etag>,
+    ) -> Result<Bytes> {
         if let Some(inclusive_end) = end
             && inclusive_end < start
         {
@@ -419,20 +375,57 @@ impl StorageBackend for NextcloudBackend {
             None => format!("bytes={start}-"),
         };
 
-        let mut resp = self
+        let mut req = self
             .client
             .get(&url)
             .basic_auth(&self.creds.login_name, Some(&self.creds.app_password))
-            .header("Range", range_header)
+            .header("Range", range_header);
+        if let Some(etag) = expected_etag {
+            req = req.header("If-Match", Self::format_if_match(etag));
+        }
+
+        let mut resp = req
             .send()
             .await
             .map_err(|err| FrError::Network(format!("WebDAV range GET failed: {err}")))?;
 
         if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+            if let Some(expected) = expected_etag {
+                let actual = resp
+                    .headers()
+                    .get("etag")
+                    .and_then(|v| v.to_str().ok())
+                    .map(Self::normalize_etag);
+                if actual.as_ref() != Some(expected) {
+                    return Err(FrError::Conflict {
+                        path: path.to_string(),
+                        expected: expected.as_str().to_owned(),
+                        actual: actual
+                            .map(|e| e.as_str().to_owned())
+                            .unwrap_or_else(|| "missing-etag".into()),
+                    });
+                }
+            }
             return Ok(Bytes::new());
         }
         if !resp.status().is_success() {
-            return Err(Self::map_status_error(resp.status(), path, None));
+            return Err(Self::map_status_error(resp.status(), path, expected_etag));
+        }
+        if let Some(expected) = expected_etag {
+            let actual = resp
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .map(Self::normalize_etag);
+            if actual.as_ref() != Some(expected) {
+                return Err(FrError::Conflict {
+                    path: path.to_string(),
+                    expected: expected.as_str().to_owned(),
+                    actual: actual
+                        .map(|e| e.as_str().to_owned())
+                        .unwrap_or_else(|| "missing-etag".into()),
+                });
+            }
         }
 
         let status = resp.status();
@@ -503,6 +496,119 @@ impl StorageBackend for NextcloudBackend {
 
         Ok(bytes)
     }
+}
+
+#[async_trait]
+impl StorageBackend for NextcloudBackend {
+    async fn list(&self, path: &CloudPath) -> Result<Vec<FileEntry>> {
+        let mut entries = self.propfind(path, "1").await?;
+        entries.sort_by(|a, b| {
+            let rank = |k: FileKind| match k {
+                FileKind::Directory => 0_u8,
+                FileKind::File => 1_u8,
+            };
+            rank(a.kind)
+                .cmp(&rank(b.kind))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        Ok(entries)
+    }
+
+    async fn stat(&self, path: &CloudPath) -> Result<FileEntry> {
+        let mut entries = self.propfind(path, "0").await?;
+        entries
+            .pop()
+            .ok_or_else(|| FrError::NotFound(path.to_string()))
+    }
+
+    async fn read(&self, path: &CloudPath) -> Result<(Bytes, Etag)> {
+        let url = self.dav_url(path);
+        let resp = self
+            .client
+            .get(&url)
+            .basic_auth(&self.creds.login_name, Some(&self.creds.app_password))
+            .send()
+            .await
+            .map_err(|err| FrError::Network(format!("WebDAV GET failed: {err}")))?;
+
+        if !resp.status().is_success() {
+            return Err(Self::map_status_error(resp.status(), path, None));
+        }
+
+        let etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(Self::normalize_etag)
+            .unwrap_or_else(|| Etag::new(""));
+
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|err| FrError::Network(format!("failed reading response body: {err}")))?;
+
+        Ok((bytes, etag))
+    }
+
+    async fn read_if_match(&self, path: &CloudPath, expected_etag: &Etag) -> Result<(Bytes, Etag)> {
+        let url = self.dav_url(path);
+        let resp = self
+            .client
+            .get(&url)
+            .basic_auth(&self.creds.login_name, Some(&self.creds.app_password))
+            .header("If-Match", Self::format_if_match(expected_etag))
+            .send()
+            .await
+            .map_err(|err| FrError::Network(format!("WebDAV conditional GET failed: {err}")))?;
+
+        if !resp.status().is_success() {
+            return Err(Self::map_status_error(
+                resp.status(),
+                path,
+                Some(expected_etag),
+            ));
+        }
+
+        let actual_etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(Self::normalize_etag);
+
+        match actual_etag {
+            Some(ref actual) if actual == expected_etag => {
+                let bytes = resp.bytes().await.map_err(|err| {
+                    FrError::Network(format!("failed reading conditional GET body: {err}"))
+                })?;
+                Ok((bytes, actual.clone()))
+            }
+            Some(actual) => Err(FrError::Conflict {
+                path: path.to_string(),
+                expected: expected_etag.as_str().to_owned(),
+                actual: actual.as_str().to_owned(),
+            }),
+            None => Err(FrError::Conflict {
+                path: path.to_string(),
+                expected: expected_etag.as_str().to_owned(),
+                actual: "missing-etag".into(),
+            }),
+        }
+    }
+
+    async fn read_range(&self, path: &CloudPath, start: u64, end: Option<u64>) -> Result<Bytes> {
+        self.read_range_internal(path, start, end, None).await
+    }
+
+    async fn read_range_if_match(
+        &self,
+        path: &CloudPath,
+        start: u64,
+        end: Option<u64>,
+        expected_etag: &Etag,
+    ) -> Result<Bytes> {
+        self.read_range_internal(path, start, end, Some(expected_etag))
+            .await
+    }
 
     async fn write(
         &self,
@@ -514,8 +620,11 @@ impl StorageBackend for NextcloudBackend {
             return Err(FrError::InvalidPath("cannot write directly to root".into()));
         }
 
-        if data.len() > self.chunk_threshold {
-            return self.write_chunked(path, data, expected_etag, false).await;
+        // Only use chunked upload v2 for unconditional writes; SabreDAV evaluates `If-Match` on
+        // chunk-assemble `MOVE` against `.file` rather than the destination, so any ETag-guarded
+        // write MUST use an atomic single WebDAV `PUT` with `If-Match`.
+        if expected_etag.is_none() && data.len() > self.chunk_threshold {
+            return self.write_chunked(path, data, None, false).await;
         }
 
         let url = self.dav_url(path);
@@ -696,11 +805,95 @@ impl StorageBackend for NextcloudBackend {
             StatusCode::NOT_FOUND
             | StatusCode::UNSUPPORTED_MEDIA_TYPE
             | StatusCode::BAD_REQUEST => Ok(None),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            StatusCode::UNAUTHORIZED => {
                 Err(FrError::AuthRequired("Nextcloud session expired".into()))
             }
+            StatusCode::FORBIDDEN => Err(FrError::PermissionDenied(
+                "You don't have permission to access this file thumbnail.".into(),
+            )),
             other => Err(FrError::Network(format!(
                 "Nextcloud thumbnail endpoint returned HTTP {}",
+                other.as_u16()
+            ))),
+        }
+    }
+
+    async fn resolve_file_by_id(&self, file_id: &str) -> Result<Option<FileEntry>> {
+        let Some(clean_id) = parse_positive_numeric_id(file_id) else {
+            return Ok(None);
+        };
+        let method = Method::from_bytes(b"SEARCH")
+            .map_err(|err| FrError::Other(format!("invalid WebDAV SEARCH method: {err}")))?;
+        let url = format!(
+            "{}/remote.php/dav/",
+            self.creds.server_url.trim_end_matches('/')
+        );
+        let encoded_user = utf8_percent_encode(&self.creds.login_name, PATH_SEGMENT_ENCODE_SET);
+        let body = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<d:searchrequest xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns">
+  <d:basicsearch>
+    <d:select>
+      <d:prop>
+        <d:resourcetype/>
+        <d:getcontentlength/>
+        <d:getcontenttype/>
+        <d:getetag/>
+        <d:getlastmodified/>
+        <oc:fileid/>
+        <oc:id/>
+      </d:prop>
+    </d:select>
+    <d:from>
+      <d:scope>
+        <d:href>/files/{encoded_user}</d:href>
+        <d:depth>infinity</d:depth>
+      </d:scope>
+    </d:from>
+    <d:where>
+      <d:eq>
+        <d:prop><oc:fileid/></d:prop>
+        <d:literal>{clean_id}</d:literal>
+      </d:eq>
+    </d:where>
+    <d:limit>
+      <d:nresults>1</d:nresults>
+    </d:limit>
+  </d:basicsearch>
+</d:searchrequest>"#
+        );
+
+        let resp = self
+            .client
+            .request(method, &url)
+            .basic_auth(&self.creds.login_name, Some(&self.creds.app_password))
+            .header("Content-Type", "text/xml; charset=utf-8")
+            .body(body)
+            .send()
+            .await
+            .map_err(|err| FrError::Network(format!("WebDAV SEARCH failed: {err}")))?;
+
+        match resp.status() {
+            StatusCode::MULTI_STATUS | StatusCode::OK => {
+                let xml = resp.text().await.map_err(|err| {
+                    FrError::Network(format!("failed reading WebDAV SEARCH XML: {err}"))
+                })?;
+                let entries =
+                    parse_multistatus_xml(&xml, &self.dav_base_path, &CloudPath::root(), false)?;
+                Ok(entries.into_iter().find(|e| e.id == clean_id))
+            }
+            StatusCode::UNAUTHORIZED => Err(FrError::AuthRequired(
+                "Nextcloud session expired or unauthorized".into(),
+            )),
+            StatusCode::FORBIDDEN => Err(FrError::PermissionDenied(
+                "You don't have permission to search files on Nextcloud.".into(),
+            )),
+            StatusCode::NOT_FOUND
+            | StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::NOT_IMPLEMENTED
+            | StatusCode::BAD_REQUEST => Ok(None),
+            other => Err(FrError::Network(format!(
+                "Nextcloud WebDAV SEARCH returned HTTP {}",
                 other.as_u16()
             ))),
         }
@@ -740,7 +933,42 @@ struct RawPropStat {
     mime_type: Option<String>,
     etag: Option<Etag>,
     modified_at: Option<DateTime<Utc>>,
-    file_id: Option<String>,
+    oc_fileid: Option<String>,
+    oc_id: Option<String>,
+}
+
+/// Parses a positive base-10 Nextcloud file ID that fits in `u64` (rejecting `"0"`, leading
+/// signs, non-digits, and integer overflow), returning its canonical decimal representation.
+fn parse_positive_numeric_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let parsed = trimmed.parse::<u64>().ok()?;
+    (parsed > 0).then(|| parsed.to_string())
+}
+
+/// Extracts a positive numeric file ID from Nextcloud's `<oc:id>` value:
+/// - pure positive numeric IDs (`"42"`, `"00000420"`), or
+/// - recognized Nextcloud composite IDs (`<digits>oc<alnum+>`, e.g. `"00009981ocabcdef1234"`).
+///
+/// Unknown opaque suffixes (e.g. `"123garbage"`) and zero/overflow IDs return `None` so the
+/// caller preserves the original opaque value instead of manufacturing an incorrect file ID.
+fn extract_numeric_id_from_oc_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(numeric) = parse_positive_numeric_id(trimmed) {
+        return Some(numeric);
+    }
+    let digits_len = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0 {
+        return None;
+    }
+    let suffix = &trimmed[digits_len..];
+    let instance_rest = suffix.strip_prefix("oc")?;
+    if instance_rest.is_empty() || !instance_rest.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    parse_positive_numeric_id(&trimmed[..digits_len])
 }
 
 #[derive(Default)]
@@ -847,10 +1075,10 @@ fn parse_multistatus_xml(
                                 }
                             }
                             "fileid" if !text.trim().is_empty() => {
-                                ps.file_id = Some(text.trim().to_owned());
+                                ps.oc_fileid = Some(text.trim().to_owned());
                             }
-                            "id" if ps.file_id.is_none() && !text.trim().is_empty() => {
-                                ps.file_id = Some(text.trim().to_owned());
+                            "id" if !text.trim().is_empty() => {
+                                ps.oc_id = Some(text.trim().to_owned());
                             }
                             _ => {}
                         }
@@ -901,7 +1129,8 @@ fn parse_multistatus_xml(
         let mut mime_type = None;
         let mut etag = None;
         let mut modified_at = None;
-        let mut file_id = None;
+        let mut oc_fileid = None;
+        let mut oc_id = None;
 
         for ps in resp.propstats {
             if !ps.status.contains(" 200") {
@@ -920,14 +1149,25 @@ fn parse_multistatus_xml(
             if ps.modified_at.is_some() {
                 modified_at = ps.modified_at;
             }
-            if ps.file_id.is_some() {
-                file_id = ps.file_id;
+            if ps.oc_fileid.is_some() {
+                oc_fileid = ps.oc_fileid;
+            }
+            if ps.oc_id.is_some() {
+                oc_id = ps.oc_id;
             }
         }
 
+        let resolved_id = oc_fileid
+            .as_deref()
+            .and_then(parse_positive_numeric_id)
+            .or_else(|| oc_id.as_deref().and_then(extract_numeric_id_from_oc_id))
+            .or(oc_fileid)
+            .or(oc_id)
+            .unwrap_or_else(|| cloud_path.as_str().to_owned());
+
         let name = cloud_path.file_name().unwrap_or("/").to_owned();
         entries.push(FileEntry {
-            id: file_id.unwrap_or_else(|| cloud_path.as_str().to_owned()),
+            id: resolved_id,
             name,
             path: cloud_path,
             kind: if is_dir {
@@ -1261,5 +1501,286 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, FrError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn webdav_propfind_prefers_numeric_oc_fileid_over_oc_id_across_propstats() {
+        let server = MockServer::start().await;
+        let xml = r#"<?xml version="1.0"?>
+        <d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+          <d:response>
+            <d:href>/remote.php/dav/files/alice/</d:href>
+            <d:propstat>
+              <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+              <d:status>HTTP/1.1 200 OK</d:status>
+            </d:propstat>
+          </d:response>
+          <d:response>
+            <d:href>/remote.php/dav/files/alice/fileid_first.pdf</d:href>
+            <d:propstat>
+              <d:prop>
+                <d:resourcetype/>
+                <oc:fileid>9981</oc:fileid>
+              </d:prop>
+              <d:status>HTTP/1.1 200 OK</d:status>
+            </d:propstat>
+            <d:propstat>
+              <d:prop>
+                <oc:id>00007777ocabcdef1234</oc:id>
+              </d:prop>
+              <d:status>HTTP/1.1 200 OK</d:status>
+            </d:propstat>
+          </d:response>
+          <d:response>
+            <d:href>/remote.php/dav/files/alice/oc_id_first.pdf</d:href>
+            <d:propstat>
+              <d:prop>
+                <d:resourcetype/>
+                <oc:id>00006666ocabcdef1234</oc:id>
+              </d:prop>
+              <d:status>HTTP/1.1 200 OK</d:status>
+            </d:propstat>
+            <d:propstat>
+              <d:prop>
+                <oc:fileid>8882</oc:fileid>
+              </d:prop>
+              <d:status>HTTP/1.1 200 OK</d:status>
+            </d:propstat>
+          </d:response>
+          <d:response>
+            <d:href>/remote.php/dav/files/alice/only_oc_id.pdf</d:href>
+            <d:propstat>
+              <d:prop>
+                <d:resourcetype/>
+                <oc:id>00000420ocabcdef1234</oc:id>
+              </d:prop>
+              <d:status>HTTP/1.1 200 OK</d:status>
+            </d:propstat>
+            <d:propstat>
+              <d:prop>
+                <oc:fileid>5555</oc:fileid>
+              </d:prop>
+              <d:status>HTTP/1.1 404 Not Found</d:status>
+            </d:propstat>
+          </d:response>
+          <d:response>
+            <d:href>/remote.php/dav/files/alice/malformed_suffix.pdf</d:href>
+            <d:propstat>
+              <d:prop>
+                <d:resourcetype/>
+                <oc:id>123garbage</oc:id>
+              </d:prop>
+              <d:status>HTTP/1.1 200 OK</d:status>
+            </d:propstat>
+          </d:response>
+          <d:response>
+            <d:href>/remote.php/dav/files/alice/zero_oc_id.pdf</d:href>
+            <d:propstat>
+              <d:prop>
+                <d:resourcetype/>
+                <oc:id>00000000ocabcdef1234</oc:id>
+              </d:prop>
+              <d:status>HTTP/1.1 200 OK</d:status>
+            </d:propstat>
+          </d:response>
+        </d:multistatus>"#;
+
+        Mock::given(method("PROPFIND"))
+            .and(path("/remote.php/dav/files/alice"))
+            .respond_with(ResponseTemplate::new(207).set_body_string(xml))
+            .mount(&server)
+            .await;
+
+        let backend = test_backend(server.uri());
+        let entries = backend.list(&CloudPath::root()).await.unwrap();
+        assert_eq!(entries.len(), 5);
+
+        let fileid_first = entries
+            .iter()
+            .find(|e| e.name == "fileid_first.pdf")
+            .unwrap();
+        assert_eq!(fileid_first.id, "9981");
+
+        let oc_id_first = entries
+            .iter()
+            .find(|e| e.name == "oc_id_first.pdf")
+            .unwrap();
+        assert_eq!(oc_id_first.id, "8882");
+
+        let only_oc = entries.iter().find(|e| e.name == "only_oc_id.pdf").unwrap();
+        assert_eq!(only_oc.id, "420");
+
+        let malformed = entries
+            .iter()
+            .find(|e| e.name == "malformed_suffix.pdf")
+            .unwrap();
+        assert_eq!(malformed.id, "123garbage");
+
+        let zero_oc = entries.iter().find(|e| e.name == "zero_oc_id.pdf").unwrap();
+        assert_eq!(zero_oc.id, "00000000ocabcdef1234");
+    }
+
+    #[tokio::test]
+    async fn webdav_resolve_file_by_id_queries_search_endpoint() {
+        let server = MockServer::start().await;
+        let xml = r#"<?xml version="1.0"?>
+        <d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+          <d:response>
+            <d:href>/remote.php/dav/files/alice/Shared/wing_mount.sldprt</d:href>
+            <d:propstat>
+              <d:prop>
+                <d:resourcetype/>
+                <d:getcontentlength>524288</d:getcontentlength>
+                <d:getcontenttype>application/octet-stream</d:getcontenttype>
+                <d:getetag>"abc123"</d:getetag>
+                <oc:fileid>9981</oc:fileid>
+              </d:prop>
+              <d:status>HTTP/1.1 200 OK</d:status>
+            </d:propstat>
+          </d:response>
+        </d:multistatus>"#;
+
+        Mock::given(method("SEARCH"))
+            .and(path("/remote.php/dav/"))
+            .and(wiremock::matchers::body_string_contains(
+                "<d:href>/files/alice</d:href>",
+            ))
+            .and(wiremock::matchers::body_string_contains(
+                "<d:literal>9981</d:literal>",
+            ))
+            .respond_with(ResponseTemplate::new(207).set_body_string(xml))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let backend = test_backend(server.uri());
+        let resolved = backend.resolve_file_by_id("9981").await.unwrap().unwrap();
+        assert_eq!(resolved.id, "9981");
+        assert_eq!(resolved.path.as_str(), "/Shared/wing_mount.sldprt");
+        assert_eq!(resolved.size, 524_288);
+
+        // Zero and non-numeric IDs must short-circuit without calling SEARCH.
+        assert!(backend.resolve_file_by_id("0").await.unwrap().is_none());
+        assert!(
+            backend
+                .resolve_file_by_id("not-a-number")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn webdav_distinguishes_403_permission_denied_from_401_auth_required() {
+        let server = MockServer::start().await;
+        Mock::given(method("PROPFIND"))
+            .and(path("/remote.php/dav/files/alice/restricted.md"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        Mock::given(method("PROPFIND"))
+            .and(path("/remote.php/dav/files/alice/expired.md"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+
+        let backend = test_backend(server.uri());
+        let forbidden = backend
+            .stat(&CloudPath::parse("/restricted.md").unwrap())
+            .await
+            .unwrap_err();
+        assert!(matches!(forbidden, FrError::PermissionDenied(_)));
+
+        let expired = backend
+            .stat(&CloudPath::parse("/expired.md").unwrap())
+            .await
+            .unwrap_err();
+        assert!(matches!(expired, FrError::AuthRequired(_)));
+    }
+
+    #[tokio::test]
+    async fn webdav_conditional_reads_and_large_guarded_put_enforce_if_match() {
+        let server = MockServer::start().await;
+
+        // Conditional GET returns 412 Conflict when ETag changed.
+        Mock::given(method("GET"))
+            .and(path("/remote.php/dav/files/alice/replaced.md"))
+            .and(header("If-Match", "\"etag-old\""))
+            .respond_with(ResponseTemplate::new(412))
+            .mount(&server)
+            .await;
+
+        // Conditional Range GET enforces If-Match and validates returned ETag.
+        Mock::given(method("GET"))
+            .and(path("/remote.php/dav/files/alice/video.mp4"))
+            .and(header("Range", "bytes=0-3"))
+            .and(header("If-Match", "\"etag-v1\""))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("ETag", "\"etag-v1\"")
+                    .set_body_bytes(b"ftyp".as_slice()),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/remote.php/dav/files/alice/video.mp4"))
+            .and(header("Range", "bytes=0-3"))
+            .and(header("If-Match", "\"etag-stale\""))
+            .respond_with(ResponseTemplate::new(412))
+            .mount(&server)
+            .await;
+
+        // Guarded write exceeding chunk_threshold MUST use atomic single PUT with If-Match
+        // rather than chunked MKCOL/MOVE.
+        Mock::given(method("PUT"))
+            .and(path("/remote.php/dav/files/alice/large_doc.md"))
+            .and(header("If-Match", "\"etag-v1\""))
+            .respond_with(ResponseTemplate::new(204).insert_header("ETag", "\"etag-v2\""))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let backend = test_backend(server.uri()).with_chunk_config(5, 4);
+
+        let read_err = backend
+            .read_if_match(
+                &CloudPath::parse("/replaced.md").unwrap(),
+                &Etag::new("etag-old"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(read_err, FrError::Conflict { .. }));
+
+        let ok_range = backend
+            .read_range_if_match(
+                &CloudPath::parse("/video.mp4").unwrap(),
+                0,
+                Some(3),
+                &Etag::new("etag-v1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_range.as_ref(), b"ftyp");
+
+        let stale_range = backend
+            .read_range_if_match(
+                &CloudPath::parse("/video.mp4").unwrap(),
+                0,
+                Some(3),
+                &Etag::new("etag-stale"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(stale_range, FrError::Conflict { .. }));
+
+        let new_etag = backend
+            .write(
+                &CloudPath::parse("/large_doc.md").unwrap(),
+                Bytes::from_static(b"0123456789-bigger-than-threshold"),
+                Some(&Etag::new("etag-v1")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(new_etag, Etag::new("etag-v2"));
     }
 }
