@@ -1234,6 +1234,21 @@ describe("File identity, draft recovery, and stale-request guards", () => {
           await Promise.resolve();
         });
         expect(storedDrafts.has("file-id:9981")).toBe(false);
+
+        // Reopening after Save copy MUST NOT show a resurrected recovery draft banner.
+        await act(async () => {
+          root.render(
+            <MarkdownEditor
+              key={`run-${mode}-2`}
+              path="/Projects/spec.md"
+              expectedFileId="9981"
+            />,
+          );
+        });
+        await act(async () => {
+          await Promise.resolve();
+        });
+        expect(host.textContent).not.toContain("Unsaved local draft found");
         continue;
       }
 
@@ -1261,6 +1276,411 @@ describe("File identity, draft recovery, and stale-request guards", () => {
         await Promise.resolve();
       });
       expect(host.textContent).not.toContain("Unsaved local draft found");
+    }
+  });
+
+  it("cleans up obsolete drafts drained mid-save AND mid-save 800ms debounce writes for both Save and Save copy", async () => {
+    for (const mode of ["save", "copy"] as const) {
+      // Scenario A: debounced queue (A -> B) drains while deferred remote Save/Save copy of C is still in flight.
+      vi.useFakeTimers();
+      try {
+        const storedDrafts = new Map<
+          string,
+          { content: string; baseEtag: string | null; updatedAtMs: number }
+        >();
+        let clock = 1000;
+        let releaseWriteA!: () => void;
+        let resolveRemote!: () => void;
+        let holdNextDraft = false;
+
+        mocks.saveMarkdownDraft.mockReset();
+        mocks.discardMarkdownDraft.mockReset();
+        mocks.readMarkdownFile.mockReset();
+        mocks.saveMarkdownFile.mockReset();
+        mocks.saveMarkdownCopy.mockReset();
+
+        mocks.saveMarkdownDraft.mockImplementation(
+          (
+            p: string,
+            content: string,
+            baseEtag: string | null,
+            fileId: string | null,
+          ) => {
+            const key = fileId ? `file-id:${fileId}` : `path:${p}`;
+            if (holdNextDraft) {
+              holdNextDraft = false;
+              return new Promise<void>((resolve) => {
+                releaseWriteA = () => {
+                  clock += 10;
+                  storedDrafts.set(key, {
+                    content,
+                    baseEtag,
+                    updatedAtMs: clock,
+                  });
+                  resolve();
+                };
+              });
+            }
+            clock += 10;
+            storedDrafts.set(key, { content, baseEtag, updatedAtMs: clock });
+            return Promise.resolve();
+          },
+        );
+        mocks.discardMarkdownDraft.mockImplementation(
+          (p: string, fileId: string | null) => {
+            const key = fileId ? `file-id:${fileId}` : `path:${p}`;
+            storedDrafts.delete(key);
+            return Promise.resolve();
+          },
+        );
+        mocks.readMarkdownFile.mockImplementation(
+          (p: string, fileId: string | null) => {
+            const key = fileId ? `file-id:${fileId}` : `path:${p}`;
+            const existing = storedDrafts.get(key);
+            return Promise.resolve({
+              path: p,
+              name: "spec.md",
+              content: "# Server",
+              etag: "etag-1",
+              draft: existing
+                ? {
+                    path: p,
+                    content: existing.content,
+                    baseEtag: existing.baseEtag,
+                    updatedAtMs: existing.updatedAtMs,
+                  }
+                : null,
+            });
+          },
+        );
+        mocks.saveMarkdownFile.mockImplementation(
+          (
+            p: string,
+            content: string,
+            _etag: string | null,
+            _force: boolean,
+            fileId: string | null,
+          ) => {
+            if (mode === "copy") {
+              return Promise.reject({
+                code: "conflict",
+                title: "Conflict",
+                message: "Remote updated",
+                recoveryHint: null,
+                technicalDetails: null,
+              });
+            }
+            const saveStartedAt = clock;
+            const key = fileId ? `file-id:${fileId}` : `path:${p}`;
+            return new Promise<{ path: string; etag: string }>((resolve) => {
+              resolveRemote = () => {
+                // Simulate cache.rs SQLite predicate: preserves draft written after saveStartedAt with different content.
+                const cur = storedDrafts.get(key);
+                if (
+                  cur &&
+                  (cur.content === content || cur.updatedAtMs < saveStartedAt)
+                ) {
+                  storedDrafts.delete(key);
+                } else if (cur && cur.baseEtag === "etag-1") {
+                  cur.baseEtag = "etag-2";
+                }
+                resolve({ path: p, etag: "etag-2" });
+              };
+            });
+          },
+        );
+        mocks.saveMarkdownCopy.mockImplementation(
+          (p: string, content: string, fileId: string | null) => {
+            const saveStartedAt = clock;
+            const key = fileId ? `file-id:${fileId}` : `path:${p}`;
+            return new Promise<{ path: string; etag: string }>((resolve) => {
+              resolveRemote = () => {
+                const cur = storedDrafts.get(key);
+                if (
+                  cur &&
+                  (cur.content === content || cur.updatedAtMs < saveStartedAt)
+                ) {
+                  storedDrafts.delete(key);
+                }
+                resolve({
+                  path: "/Projects/spec (copy).md",
+                  etag: "etag-copy",
+                });
+              };
+            });
+          },
+        );
+
+        await act(async () => {
+          root.render(
+            <MarkdownEditor
+              key={`drain-${mode}-1`}
+              path="/Projects/spec.md"
+              expectedFileId={`drain-${mode}`}
+            />,
+          );
+        });
+        const rawBtn = host.querySelector<HTMLButtonElement>(
+          'button[aria-label="Raw Markdown mode"]',
+        );
+        await act(async () => {
+          rawBtn!.click();
+        });
+        const textarea = host.querySelector<HTMLTextAreaElement>(
+          'textarea[aria-label="Raw Markdown source"]',
+        );
+
+        if (mode === "copy") {
+          await act(async () => {
+            setNativeTextareaValue(textarea!, "# Trigger conflict");
+          });
+          const saveBtn = host.querySelector<HTMLButtonElement>(
+            'button[aria-label="Save note"]',
+          );
+          await act(async () => {
+            saveBtn!.click();
+          });
+        }
+
+        // Fire debounced A (held pending) and debounced B (queued behind A), then edit C and start deferred Save/Save copy C.
+        holdNextDraft = true;
+        await act(async () => {
+          setNativeTextareaValue(textarea!, "# Drained A");
+        });
+        await act(async () => {
+          vi.advanceTimersByTime(850);
+        });
+        await act(async () => {
+          setNativeTextareaValue(textarea!, "# Drained B");
+        });
+        await act(async () => {
+          vi.advanceTimersByTime(850);
+        });
+        await act(async () => {
+          setNativeTextareaValue(textarea!, "# Saved C");
+        });
+
+        const triggerBtn =
+          mode === "save"
+            ? host.querySelector<HTMLButtonElement>(
+                'button[aria-label="Save note"]',
+              )
+            : Array.from(host.querySelectorAll("button")).find((b) =>
+                b.textContent?.includes("Save copy"),
+              );
+        expect(triggerBtn).toBeTruthy();
+        await act(async () => {
+          triggerBtn!.click();
+        });
+
+        // Drain A -> B completely BEFORE remote Save/Save copy resolves (queue is now empty and SQLite holds "# Drained B").
+        await act(async () => {
+          releaseWriteA();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(storedDrafts.get(`file-id:drain-${mode}`)?.content).toBe(
+          "# Drained B",
+        );
+
+        // Now resolve remote Save/Save copy C: post-save cleanup MUST remove obsolete B.
+        await act(async () => {
+          resolveRemote();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(storedDrafts.has(`file-id:drain-${mode}`)).toBe(false);
+
+        // Reopen and verify no recovery prompt appears.
+        await act(async () => {
+          root.render(
+            <MarkdownEditor
+              key={`drain-${mode}-2`}
+              path="/Projects/spec.md"
+              expectedFileId={`drain-${mode}`}
+            />,
+          );
+        });
+        await act(async () => {
+          await Promise.resolve();
+        });
+        expect(host.textContent).not.toContain("Unsaved local draft found");
+      } finally {
+        vi.useRealTimers();
+      }
+
+      // Scenario B: 800ms debounce fires AFTER remote Save/Save copy C starts, and finishes AFTER save succeeds.
+      vi.useFakeTimers();
+      try {
+        const storedDrafts = new Map<string, string>();
+        let resolveRemote!: () => void;
+        let releaseDebounceDraft!: () => void;
+        let holdDebounceDraft = false;
+
+        mocks.saveMarkdownDraft.mockReset();
+        mocks.discardMarkdownDraft.mockReset();
+        mocks.readMarkdownFile.mockReset();
+        mocks.saveMarkdownFile.mockReset();
+        mocks.saveMarkdownCopy.mockReset();
+
+        mocks.saveMarkdownDraft.mockImplementation(
+          (
+            p: string,
+            content: string,
+            _baseEtag: string | null,
+            fileId: string | null,
+          ) => {
+            const key = fileId ? `file-id:${fileId}` : `path:${p}`;
+            if (holdDebounceDraft) {
+              holdDebounceDraft = false;
+              return new Promise<void>((resolve) => {
+                releaseDebounceDraft = () => {
+                  storedDrafts.set(key, content);
+                  resolve();
+                };
+              });
+            }
+            storedDrafts.set(key, content);
+            return Promise.resolve();
+          },
+        );
+        mocks.discardMarkdownDraft.mockImplementation(
+          (p: string, fileId: string | null) => {
+            const key = fileId ? `file-id:${fileId}` : `path:${p}`;
+            storedDrafts.delete(key);
+            return Promise.resolve();
+          },
+        );
+        mocks.readMarkdownFile.mockImplementation(
+          (p: string, fileId: string | null) => {
+            const key = fileId ? `file-id:${fileId}` : `path:${p}`;
+            const existing = storedDrafts.get(key);
+            return Promise.resolve({
+              path: p,
+              name: "spec.md",
+              content: "# Server",
+              etag: "etag-1",
+              draft: existing
+                ? {
+                    path: p,
+                    content: existing,
+                    baseEtag: "etag-1",
+                    updatedAtMs: 1700000000000,
+                  }
+                : null,
+            });
+          },
+        );
+        mocks.saveMarkdownFile.mockImplementation((p: string) => {
+          if (mode === "copy") {
+            return Promise.reject({
+              code: "conflict",
+              title: "Conflict",
+              message: "Remote updated",
+              recoveryHint: null,
+              technicalDetails: null,
+            });
+          }
+          return new Promise<{ path: string; etag: string }>((resolve) => {
+            resolveRemote = () => resolve({ path: p, etag: "etag-2" });
+          });
+        });
+        mocks.saveMarkdownCopy.mockImplementation(
+          () =>
+            new Promise<{ path: string; etag: string }>((resolve) => {
+              resolveRemote = () =>
+                resolve({
+                  path: "/Projects/spec (copy).md",
+                  etag: "etag-copy",
+                });
+            }),
+        );
+
+        await act(async () => {
+          root.render(
+            <MarkdownEditor
+              key={`debounce-${mode}-1`}
+              path="/Projects/spec.md"
+              expectedFileId={`debounce-${mode}`}
+            />,
+          );
+        });
+        const rawBtn = host.querySelector<HTMLButtonElement>(
+          'button[aria-label="Raw Markdown mode"]',
+        );
+        await act(async () => {
+          rawBtn!.click();
+        });
+        const textarea = host.querySelector<HTMLTextAreaElement>(
+          'textarea[aria-label="Raw Markdown source"]',
+        );
+
+        if (mode === "copy") {
+          await act(async () => {
+            setNativeTextareaValue(textarea!, "# Trigger conflict");
+          });
+          const saveBtn = host.querySelector<HTMLButtonElement>(
+            'button[aria-label="Save note"]',
+          );
+          await act(async () => {
+            saveBtn!.click();
+          });
+        }
+
+        await act(async () => {
+          setNativeTextareaValue(textarea!, "# Debounced Final C");
+        });
+
+        // Start deferred remote Save / Save copy BEFORE the 800ms debounce fires.
+        const triggerBtn =
+          mode === "save"
+            ? host.querySelector<HTMLButtonElement>(
+                'button[aria-label="Save note"]',
+              )
+            : Array.from(host.querySelectorAll("button")).find((b) =>
+                b.textContent?.includes("Save copy"),
+              );
+        expect(triggerBtn).toBeTruthy();
+        await act(async () => {
+          triggerBtn!.click();
+        });
+
+        // Now advance 800ms while remote Save / Save copy is STILL in flight, holding the debounce write pending.
+        holdDebounceDraft = true;
+        await act(async () => {
+          vi.advanceTimersByTime(850);
+        });
+
+        // Resolve remote Save / Save copy BEFORE the debounce write completes, then release the debounce write.
+        await act(async () => {
+          resolveRemote();
+          await Promise.resolve();
+        });
+        await act(async () => {
+          releaseDebounceDraft();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+
+        expect(storedDrafts.has(`file-id:debounce-${mode}`)).toBe(false);
+
+        // Reopen and verify no resurrected draft prompt appears.
+        await act(async () => {
+          root.render(
+            <MarkdownEditor
+              key={`debounce-${mode}-2`}
+              path="/Projects/spec.md"
+              expectedFileId={`debounce-${mode}`}
+            />,
+          );
+        });
+        await act(async () => {
+          await Promise.resolve();
+        });
+        expect(host.textContent).not.toContain("Unsaved local draft found");
+      } finally {
+        vi.useRealTimers();
+      }
     }
   });
 });

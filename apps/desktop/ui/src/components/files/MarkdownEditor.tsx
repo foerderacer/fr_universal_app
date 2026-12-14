@@ -68,16 +68,27 @@ interface MarkdownEditorProps {
 }
 
 const draftMutationQueues = new Map<string, Promise<void>>();
-const draftMutationSeqs = new Map<string, number>();
-const draftSaveCutoffs = new Map<string, number>();
+const draftEditGenerations = new Map<string, number>();
+const draftSavedGenerations = new Map<string, number>();
 
 function draftQueueKey(path: string, expectedFileId: string | null): string {
   return expectedFileId ? `file-id:${expectedFileId}` : `path:${path}`;
 }
 
-function nextDraftSeq(key: string): number {
-  const next = (draftMutationSeqs.get(key) ?? 0) + 1;
-  draftMutationSeqs.set(key, next);
+function currentDraftEditGeneration(
+  path: string,
+  expectedFileId: string | null,
+): number {
+  return draftEditGenerations.get(draftQueueKey(path, expectedFileId)) ?? 0;
+}
+
+function nextDraftEditGeneration(
+  path: string,
+  expectedFileId: string | null,
+): number {
+  const key = draftQueueKey(path, expectedFileId);
+  const next = (draftEditGenerations.get(key) ?? 0) + 1;
+  draftEditGenerations.set(key, next);
   return next;
 }
 
@@ -85,17 +96,13 @@ function enqueueDraftMutation<T>(
   path: string,
   expectedFileId: string | null,
   op: () => Promise<T>,
-  options?: { allowCutoff?: boolean; runOnlyIfLatestSeq?: boolean },
+  options?: { minUnSavedEditGeneration?: number },
 ): Promise<T | undefined> {
   const key = draftQueueKey(path, expectedFileId);
-  const opSeq = nextDraftSeq(key);
   const run = (): Promise<T | undefined> => {
-    if (options?.allowCutoff && opSeq <= (draftSaveCutoffs.get(key) ?? 0)) {
-      return Promise.resolve(undefined);
-    }
     if (
-      options?.runOnlyIfLatestSeq &&
-      draftMutationSeqs.get(key) !== opSeq
+      options?.minUnSavedEditGeneration !== undefined &&
+      options.minUnSavedEditGeneration <= (draftSavedGenerations.get(key) ?? 0)
     ) {
       return Promise.resolve(undefined);
     }
@@ -132,29 +139,23 @@ async function awaitPendingDraftMutations(
 function reconcileDraftQueueAfterRemoteSave(
   path: string,
   expectedFileId: string | null,
-  saveSeq: number,
-  cleanInFlightStaleDraft: boolean,
+  savedEditGeneration: number,
 ): void {
   const key = draftQueueKey(path, expectedFileId);
-  const prevCutoff = draftSaveCutoffs.get(key) ?? 0;
-  if (saveSeq > prevCutoff) {
-    draftSaveCutoffs.set(key, saveSeq);
+  const prevSaved = draftSavedGenerations.get(key) ?? 0;
+  if (savedEditGeneration > prevSaved) {
+    draftSavedGenerations.set(key, savedEditGeneration);
   }
-  // If an earlier draft write was already in flight when the remote save succeeded
-  // and no newer edits/mutations have been queued after `saveSeq`, discard whatever
-  // stale snapshot that in-flight write may have persisted once it finishes.
-  if (
-    cleanInFlightStaleDraft &&
-    draftMutationQueues.has(key) &&
-    (draftMutationSeqs.get(key) ?? 0) === saveSeq
-  ) {
-    void enqueueDraftMutation(
-      path,
-      expectedFileId,
-      () => discardMarkdownDraft(path, expectedFileId),
-      { runOnlyIfLatestSeq: true },
-    ).catch(() => {});
-  }
+  // Unconditionally queue post-save draft cleanup behind any in-flight or queued
+  // draft writes so obsolete snapshots (whether drained during save or written by
+  // a debounce firing with the same edit generation) are deleted, while genuinely
+  // newer edit generations (> savedEditGeneration) are always preserved.
+  void enqueueDraftMutation(path, expectedFileId, () => {
+    if ((draftEditGenerations.get(key) ?? 0) > savedEditGeneration) {
+      return Promise.resolve();
+    }
+    return discardMarkdownDraft(path, expectedFileId);
+  }).catch(() => {});
 }
 
 function saveMarkdownDraftSerialized(
@@ -162,12 +163,13 @@ function saveMarkdownDraftSerialized(
   content: string,
   baseEtag: Etag | null,
   expectedFileId: string | null,
+  editGeneration: number,
 ): Promise<void> {
   return enqueueDraftMutation(
     path,
     expectedFileId,
     () => saveMarkdownDraft(path, content, baseEtag, expectedFileId),
-    { allowCutoff: true },
+    { minUnSavedEditGeneration: editGeneration },
   ).then(() => undefined);
 }
 
@@ -414,6 +416,7 @@ export function MarkdownEditor({
         cur.markdown,
         cur.etag,
         cur.expectedFileId,
+        submittedVersion,
       );
       if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) {
         return true;
@@ -428,6 +431,7 @@ export function MarkdownEditor({
           latestDraftRef.current.markdown,
           latestDraftRef.current.etag,
           cur.expectedFileId,
+          editVersionRef.current,
         )
           .then(() => {
             if (
@@ -503,7 +507,10 @@ export function MarkdownEditor({
         return;
       }
       const md = turndown.turndown(ed.getHTML());
-      editVersionRef.current += 1;
+      editVersionRef.current = nextDraftEditGeneration(
+        latestDraftRef.current.path,
+        latestDraftRef.current.expectedFileId,
+      );
       latestDraftRef.current = {
         ...latestDraftRef.current,
         markdown: md,
@@ -556,7 +563,7 @@ export function MarkdownEditor({
     const seq = ++loadSeqRef.current;
     const reqExpectedFileId = expectedFileId;
     const targetKey = `${path}\0${reqExpectedFileId ?? ""}`;
-    editVersionRef.current = 0;
+    editVersionRef.current = currentDraftEditGeneration(path, reqExpectedFileId);
     lastFlushedVersionRef.current = null;
     loadedTargetKeyRef.current = null;
     latestDraftRef.current = {
@@ -586,7 +593,10 @@ export function MarkdownEditor({
       if (loadSeqRef.current !== seq) return;
       const loaded = await readMarkdownFile(path, reqExpectedFileId);
       if (loadSeqRef.current !== seq) return;
-      editVersionRef.current = 0;
+      editVersionRef.current = currentDraftEditGeneration(
+        path,
+        reqExpectedFileId,
+      );
       loadedTargetKeyRef.current = targetKey;
       latestDraftRef.current = {
         dirty: false,
@@ -629,8 +639,15 @@ export function MarkdownEditor({
   useEffect(() => {
     const targetKey = `${path}\0${expectedFileId ?? ""}`;
     if (!dirty || !doc || loadedTargetKeyRef.current !== targetKey) return;
+    const snapVersion = editVersionRef.current;
     const handle = window.setTimeout(() => {
-      void saveMarkdownDraftSerialized(path, markdown, etag, expectedFileId)
+      void saveMarkdownDraftSerialized(
+        path,
+        markdown,
+        etag,
+        expectedFileId,
+        snapVersion,
+      )
         .then(() => {
           if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) {
             return;
@@ -665,6 +682,7 @@ export function MarkdownEditor({
           cur.markdown,
           cur.etag,
           cur.expectedFileId,
+          editVersionRef.current,
         ).catch(() => {});
         if (cur.draftPersistFailed) {
           e.preventDefault();
@@ -689,6 +707,7 @@ export function MarkdownEditor({
           cur.markdown,
           cur.etag,
           cur.expectedFileId,
+          editVersionRef.current,
         ).catch(() => {});
       }
     };
@@ -706,7 +725,6 @@ export function MarkdownEditor({
       const reqExpectedFileId = expectedFileId;
       const submittedVersion = editVersionRef.current;
       const submittedText = latestDraftRef.current.markdown;
-      const saveSeq = nextDraftSeq(draftQueueKey(path, reqExpectedFileId));
       setSaving(true);
       setError(null);
       setSavedNotice(null);
@@ -729,8 +747,7 @@ export function MarkdownEditor({
         reconcileDraftQueueAfterRemoteSave(
           path,
           reqExpectedFileId,
-          saveSeq,
-          !editedDuringSave,
+          submittedVersion,
         );
 
         if (!isActive) {
@@ -763,6 +780,7 @@ export function MarkdownEditor({
             newerText,
             res.etag,
             reqExpectedFileId,
+            editVersionRef.current,
           )
             .then(() => {
               if (
@@ -812,6 +830,7 @@ export function MarkdownEditor({
               fallbackText,
               etag,
               reqExpectedFileId,
+              editVersionRef.current,
             );
             if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) {
               return;
@@ -838,6 +857,7 @@ export function MarkdownEditor({
               fallbackText,
               etag,
               reqExpectedFileId,
+              editVersionRef.current,
             );
             if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) {
               return;
@@ -878,6 +898,7 @@ export function MarkdownEditor({
           latestDraftRef.current.markdown,
           etag,
           expectedFileId,
+          submittedVersion,
         );
         if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) {
           return;
@@ -906,6 +927,7 @@ export function MarkdownEditor({
           latestDraftRef.current.markdown,
           etag,
           expectedFileId,
+          editVersionRef.current,
         )
           .then(() => {
             if (
@@ -954,7 +976,6 @@ export function MarkdownEditor({
     const reqExpectedFileId = expectedFileId;
     const submittedVersion = editVersionRef.current;
     const submittedText = latestDraftRef.current.markdown;
-    const saveSeq = nextDraftSeq(draftQueueKey(path, reqExpectedFileId));
     setSaving(true);
     setError(null);
     try {
@@ -970,8 +991,7 @@ export function MarkdownEditor({
       reconcileDraftQueueAfterRemoteSave(
         path,
         reqExpectedFileId,
-        saveSeq,
-        !editedDuringSave,
+        submittedVersion,
       );
 
       if (!isActive) {
@@ -998,6 +1018,7 @@ export function MarkdownEditor({
           newerText,
           etag,
           reqExpectedFileId,
+          editVersionRef.current,
         )
           .then(() => {
             if (
@@ -1040,7 +1061,7 @@ export function MarkdownEditor({
     const diverged = Boolean(
       draft.baseEtag && doc.etag && draft.baseEtag !== doc.etag,
     );
-    editVersionRef.current += 1;
+    editVersionRef.current = nextDraftEditGeneration(path, expectedFileId);
     latestDraftRef.current = {
       ...latestDraftRef.current,
       markdown: draft.content,
@@ -1089,7 +1110,7 @@ export function MarkdownEditor({
           .setImage({ src: proxyUrl ?? relLink, alt: file.name })
           .run();
       } else {
-        editVersionRef.current += 1;
+        editVersionRef.current = nextDraftEditGeneration(path, expectedFileId);
         const next = `${latestDraftRef.current.markdown}\n\n![${file.name}](${relLink})\n`;
         latestDraftRef.current = {
           ...latestDraftRef.current,
@@ -1554,7 +1575,10 @@ export function MarkdownEditor({
             onChange={(e) => {
               if (!canEditRef.current) return;
               const next = e.target.value;
-              editVersionRef.current += 1;
+              editVersionRef.current = nextDraftEditGeneration(
+                path,
+                expectedFileId,
+              );
               latestDraftRef.current = {
                 ...latestDraftRef.current,
                 markdown: next,
