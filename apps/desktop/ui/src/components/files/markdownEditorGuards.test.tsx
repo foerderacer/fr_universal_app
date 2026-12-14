@@ -942,4 +942,325 @@ describe("File identity, draft recovery, and stale-request guards", () => {
 
     expect(storedDrafts.get("file-id:9981")).toBe("# Draft B");
   });
+
+  it("awaits pending draft mutations before reading recovery state on remount so Restore never overwrites newer edits", async () => {
+    const storedDrafts = new Map<string, { content: string; baseEtag: string | null }>();
+    let releaseWriteA!: () => void;
+    let firstWrite = true;
+
+    mocks.saveMarkdownDraft.mockImplementation(
+      (p: string, content: string, baseEtag: string | null, fileId: string | null) => {
+        const key = fileId ? `file-id:${fileId}` : `path:${p}`;
+        if (firstWrite) {
+          firstWrite = false;
+          return new Promise<void>((resolve) => {
+            releaseWriteA = () => {
+              storedDrafts.set(key, { content, baseEtag });
+              resolve();
+            };
+          });
+        }
+        storedDrafts.set(key, { content, baseEtag });
+        return Promise.resolve();
+      },
+    );
+    mocks.readMarkdownFile.mockImplementation((p: string, fileId: string | null) => {
+      const key = fileId ? `file-id:${fileId}` : `path:${p}`;
+      const existing = storedDrafts.get(key);
+      return Promise.resolve({
+        path: p,
+        name: "spec.md",
+        content: "# Initial",
+        etag: "etag-1",
+        draft: existing
+          ? {
+              path: p,
+              content: existing.content,
+              baseEtag: existing.baseEtag,
+              updatedAtMs: 1700000000000,
+            }
+          : null,
+      });
+    });
+
+    let flushRef: (() => Promise<boolean>) | null = null;
+    await act(async () => {
+      root.render(
+        <MarkdownEditor
+          key="mount-1"
+          path="/Projects/spec.md"
+          expectedFileId="9981"
+          onRegisterFlushDraft={(fn) => {
+            flushRef = fn;
+          }}
+        />,
+      );
+    });
+
+    const rawBtn = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Raw Markdown mode"]',
+    );
+    await act(async () => {
+      rawBtn!.click();
+    });
+    const textarea = host.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="Raw Markdown source"]',
+    );
+
+    // Flush A remains pending; user edits B and unmounts (queuing B behind A).
+    await act(async () => {
+      setNativeTextareaValue(textarea!, "# Draft A");
+    });
+    const flushAPromise = flushRef!();
+    await act(async () => {
+      setNativeTextareaValue(textarea!, "# Draft B");
+    });
+    await act(async () => {
+      root.render(<div />);
+    });
+
+    // Remount immediately while A is still pending: readMarkdownFile MUST wait for A -> B.
+    mocks.readMarkdownFile.mockClear();
+    await act(async () => {
+      root.render(
+        <MarkdownEditor
+          key="mount-2"
+          path="/Projects/spec.md"
+          expectedFileId="9981"
+        />,
+      );
+    });
+    expect(mocks.readMarkdownFile).not.toHaveBeenCalled();
+
+    // Release A so A -> B completes, then remount reads B (not A).
+    await act(async () => {
+      releaseWriteA();
+      await flushAPromise;
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mocks.readMarkdownFile).toHaveBeenCalledTimes(1);
+    expect(storedDrafts.get("file-id:9981")?.content).toBe("# Draft B");
+
+    // Restoring the displayed draft must restore B (never A) and leave storage at B.
+    const restoreBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Restore",
+    );
+    expect(restoreBtn).toBeDefined();
+    await act(async () => {
+      restoreBtn!.click();
+    });
+    const rawBtn2 = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Raw Markdown mode"]',
+    );
+    await act(async () => {
+      rawBtn2!.click();
+    });
+    const textarea2 = host.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="Raw Markdown source"]',
+    );
+    expect(textarea2!.value).toBe("# Draft B");
+    expect(storedDrafts.get("file-id:9981")?.content).toBe("# Draft B");
+  });
+
+  it("prevents remote Save and Save copy from resurrecting stale pending or queued drafts", async () => {
+    for (const mode of ["save", "copy"] as const) {
+      const storedDrafts = new Map<string, { content: string; baseEtag: string | null }>();
+      let releaseWriteA!: () => void;
+      let firstWrite = true;
+      let serverContent = "# Initial";
+      let serverEtag = "etag-1";
+
+      mocks.saveMarkdownDraft.mockReset();
+      mocks.discardMarkdownDraft.mockReset();
+      mocks.readMarkdownFile.mockReset();
+      mocks.saveMarkdownFile.mockReset();
+      mocks.saveMarkdownCopy.mockReset();
+
+      mocks.saveMarkdownDraft.mockImplementation(
+        (p: string, content: string, baseEtag: string | null, fileId: string | null) => {
+          const key = fileId ? `file-id:${fileId}` : `path:${p}`;
+          if (firstWrite) {
+            firstWrite = false;
+            return new Promise<void>((resolve) => {
+              releaseWriteA = () => {
+                storedDrafts.set(key, { content, baseEtag });
+                resolve();
+              };
+            });
+          }
+          storedDrafts.set(key, { content, baseEtag });
+          return Promise.resolve();
+        },
+      );
+      mocks.discardMarkdownDraft.mockImplementation(
+        (p: string, fileId: string | null) => {
+          const key = fileId ? `file-id:${fileId}` : `path:${p}`;
+          storedDrafts.delete(key);
+          return Promise.resolve();
+        },
+      );
+      mocks.readMarkdownFile.mockImplementation(
+        (p: string, fileId: string | null) => {
+          const key = fileId ? `file-id:${fileId}` : `path:${p}`;
+          const existing = storedDrafts.get(key);
+          return Promise.resolve({
+            path: p,
+            name: "spec.md",
+            content: serverContent,
+            etag: serverEtag,
+            draft: existing
+              ? {
+                  path: p,
+                  content: existing.content,
+                  baseEtag: existing.baseEtag,
+                  updatedAtMs: 1700000000000,
+                }
+              : null,
+          });
+        },
+      );
+      mocks.saveMarkdownFile.mockImplementation(
+        (p: string, content: string, _etag: string | null, _force: boolean, fileId: string | null) => {
+          if (mode === "copy") {
+            return Promise.reject({
+              code: "conflict",
+              title: "Conflict",
+              message: "Remote updated",
+              recoveryHint: null,
+              technicalDetails: null,
+            });
+          }
+          const key = fileId ? `file-id:${fileId}` : `path:${p}`;
+          serverContent = content;
+          serverEtag = "etag-2";
+          storedDrafts.delete(key);
+          return Promise.resolve({ path: p, etag: serverEtag });
+        },
+      );
+      mocks.saveMarkdownCopy.mockImplementation(
+        (p: string, _content: string, fileId: string | null) => {
+          const key = fileId ? `file-id:${fileId}` : `path:${p}`;
+          storedDrafts.delete(key);
+          return Promise.resolve({
+            path: "/Projects/spec (copy).md",
+            etag: "etag-copy",
+          });
+        },
+      );
+
+      let flushRef: (() => Promise<boolean>) | null = null;
+      await act(async () => {
+        root.render(
+          <MarkdownEditor
+            key={`run-${mode}-1`}
+            path="/Projects/spec.md"
+            expectedFileId="9981"
+            onRegisterFlushDraft={(fn) => {
+              flushRef = fn;
+            }}
+          />,
+        );
+      });
+
+      const rawBtn = host.querySelector<HTMLButtonElement>(
+        'button[aria-label="Raw Markdown mode"]',
+      );
+      await act(async () => {
+        rawBtn!.click();
+      });
+      const textarea = host.querySelector<HTMLTextAreaElement>(
+        'textarea[aria-label="Raw Markdown source"]',
+      );
+
+      // Enqueue pending A and queued B before remote save/copy of C.
+      await act(async () => {
+        setNativeTextareaValue(textarea!, "# Draft A");
+      });
+      const flushAPromise = flushRef!();
+      await act(async () => {
+        setNativeTextareaValue(textarea!, "# Draft B");
+      });
+      const flushBPromise = flushRef!();
+
+      // Edit to C and execute remote Save (or trigger conflict -> Save copy).
+      await act(async () => {
+        setNativeTextareaValue(textarea!, "# Final C");
+      });
+      const saveBtn = host.querySelector<HTMLButtonElement>(
+        'button[aria-label="Save note"]',
+      );
+      if (mode === "save") {
+        await act(async () => {
+          saveBtn!.click();
+        });
+      } else {
+        // Trigger conflict panel (without blocking on pending draft queue).
+        // Let's release A after clicking Save copy; first open conflict banner by clicking Save.
+        // Note: on conflict, handleSave awaits saveMarkdownDraftSerialized before opening conflictOpen,
+        // so we trigger Save copy via identity mismatch or release A only after queuing B & C.
+        // Instead, trigger conflict with fast first save, then enqueue pending A & queued B while conflict banner is open, then click Save copy!
+        releaseWriteA();
+        await act(async () => {
+          await Promise.all([flushAPromise, flushBPromise]);
+        });
+        await act(async () => {
+          saveBtn!.click();
+        });
+        // Now conflict banner is open; queue a new pending A2 + queued B2 before clicking Save copy!
+        firstWrite = true;
+        await act(async () => {
+          setNativeTextareaValue(textarea!, "# Copy Draft A");
+        });
+        const copyFlushA = flushRef!();
+        await act(async () => {
+          setNativeTextareaValue(textarea!, "# Copy Draft B");
+        });
+        const copyFlushB = flushRef!();
+        await act(async () => {
+          setNativeTextareaValue(textarea!, "# Copy Final C");
+        });
+        const saveCopyBtn = Array.from(host.querySelectorAll("button")).find(
+          (b) => b.textContent?.includes("Save copy"),
+        );
+        expect(saveCopyBtn).toBeDefined();
+        await act(async () => {
+          saveCopyBtn!.click();
+        });
+        await act(async () => {
+          releaseWriteA();
+          await Promise.all([copyFlushA, copyFlushB]);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(storedDrafts.has("file-id:9981")).toBe(false);
+        continue;
+      }
+
+      // Release A after remote Save C succeeded: B MUST be skipped and A cleaned up.
+      await act(async () => {
+        releaseWriteA();
+        await Promise.all([flushAPromise, flushBPromise]);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(storedDrafts.has("file-id:9981")).toBe(false);
+
+      // Reopening MUST NOT show a resurrected recovery draft banner.
+      await act(async () => {
+        root.render(
+          <MarkdownEditor
+            key={`run-${mode}-2`}
+            path="/Projects/spec.md"
+            expectedFileId="9981"
+          />,
+        );
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(host.textContent).not.toContain("Unsaved local draft found");
+    }
+  });
 });

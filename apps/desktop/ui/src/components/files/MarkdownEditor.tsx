@@ -68,19 +68,41 @@ interface MarkdownEditorProps {
 }
 
 const draftMutationQueues = new Map<string, Promise<void>>();
+const draftMutationSeqs = new Map<string, number>();
+const draftSaveCutoffs = new Map<string, number>();
 
 function draftQueueKey(path: string, expectedFileId: string | null): string {
   return expectedFileId ? `file-id:${expectedFileId}` : `path:${path}`;
+}
+
+function nextDraftSeq(key: string): number {
+  const next = (draftMutationSeqs.get(key) ?? 0) + 1;
+  draftMutationSeqs.set(key, next);
+  return next;
 }
 
 function enqueueDraftMutation<T>(
   path: string,
   expectedFileId: string | null,
   op: () => Promise<T>,
-): Promise<T> {
+  options?: { allowCutoff?: boolean; runOnlyIfLatestSeq?: boolean },
+): Promise<T | undefined> {
   const key = draftQueueKey(path, expectedFileId);
+  const opSeq = nextDraftSeq(key);
+  const run = (): Promise<T | undefined> => {
+    if (options?.allowCutoff && opSeq <= (draftSaveCutoffs.get(key) ?? 0)) {
+      return Promise.resolve(undefined);
+    }
+    if (
+      options?.runOnlyIfLatestSeq &&
+      draftMutationSeqs.get(key) !== opSeq
+    ) {
+      return Promise.resolve(undefined);
+    }
+    return op();
+  };
   const prev = draftMutationQueues.get(key);
-  const next = prev ? prev.catch(() => undefined).then(op) : op();
+  const next = prev ? prev.catch(() => undefined).then(run) : run();
   const tail = next.then(
     () => undefined,
     () => undefined,
@@ -94,15 +116,59 @@ function enqueueDraftMutation<T>(
   return next;
 }
 
+async function awaitPendingDraftMutations(
+  path: string,
+  expectedFileId: string | null,
+): Promise<void> {
+  const key = draftQueueKey(path, expectedFileId);
+  while (true) {
+    const pending = draftMutationQueues.get(key);
+    if (!pending) return;
+    await pending;
+    if (draftMutationQueues.get(key) === pending) return;
+  }
+}
+
+function reconcileDraftQueueAfterRemoteSave(
+  path: string,
+  expectedFileId: string | null,
+  saveSeq: number,
+  cleanInFlightStaleDraft: boolean,
+): void {
+  const key = draftQueueKey(path, expectedFileId);
+  const prevCutoff = draftSaveCutoffs.get(key) ?? 0;
+  if (saveSeq > prevCutoff) {
+    draftSaveCutoffs.set(key, saveSeq);
+  }
+  // If an earlier draft write was already in flight when the remote save succeeded
+  // and no newer edits/mutations have been queued after `saveSeq`, discard whatever
+  // stale snapshot that in-flight write may have persisted once it finishes.
+  if (
+    cleanInFlightStaleDraft &&
+    draftMutationQueues.has(key) &&
+    (draftMutationSeqs.get(key) ?? 0) === saveSeq
+  ) {
+    void enqueueDraftMutation(
+      path,
+      expectedFileId,
+      () => discardMarkdownDraft(path, expectedFileId),
+      { runOnlyIfLatestSeq: true },
+    ).catch(() => {});
+  }
+}
+
 function saveMarkdownDraftSerialized(
   path: string,
   content: string,
   baseEtag: Etag | null,
   expectedFileId: string | null,
 ): Promise<void> {
-  return enqueueDraftMutation(path, expectedFileId, () =>
-    saveMarkdownDraft(path, content, baseEtag, expectedFileId),
-  );
+  return enqueueDraftMutation(
+    path,
+    expectedFileId,
+    () => saveMarkdownDraft(path, content, baseEtag, expectedFileId),
+    { allowCutoff: true },
+  ).then(() => undefined);
 }
 
 function discardMarkdownDraftSerialized(
@@ -111,7 +177,7 @@ function discardMarkdownDraftSerialized(
 ): Promise<void> {
   return enqueueDraftMutation(path, expectedFileId, () =>
     discardMarkdownDraft(path, expectedFileId),
-  );
+  ).then(() => undefined);
 }
 
 function resolveRelativeCloudPath(
@@ -352,6 +418,9 @@ export function MarkdownEditor({
       if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) {
         return true;
       }
+      if (!latestDraftRef.current.dirty) {
+        return true;
+      }
       if (editVersionRef.current !== submittedVersion) {
         // Newer edits arrived while the flush was in flight; persist them and keep the editor open.
         void saveMarkdownDraftSerialized(
@@ -513,6 +582,8 @@ export function MarkdownEditor({
     setConfirmOverwrite(false);
     setConfirmDiscardDraft(false);
     try {
+      await awaitPendingDraftMutations(path, reqExpectedFileId);
+      if (loadSeqRef.current !== seq) return;
       const loaded = await readMarkdownFile(path, reqExpectedFileId);
       if (loadSeqRef.current !== seq) return;
       editVersionRef.current = 0;
@@ -635,6 +706,7 @@ export function MarkdownEditor({
       const reqExpectedFileId = expectedFileId;
       const submittedVersion = editVersionRef.current;
       const submittedText = latestDraftRef.current.markdown;
+      const saveSeq = nextDraftSeq(draftQueueKey(path, reqExpectedFileId));
       setSaving(true);
       setError(null);
       setSavedNotice(null);
@@ -653,6 +725,13 @@ export function MarkdownEditor({
           sameDraftTarget && editVersionRef.current !== submittedVersion;
         const isActive =
           mountedRef.current && activeTargetKeyRef.current === targetKey;
+
+        reconcileDraftQueueAfterRemoteSave(
+          path,
+          reqExpectedFileId,
+          saveSeq,
+          !editedDuringSave,
+        );
 
         if (!isActive) {
           // Do not unconditionally overwrite the draft store from an unmounted editor;
@@ -816,7 +895,10 @@ export function MarkdownEditor({
         setError(toUserFacingError(err));
         return;
       }
-      if (editVersionRef.current !== submittedVersion) {
+      if (
+        latestDraftRef.current.dirty &&
+        editVersionRef.current !== submittedVersion
+      ) {
         // User typed newer edits while the pre-reload draft save was pending;
         // abort the reload and persist the newer text so edits are never lost.
         void saveMarkdownDraftSerialized(
@@ -872,6 +954,7 @@ export function MarkdownEditor({
     const reqExpectedFileId = expectedFileId;
     const submittedVersion = editVersionRef.current;
     const submittedText = latestDraftRef.current.markdown;
+    const saveSeq = nextDraftSeq(draftQueueKey(path, reqExpectedFileId));
     setSaving(true);
     setError(null);
     try {
@@ -883,6 +966,13 @@ export function MarkdownEditor({
         sameDraftTarget && editVersionRef.current !== submittedVersion;
       const isActive =
         mountedRef.current && activeTargetKeyRef.current === targetKey;
+
+      reconcileDraftQueueAfterRemoteSave(
+        path,
+        reqExpectedFileId,
+        saveSeq,
+        !editedDuringSave,
+      );
 
       if (!isActive) {
         // Unmounted editor must not overwrite a potentially newer reopened session's draft.
