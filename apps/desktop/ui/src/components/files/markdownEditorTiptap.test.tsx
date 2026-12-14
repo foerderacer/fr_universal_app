@@ -87,11 +87,28 @@ describe("MarkdownEditor with real TipTap instance", () => {
       vi.advanceTimersByTime(1500);
     });
 
-    // While a recovery draft awaits Restore/Discard, editing MUST remain locked
-    // so the user cannot silently overwrite the recovery draft with new edits.
+    // While a recovery draft awaits Restore/Discard, editing AND all formatting
+    // toolbar controls MUST remain disabled so the server doc cannot be mutated.
     const proseMirror = host.querySelector<HTMLElement>(".ProseMirror");
     expect(proseMirror).not.toBeNull();
     expect(proseMirror!.getAttribute("contenteditable")).toBe("false");
+    const initialHtml = proseMirror!.innerHTML;
+
+    const bulletListBtn = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Bullet list"]',
+    );
+    expect(bulletListBtn).not.toBeNull();
+    expect(bulletListBtn!.disabled).toBe(true);
+    await act(async () => {
+      bulletListBtn!.click();
+    });
+    const moreBlocksBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.getAttribute("aria-label") === "More blocks & insert",
+    );
+    expect(moreBlocksBtn).toBeDefined();
+    expect(moreBlocksBtn!.disabled).toBe(true);
+
+    expect(proseMirror!.innerHTML).toBe(initialHtml);
     expect(dirtyStates.includes(true)).toBe(false);
     expect(mocks.saveMarkdownDraft).not.toHaveBeenCalled();
     expect(host.textContent).toContain("Unsaved local draft");
@@ -141,8 +158,28 @@ describe("MarkdownEditor with real TipTap instance", () => {
       "9981",
     );
     expect(proseMirror!.getAttribute("contenteditable")).toBe("true");
+    expect(proseMirror!.innerHTML).toBe(initialHtml);
+    expect(bulletListBtn!.disabled).toBe(false);
     expect(dirtyStates.includes(true)).toBe(false);
     expect(mocks.saveMarkdownDraft).not.toHaveBeenCalled();
+
+    // Switching to Raw mode confirms raw Markdown equals the untouched server document.
+    const rawBtn = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Raw Markdown mode"]',
+    );
+    await act(async () => {
+      rawBtn!.click();
+    });
+    const textarea = host.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="Raw Markdown source"]',
+    );
+    expect(textarea!.value).toBe(
+      "# Server version\n\nOriginal server content.",
+    );
+    const saveBtn = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Save note"]',
+    );
+    expect(saveBtn!.disabled).toBe(true);
 
     // Ctrl+S on the now-editable yet untouched document still must not save.
     await act(async () => {

@@ -866,4 +866,80 @@ describe("File identity, draft recovery, and stale-request guards", () => {
     });
     expect(onClose).not.toHaveBeenCalled();
   });
+
+  it("serializes per-draft writes so a slow earlier flush A cannot overwrite a newer flush B", async () => {
+    const storedDrafts = new Map<string, string>();
+    let releaseWriteA!: () => void;
+    let firstWrite = true;
+
+    mocks.readMarkdownFile.mockResolvedValue({
+      path: "/Projects/spec.md",
+      name: "spec.md",
+      content: "# Initial",
+      etag: "etag-1",
+      draft: null,
+    });
+    mocks.saveMarkdownDraft.mockImplementation(
+      (p: string, content: string, _etag: string | null, fileId: string | null) => {
+        const key = fileId ? `file-id:${fileId}` : `path:${p}`;
+        if (firstWrite) {
+          firstWrite = false;
+          return new Promise<void>((resolve) => {
+            releaseWriteA = () => {
+              storedDrafts.set(key, content);
+              resolve();
+            };
+          });
+        }
+        storedDrafts.set(key, content);
+        return Promise.resolve();
+      },
+    );
+
+    let flushRef: (() => Promise<boolean>) | null = null;
+    await act(async () => {
+      root.render(
+        <MarkdownEditor
+          path="/Projects/spec.md"
+          expectedFileId="9981"
+          onRegisterFlushDraft={(fn) => {
+            flushRef = fn;
+          }}
+        />,
+      );
+    });
+
+    const rawBtn = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Raw Markdown mode"]',
+    );
+    await act(async () => {
+      rawBtn!.click();
+    });
+    const textarea = host.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="Raw Markdown source"]',
+    );
+
+    // Edit A and initiate flush A (stays pending).
+    await act(async () => {
+      setNativeTextareaValue(textarea!, "# Draft A");
+    });
+    const flushAPromise = flushRef!();
+
+    // User cancels leave, edits B, initiates flush B, and unmounts before A completes.
+    await act(async () => {
+      setNativeTextareaValue(textarea!, "# Draft B");
+    });
+    const flushBPromise = flushRef!();
+    await act(async () => {
+      root.render(<div />);
+    });
+
+    // Now A's slow write completes; B's serialized write runs AFTER A, so final stored draft is B.
+    await act(async () => {
+      releaseWriteA();
+      await Promise.all([flushAPromise, flushBPromise]);
+    });
+
+    expect(storedDrafts.get("file-id:9981")).toBe("# Draft B");
+  });
 });

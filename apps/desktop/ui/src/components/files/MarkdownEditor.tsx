@@ -67,6 +67,53 @@ interface MarkdownEditorProps {
   ) => void;
 }
 
+const draftMutationQueues = new Map<string, Promise<void>>();
+
+function draftQueueKey(path: string, expectedFileId: string | null): string {
+  return expectedFileId ? `file-id:${expectedFileId}` : `path:${path}`;
+}
+
+function enqueueDraftMutation<T>(
+  path: string,
+  expectedFileId: string | null,
+  op: () => Promise<T>,
+): Promise<T> {
+  const key = draftQueueKey(path, expectedFileId);
+  const prev = draftMutationQueues.get(key);
+  const next = prev ? prev.catch(() => undefined).then(op) : op();
+  const tail = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  draftMutationQueues.set(key, tail);
+  void tail.finally(() => {
+    if (draftMutationQueues.get(key) === tail) {
+      draftMutationQueues.delete(key);
+    }
+  });
+  return next;
+}
+
+function saveMarkdownDraftSerialized(
+  path: string,
+  content: string,
+  baseEtag: Etag | null,
+  expectedFileId: string | null,
+): Promise<void> {
+  return enqueueDraftMutation(path, expectedFileId, () =>
+    saveMarkdownDraft(path, content, baseEtag, expectedFileId),
+  );
+}
+
+function discardMarkdownDraftSerialized(
+  path: string,
+  expectedFileId: string | null,
+): Promise<void> {
+  return enqueueDraftMutation(path, expectedFileId, () =>
+    discardMarkdownDraft(path, expectedFileId),
+  );
+}
+
 function resolveRelativeCloudPath(
   docParentDir: string,
   rawSrc: string,
@@ -296,7 +343,7 @@ export function MarkdownEditor({
     const targetKey = `${cur.path}\0${cur.expectedFileId ?? ""}`;
     const submittedVersion = editVersionRef.current;
     try {
-      await saveMarkdownDraft(
+      await saveMarkdownDraftSerialized(
         cur.path,
         cur.markdown,
         cur.etag,
@@ -307,7 +354,7 @@ export function MarkdownEditor({
       }
       if (editVersionRef.current !== submittedVersion) {
         // Newer edits arrived while the flush was in flight; persist them and keep the editor open.
-        void saveMarkdownDraft(
+        void saveMarkdownDraftSerialized(
           cur.path,
           latestDraftRef.current.markdown,
           latestDraftRef.current.etag,
@@ -399,6 +446,9 @@ export function MarkdownEditor({
   });
 
   useEffect(() => {
+    if (!canEdit) {
+      setMoreMenuOpen(false);
+    }
     if (!editor || editor.isDestroyed) return;
     syncingFromExternal.current = true;
     try {
@@ -509,7 +559,7 @@ export function MarkdownEditor({
     const targetKey = `${path}\0${expectedFileId ?? ""}`;
     if (!dirty || !doc || loadedTargetKeyRef.current !== targetKey) return;
     const handle = window.setTimeout(() => {
-      void saveMarkdownDraft(path, markdown, etag, expectedFileId)
+      void saveMarkdownDraftSerialized(path, markdown, etag, expectedFileId)
         .then(() => {
           if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) {
             return;
@@ -539,7 +589,7 @@ export function MarkdownEditor({
         cur.path === path &&
         cur.expectedFileId === expectedFileId
       ) {
-        void saveMarkdownDraft(
+        void saveMarkdownDraftSerialized(
           cur.path,
           cur.markdown,
           cur.etag,
@@ -563,7 +613,7 @@ export function MarkdownEditor({
         (lastFlushedVersionRef.current !== editVersionRef.current ||
           cur.draftPersistFailed)
       ) {
-        void saveMarkdownDraft(
+        void saveMarkdownDraftSerialized(
           cur.path,
           cur.markdown,
           cur.etag,
@@ -629,7 +679,12 @@ export function MarkdownEditor({
           setDirty(true);
           setSavedNotice("Saved earlier edits");
           const newerText = latestDraftRef.current.markdown;
-          void saveMarkdownDraft(path, newerText, res.etag, reqExpectedFileId)
+          void saveMarkdownDraftSerialized(
+            path,
+            newerText,
+            res.etag,
+            reqExpectedFileId,
+          )
             .then(() => {
               if (
                 mountedRef.current &&
@@ -673,7 +728,7 @@ export function MarkdownEditor({
 
         if (uf.code === "conflict") {
           try {
-            await saveMarkdownDraft(
+            await saveMarkdownDraftSerialized(
               path,
               fallbackText,
               etag,
@@ -699,7 +754,7 @@ export function MarkdownEditor({
           (uf.code === "not_found" || uf.code === "permission_denied")
         ) {
           try {
-            await saveMarkdownDraft(
+            await saveMarkdownDraftSerialized(
               path,
               fallbackText,
               etag,
@@ -739,7 +794,7 @@ export function MarkdownEditor({
     const submittedVersion = editVersionRef.current;
     if (dirty && doc) {
       try {
-        await saveMarkdownDraft(
+        await saveMarkdownDraftSerialized(
           path,
           latestDraftRef.current.markdown,
           etag,
@@ -764,7 +819,7 @@ export function MarkdownEditor({
       if (editVersionRef.current !== submittedVersion) {
         // User typed newer edits while the pre-reload draft save was pending;
         // abort the reload and persist the newer text so edits are never lost.
-        void saveMarkdownDraft(
+        void saveMarkdownDraftSerialized(
           path,
           latestDraftRef.current.markdown,
           etag,
@@ -848,7 +903,12 @@ export function MarkdownEditor({
         setDirty(true);
         setSavedNotice("Saved copy (earlier edits)");
         const newerText = latestDraftRef.current.markdown;
-        void saveMarkdownDraft(path, newerText, etag, reqExpectedFileId)
+        void saveMarkdownDraftSerialized(
+          path,
+          newerText,
+          etag,
+          reqExpectedFileId,
+        )
           .then(() => {
             if (
               mountedRef.current &&
@@ -909,7 +969,7 @@ export function MarkdownEditor({
 
   async function handleDiscardDraft() {
     try {
-      await discardMarkdownDraft(path, expectedFileId);
+      await discardMarkdownDraftSerialized(path, expectedFileId);
       if (doc) setDoc({ ...doc, draft: null });
       setDraftNotice(null);
     } catch (err) {
@@ -1108,8 +1168,12 @@ export function MarkdownEditor({
                 size="xs"
                 label="Bold"
                 shortcut={`${MOD_KEY}B`}
+                disabled={!canEdit}
                 active={editor.isActive("bold")}
-                onClick={() => editor.chain().focus().toggleBold().run()}
+                onClick={() => {
+                  if (!canEdit) return;
+                  editor.chain().focus().toggleBold().run();
+                }}
               >
                 <Bold className="h-3.5 w-3.5" strokeWidth={1.5} />
               </IconButton>
@@ -1117,32 +1181,48 @@ export function MarkdownEditor({
                 size="xs"
                 label="Italic"
                 shortcut={`${MOD_KEY}I`}
+                disabled={!canEdit}
                 active={editor.isActive("italic")}
-                onClick={() => editor.chain().focus().toggleItalic().run()}
+                onClick={() => {
+                  if (!canEdit) return;
+                  editor.chain().focus().toggleItalic().run();
+                }}
               >
                 <Italic className="h-3.5 w-3.5" strokeWidth={1.5} />
               </IconButton>
               <IconButton
                 size="xs"
                 label="Bullet list"
+                disabled={!canEdit}
                 active={editor.isActive("bulletList")}
-                onClick={() => editor.chain().focus().toggleBulletList().run()}
+                onClick={() => {
+                  if (!canEdit) return;
+                  editor.chain().focus().toggleBulletList().run();
+                }}
               >
                 <List className="h-3.5 w-3.5" strokeWidth={1.5} />
               </IconButton>
               <IconButton
                 size="xs"
                 label="Numbered list"
+                disabled={!canEdit}
                 active={editor.isActive("orderedList")}
-                onClick={() => editor.chain().focus().toggleOrderedList().run()}
+                onClick={() => {
+                  if (!canEdit) return;
+                  editor.chain().focus().toggleOrderedList().run();
+                }}
               >
                 <ListOrdered className="h-3.5 w-3.5" strokeWidth={1.5} />
               </IconButton>
               <IconButton
                 size="xs"
                 label="Checklist"
+                disabled={!canEdit}
                 active={editor.isActive("taskList")}
-                onClick={() => editor.chain().focus().toggleTaskList().run()}
+                onClick={() => {
+                  if (!canEdit) return;
+                  editor.chain().focus().toggleTaskList().run();
+                }}
               >
                 <ListChecks className="h-3.5 w-3.5" strokeWidth={1.5} />
               </IconButton>
@@ -1155,14 +1235,18 @@ export function MarkdownEditor({
               <IconButton
                 size="xs"
                 label="More blocks & insert"
+                disabled={!canEdit}
                 aria-haspopup="menu"
                 aria-expanded={moreMenuOpen}
-                onClick={() => setMoreMenuOpen((v) => !v)}
+                onClick={() => {
+                  if (!canEdit) return;
+                  setMoreMenuOpen((v) => !v);
+                }}
               >
                 <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.5} />
               </IconButton>
             </span>
-            {moreMenuOpen && (
+            {moreMenuOpen && canEdit && (
               <div
                 ref={moreMenuListRef}
                 role="menu"
@@ -1174,11 +1258,13 @@ export function MarkdownEditor({
                     <button
                       type="button"
                       role="menuitem"
+                      disabled={!canEdit}
                       onClick={() => {
+                        if (!canEdit) return;
                         editor.chain().focus().toggleHeading({ level: 1 }).run();
                         setMoreMenuOpen(false);
                       }}
-                      className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors ${
+                      className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors disabled:opacity-40 ${
                         editor.isActive("heading", { level: 1 })
                           ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
                           : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -1190,11 +1276,13 @@ export function MarkdownEditor({
                     <button
                       type="button"
                       role="menuitem"
+                      disabled={!canEdit}
                       onClick={() => {
+                        if (!canEdit) return;
                         editor.chain().focus().toggleHeading({ level: 2 }).run();
                         setMoreMenuOpen(false);
                       }}
-                      className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors ${
+                      className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors disabled:opacity-40 ${
                         editor.isActive("heading", { level: 2 })
                           ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
                           : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -1206,11 +1294,13 @@ export function MarkdownEditor({
                     <button
                       type="button"
                       role="menuitem"
+                      disabled={!canEdit}
                       onClick={() => {
+                        if (!canEdit) return;
                         editor.chain().focus().toggleBlockquote().run();
                         setMoreMenuOpen(false);
                       }}
-                      className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors ${
+                      className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors disabled:opacity-40 ${
                         editor.isActive("blockquote")
                           ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
                           : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -1222,11 +1312,13 @@ export function MarkdownEditor({
                     <button
                       type="button"
                       role="menuitem"
+                      disabled={!canEdit}
                       onClick={() => {
+                        if (!canEdit) return;
                         editor.chain().focus().toggleCodeBlock().run();
                         setMoreMenuOpen(false);
                       }}
-                      className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors ${
+                      className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors disabled:opacity-40 ${
                         editor.isActive("codeBlock")
                           ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
                           : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -1238,7 +1330,9 @@ export function MarkdownEditor({
                     <button
                       type="button"
                       role="menuitem"
+                      disabled={!canEdit}
                       onClick={() => {
+                        if (!canEdit) return;
                         editor
                           .chain()
                           .focus()
@@ -1246,7 +1340,7 @@ export function MarkdownEditor({
                           .run();
                         setMoreMenuOpen(false);
                       }}
-                      className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors ${
+                      className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors disabled:opacity-40 ${
                         editor.isActive("table")
                           ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
                           : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
