@@ -357,7 +357,10 @@ export function MarkdownEditor({
     };
   }, [onRegisterFlushDraft, flushDraftNow]);
 
-  const canEdit = Boolean(doc) && !loading;
+  const hasPendingRecoveryDraft = Boolean(doc?.draft);
+  const canEdit = Boolean(doc) && !loading && !hasPendingRecoveryDraft;
+  const canEditRef = useRef(canEdit);
+  canEditRef.current = canEdit;
 
   const editor = useEditor({
     editable: false,
@@ -376,7 +379,13 @@ export function MarkdownEditor({
     ],
     content: "",
     onUpdate: ({ editor: ed }) => {
-      if (syncingFromExternal.current || !latestDraftRef.current.hasDoc) return;
+      if (
+        syncingFromExternal.current ||
+        !latestDraftRef.current.hasDoc ||
+        !canEditRef.current
+      ) {
+        return;
+      }
       const md = turndown.turndown(ed.getHTML());
       editVersionRef.current += 1;
       latestDraftRef.current = {
@@ -899,13 +908,17 @@ export function MarkdownEditor({
   }
 
   async function handleDiscardDraft() {
-    await discardMarkdownDraft(path, expectedFileId);
-    if (doc) setDoc({ ...doc, draft: null });
-    setDraftNotice(null);
+    try {
+      await discardMarkdownDraft(path, expectedFileId);
+      if (doc) setDoc({ ...doc, draft: null });
+      setDraftNotice(null);
+    } catch (err) {
+      setError(toUserFacingError(err));
+    }
   }
 
   async function handleInsertImage(file: File) {
-    if (!latestDraftRef.current.hasDoc) return;
+    if (!latestDraftRef.current.hasDoc || !canEditRef.current) return;
     try {
       const parent = path.includes("/")
         ? path.slice(0, path.lastIndexOf("/")) || "/"
@@ -963,7 +976,10 @@ export function MarkdownEditor({
 
       {doc?.draft && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--status-warning)]/40 bg-[var(--status-warning-soft)] px-3 py-2 text-xs text-[var(--text-primary)]">
-          <span>Unsaved local draft found from an earlier session.</span>
+          <span>
+            Unsaved local draft found from an earlier session. Restore or
+            discard it before editing.
+          </span>
           <div className="flex items-center gap-1.5">
             <button
               type="button"
@@ -1326,7 +1342,7 @@ export function MarkdownEditor({
 
       {/* Editor Surface */}
       <div className="min-h-0 flex-1 overflow-auto rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] p-4 focus-within:border-[var(--accent)]">
-        {!canEdit ? (
+        {!doc ? (
           <div className="flex h-full min-h-[240px] flex-col items-center justify-center gap-2 text-center text-xs text-[var(--text-muted)]">
             <p>
               {loading
@@ -1351,9 +1367,8 @@ export function MarkdownEditor({
             aria-label="Raw Markdown source"
             value={markdown}
             readOnly={!canEdit}
-            disabled={!canEdit}
             onChange={(e) => {
-              if (!canEdit) return;
+              if (!canEditRef.current) return;
               const next = e.target.value;
               editVersionRef.current += 1;
               latestDraftRef.current = {

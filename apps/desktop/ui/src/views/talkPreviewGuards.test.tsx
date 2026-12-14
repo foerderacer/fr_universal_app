@@ -536,4 +536,172 @@ describe("TalkView expanded preview and navigation draft guards", () => {
       host.querySelector('textarea[aria-label="Raw Markdown source"]'),
     ).toBeNull();
   });
+
+  it("cancels Talk navigation confirmation on Escape and ignores stale flush after switching previews in the same room", async () => {
+    const fileMsgB: TalkMessage_Serialize = {
+      ...fileMsg,
+      id: 11,
+      referenceId: "ref-2",
+      fileReference: {
+        fileId: "9982",
+        name: "notes.md",
+        path: "/Projects/notes.md",
+        size: 90,
+        mimeType: "text/markdown",
+        link: null,
+      },
+    };
+    const resolvedMdItemB: FileItemView_Serialize = {
+      entry: {
+        id: "9982",
+        name: "notes.md",
+        path: "/Projects/notes.md",
+        kind: "file",
+        size: 90,
+        mimeType: "text/markdown",
+        etag: "etag-b1",
+        modifiedAt: null,
+      },
+      previewKind: "markdown",
+      editable: true,
+    };
+
+    mocks.getTalkMessages.mockResolvedValue({
+      messages: [fileMsg, fileMsgB],
+      lastKnownMessageId: 11,
+      fromCache: false,
+    });
+    mocks.resolveTalkFileReference.mockImplementation((fileId: string) =>
+      Promise.resolve(fileId === "9982" ? resolvedMdItemB : resolvedMdItem),
+    );
+    mocks.readMarkdownFile.mockImplementation((p: string) =>
+      Promise.resolve(
+        p.includes("notes.md")
+          ? {
+              path: "/Projects/notes.md",
+              name: "notes.md",
+              content: "# Notes B",
+              etag: "etag-b1",
+              draft: null,
+            }
+          : {
+              path: "/Projects/spec.md",
+              name: "spec.md",
+              content: "# Initial",
+              etag: "etag-1",
+              draft: null,
+            },
+      ),
+    );
+    mocks.saveMarkdownFile.mockResolvedValue({
+      path: "/Projects/spec.md",
+      etag: "etag-2",
+    });
+
+    await openDirtyTalkMarkdownPreview();
+
+    // 1) Open close confirmation, focus Stay, and press Escape -> banner MUST dismiss.
+    const closeBtn = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Close preview"]',
+    );
+    expect(closeBtn).not.toBeNull();
+    await act(async () => {
+      closeBtn!.click();
+    });
+    let confirmBanner = host.querySelector<HTMLElement>(
+      '[role="alert"][aria-label="Confirm leaving unsaved note"]',
+    );
+    expect(confirmBanner).not.toBeNull();
+    const stayBtn = Array.from(confirmBanner!.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("Stay"),
+    );
+    expect(stayBtn).toBeDefined();
+    stayBtn!.focus();
+
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(
+      host.querySelector(
+        '[role="alert"][aria-label="Confirm leaving unsaved note"]',
+      ),
+    ).toBeNull();
+    expect(
+      host.querySelector('textarea[aria-label="Raw Markdown source"]'),
+    ).not.toBeNull();
+
+    // 2) Defer A's close flush, save A cleanly, open & edit B, then resolve A's stale flush -> B MUST stay open.
+    let resolveFlushA!: () => void;
+    mocks.saveMarkdownDraft.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveFlushA = resolve;
+        }),
+    );
+
+    await act(async () => {
+      closeBtn!.click();
+    });
+    confirmBanner = host.querySelector<HTMLElement>(
+      '[role="alert"][aria-label="Confirm leaving unsaved note"]',
+    );
+    expect(confirmBanner).not.toBeNull();
+    const leaveBtn = Array.from(confirmBanner!.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("Leave & keep draft"),
+    );
+    await act(async () => {
+      leaveBtn!.click();
+    });
+
+    // Save A while A's close flush is still pending (clears dirty and invalidates A's pending close).
+    const saveBtn = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Save note"]',
+    );
+    await act(async () => {
+      saveBtn!.click();
+    });
+
+    // Open B in the same room and edit B.
+    const fileCardB = Array.from(host.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("notes.md"),
+    );
+    expect(fileCardB).toBeDefined();
+    await act(async () => {
+      fileCardB!.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const rawBtnB = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Raw Markdown mode"]',
+    );
+    await act(async () => {
+      rawBtnB!.click();
+    });
+    const textareaB = host.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="Raw Markdown source"]',
+    );
+    expect(textareaB).not.toBeNull();
+    await act(async () => {
+      setNativeTextareaValue(textareaB!, "# Unsaved B");
+    });
+
+    // Resolving A's stale deferred flush MUST NOT close B.
+    await act(async () => {
+      resolveFlushA();
+    });
+    expect(
+      host.querySelector<HTMLTextAreaElement>(
+        'textarea[aria-label="Raw Markdown source"]',
+      )?.value,
+    ).toBe("# Unsaved B");
+  });
 });

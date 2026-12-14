@@ -208,6 +208,13 @@ export function FilePreviewPane({
         cancelPendingClose();
         return;
       }
+      if (
+        document.querySelector(
+          '[role="alert"][aria-label="Confirm leaving unsaved note"]',
+        )
+      ) {
+        return;
+      }
       if (hasActiveOverlay()) {
         return;
       }

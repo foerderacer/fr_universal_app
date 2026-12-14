@@ -268,6 +268,31 @@ export function TalkView({
     setPendingPreviewNavAction(null);
     setFlushingPreviewDraft(false);
   }, []);
+  const handlePreviewEditorDirtyChange = useCallback(
+    (dirty: boolean) => {
+      previewEditorDirtyRef.current = dirty;
+      setPreviewEditorDirty(dirty);
+      if (!dirty) {
+        cancelPendingPreviewNav();
+      }
+    },
+    [cancelPendingPreviewNav],
+  );
+  useEffect(() => {
+    cancelPendingPreviewNav();
+  }, [previewItem?.entry.id, previewItem?.entry.path, cancelPendingPreviewNav]);
+  useEffect(() => {
+    if (!pendingPreviewNavAction) return;
+    const onEscapeCapture = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+      if (document.querySelector('[role="tooltip"]')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      cancelPendingPreviewNav();
+    };
+    window.addEventListener("keydown", onEscapeCapture, true);
+    return () => window.removeEventListener("keydown", onEscapeCapture, true);
+  }, [pendingPreviewNavAction, cancelPendingPreviewNav]);
   useEffect(() => {
     return () => {
       previewNavFlushSeqRef.current += 1;
@@ -1406,7 +1431,7 @@ export function TalkView({
         })
       }
       onRefreshFolder={() => {}}
-      onDirtyChange={setPreviewEditorDirty}
+      onDirtyChange={handlePreviewEditorDirtyChange}
       onDraftPersistFailedChange={setPreviewDraftPersistFailed}
       onRegisterFlushDraft={handleRegisterPreviewFlushDraft}
       onPreviewError={handlePreviewError}

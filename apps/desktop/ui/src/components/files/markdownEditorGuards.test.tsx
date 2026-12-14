@@ -772,7 +772,8 @@ describe("File identity, draft recovery, and stale-request guards", () => {
         draft: null,
       }),
     );
-    mocks.saveMarkdownDraft.mockImplementation(
+    // Use mockImplementationOnce so unmount cleanup cannot overwrite resolveFlushA.
+    mocks.saveMarkdownDraft.mockImplementationOnce(
       () =>
         new Promise<void>((resolve) => {
           resolveFlushA = resolve;

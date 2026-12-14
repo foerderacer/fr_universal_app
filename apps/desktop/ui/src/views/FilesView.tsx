@@ -285,13 +285,33 @@ export function FilesView({
     setPendingNavAction(null);
     setFlushingEditorDraft(false);
   }, []);
+  const handleEditorDirtyChange = useCallback(
+    (dirty: boolean) => {
+      setEditorDirty(dirty);
+      if (!dirty) {
+        cancelPendingNav();
+      }
+    },
+    [cancelPendingNav],
+  );
   useEffect(() => {
-    navFlushSeqRef.current += 1;
-    setFlushingEditorDraft(false);
+    cancelPendingNav();
     return () => {
       navFlushSeqRef.current += 1;
     };
-  }, [selectedFile?.entry.path]);
+  }, [selectedFile?.entry.path, cancelPendingNav]);
+  useEffect(() => {
+    if (!pendingNavAction) return;
+    const onEscapeCapture = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+      if (document.querySelector('[role="tooltip"]')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      cancelPendingNav();
+    };
+    window.addEventListener("keydown", onEscapeCapture, true);
+    return () => window.removeEventListener("keydown", onEscapeCapture, true);
+  }, [pendingNavAction, cancelPendingNav]);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const singleKeyEnabled = useSingleKeyShortcutsEnabled();
@@ -1067,7 +1087,7 @@ export function FilesView({
         })
       }
       onRefreshFolder={() => void loadDirectory(currentPath)}
-      onDirtyChange={setEditorDirty}
+      onDirtyChange={handleEditorDirtyChange}
       onDraftPersistFailedChange={setEditorDraftPersistFailed}
       onRegisterFlushDraft={handleRegisterEditorFlushDraft}
       onOpenInDocs={onOpenInDocs}

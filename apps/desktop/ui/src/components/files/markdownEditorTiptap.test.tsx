@@ -87,11 +87,11 @@ describe("MarkdownEditor with real TipTap instance", () => {
       vi.advanceTimersByTime(1500);
     });
 
-    // Real TipTap editor MUST be mounted and editable, yet untouched document MUST NOT
-    // emit an update, become dirty, or overwrite the recoverable draft.
+    // While a recovery draft awaits Restore/Discard, editing MUST remain locked
+    // so the user cannot silently overwrite the recovery draft with new edits.
     const proseMirror = host.querySelector<HTMLElement>(".ProseMirror");
     expect(proseMirror).not.toBeNull();
-    expect(proseMirror!.getAttribute("contenteditable")).toBe("true");
+    expect(proseMirror!.getAttribute("contenteditable")).toBe("false");
     expect(dirtyStates.includes(true)).toBe(false);
     expect(mocks.saveMarkdownDraft).not.toHaveBeenCalled();
     expect(host.textContent).toContain("Unsaved local draft");
@@ -111,5 +111,50 @@ describe("MarkdownEditor with real TipTap instance", () => {
     expect(mocks.saveMarkdownFile).not.toHaveBeenCalled();
     expect(mocks.saveMarkdownDraft).not.toHaveBeenCalled();
     expect(host.textContent).toContain("Unsaved local draft");
+
+    // Explicitly discarding the recovery draft unlocks real TipTap editing cleanly
+    // without emitting onUpdate, marking dirty, or scheduling an autosave.
+    const discardTrigger = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Discard",
+    );
+    expect(discardTrigger).toBeDefined();
+    await act(async () => {
+      discardTrigger!.click();
+    });
+    const discardGroup = host.querySelector<HTMLElement>(
+      '[role="group"][aria-label="Confirm discard local draft"]',
+    );
+    expect(discardGroup).not.toBeNull();
+    const discardConfirm = Array.from(
+      discardGroup!.querySelectorAll("button"),
+    ).find((b) => b.textContent?.trim() === "Discard");
+    expect(discardConfirm).toBeDefined();
+    await act(async () => {
+      discardConfirm!.click();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(1500);
+    });
+
+    expect(mocks.discardMarkdownDraft).toHaveBeenCalledWith(
+      "/Projects/spec.md",
+      "9981",
+    );
+    expect(proseMirror!.getAttribute("contenteditable")).toBe("true");
+    expect(dirtyStates.includes(true)).toBe(false);
+    expect(mocks.saveMarkdownDraft).not.toHaveBeenCalled();
+
+    // Ctrl+S on the now-editable yet untouched document still must not save.
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "s",
+          ctrlKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(mocks.saveMarkdownFile).not.toHaveBeenCalled();
   });
 });
